@@ -93,30 +93,52 @@ $sleevelessQty = (int)($anatomyData['sleeveless'] ?? 0);
 $hasAnatomy = !empty($lot['has_anatomy_variants']) && ($sleevedQty > 0 || $sleevelessQty > 0);
 $totalLotPieces = (int)$lot['total_pieces'];
 
-// Dynamic Garment Types / Product Elements for Copy #4 (Excludes plain back & sleeves per factory standard)
+// Dynamic Garment Types / Product Elements for Copy #4 (Excludes Front/Back body panels & Sleeves; uses Kharcha/Band Plate factor)
 $bandPlateElements = [];
 if (!empty($productElements)) {
     foreach ($productElements as $pe) {
         $name = trim($pe['element_name']);
-        // Exclude knitted back panel and sleeves from printing / band plate traveller
+        // Exclude main body panels (Front, Back) & Sleeves from Band Plate / Kharcha slip
+        $isFront = (stripos($name, 'front') !== false || stripos($name, 'سامنے') !== false || stripos($name, 'فرنٹ') !== false);
         $isBack = (stripos($name, 'back') !== false || stripos($name, 'پچھلا') !== false || stripos($name, 'بیک') !== false);
-        $isSleeves = (stripos($name, 'sleeve') !== false || stripos($name, 'بازو') !== false);
-        if ($isBack || $isSleeves) {
+        $isSleeves = (stripos($name, 'sleeve') !== false || stripos($name, 'bazo') !== false || stripos($name, 'بازو') !== false);
+        if ($isFront || $isBack || $isSleeves) {
             continue;
         }
+
+        $rawQty = (float)($pe['quantity'] ?? 1);
+        $ppg = isset($pe['pallas_per_garment']) ? (float)$pe['pallas_per_garment'] : 0.0;
+        $isPocket = (stripos($name, 'pocket') !== false || strpos($name, 'پاکٹ') !== false);
+        $isModay = (stripos($name, 'moday') !== false || stripos($name, 'armhole') !== false || strpos($name, 'موڈھ') !== false);
+        $isGala = (stripos($name, 'gala') !== false || stripos($name, 'neck') !== false || stripos($name, 'collar') !== false || strpos($name, 'گلا') !== false || strpos($name, 'گلہ') !== false);
+
+        if ($ppg > 0 && $ppg < 1) {
+            // e.g. Pockets yielding 4 pcs/palla = 0.5 palla per garment (72 -> 36, 36 -> 18)
+            $factor = $ppg;
+        } elseif ($isPocket && $rawQty >= 2) {
+            // Standard Pocket Band: 1 palla serves 2 garments (0.5 per garment)
+            $factor = 0.5;
+        } elseif ($isModay) {
+            // Armhole / Moday Tape: 2 strips per garment (72 -> 144, 36 -> 72)
+            $factor = ($rawQty >= 2) ? $rawQty : 2.0;
+        } else {
+            $factor = ($rawQty > 0) ? $rawQty : 1.0;
+        }
+
         $bandPlateElements[] = [
             'name' => $name,
-            'qty' => (int)$pe['quantity'] ?: 1,
-            'is_sleeves' => false
+            'qty' => $factor,
+            'is_sleeves' => false,
+            'is_gala' => $isGala,
         ];
     }
 }
 
 if (empty($bandPlateElements)) {
     $bandPlateElements = [
-        ['name' => 'Front Panel', 'qty' => 1, 'is_sleeves' => false],
-        ['name' => 'V-Tape / Gala (VTape / Gala)', 'qty' => 1, 'is_sleeves' => false],
-        ['name' => 'Armhole Tape (Moday Tape)', 'qty' => 1, 'is_sleeves' => false],
+        ['name' => 'Pocket (پاکٹ)', 'qty' => 0.5, 'is_sleeves' => false, 'is_gala' => false],
+        ['name' => 'Gol Gala (گول گلا)', 'qty' => 1.0, 'is_sleeves' => false, 'is_gala' => true],
+        ['name' => 'Moday Tape (موڈھے ٹیپ)', 'qty' => 2.0, 'is_sleeves' => false, 'is_gala' => false],
     ];
 }
 
@@ -204,6 +226,60 @@ $sizeDisplay = !empty($lot['single_size_name']) ? ($lot['single_size_name'] . ' 
 if (empty($sizeDisplay)) $sizeDisplay = '34/36';
 
 $designDisplay = $lot['design_number'] ?: '39/26';
+
+/**
+ * Render the product prototype diagram card shared across Operator Copy (Section 1)
+ * and Cutting Master Copy (Section 3).
+ */
+function render_sweater_diagram_card(?string $sketchImagePath, array $lot, string $designDisplay, string $rightLabel, string $rightValue, ?int $sleevedQty, bool $compactMode = false): void {
+    $imgWrapH = $compactMode ? 54 : 70;
+    $imgMaxH  = $compactMode ? 52 : 68;
+    ?>
+    <div class="sweater-card">
+        <?php if ($sketchImagePath): ?>
+            <div class="d-flex align-items-center justify-content-center p-1 sketch-img-wrap" style="height: <?= $imgWrapH ?>px; background: #fff; border-radius: 2px; overflow: hidden;">
+                <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Photo" class="sketch-img" style="max-height: <?= $imgMaxH ?>px; max-width: 100%; object-fit: contain; margin: 0 auto; display: block;">
+            </div>
+        <?php else: ?>
+            <svg class="sketch-svg" viewBox="0 0 160 140" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <!-- Body -->
+                <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
+                <!-- Ribbed Border -->
+                <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
+                <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
+                <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
+                <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
+                <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
+                <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
+                <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
+                <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
+                <!-- Neck (V-Neck) -->
+                <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                <!-- Sleeves -->
+                <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
+                    <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                    <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                <?php else: ?>
+                    <!-- Sleeveless Cross lines -->
+                    <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                    <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                <?php endif; ?>
+            </svg>
+        <?php endif; ?>
+
+        <div class="d-flex justify-content-between align-items-center px-1 my-1 gap-1">
+            <span class="small fw-bold" style="font-size: 10px;"><?= clean($rightLabel) ?>: <strong class="badge-boxed" dir="ltr"><?= clean($rightValue) ?></strong></span>
+            <span class="badge bg-light text-dark border font-latin text-truncate" style="font-size: 9.5px; max-width: 58%;"><?= clean($lot['product_name']) ?></span>
+        </div>
+
+        <div class="sketch-meta">
+            <div><span>DESIGN:</span> <strong dir="ltr"><?= clean($designDisplay) ?></strong></div>
+            <div><span>NUMBER:</span> <span dir="ltr"><?= clean($lot['product_code'] ?: '—') ?></span></div>
+            <div><span>YARN:</span> <span><?= clean($lot['yarn_type'] ?? 'Wool') ?></span></div>
+        </div>
+    </div>
+    <?php
+}
 ?>
 <!DOCTYPE html>
 <html lang="ur" dir="rtl">
@@ -404,6 +480,36 @@ $designDisplay = $lot['design_number'] ?: '39/26';
             display: flex;
             justify-content: space-between;
         }
+        /* Top Colors Detail Strip (Cutting Master) */
+        .colors-detail-bar {
+            border: 1px solid #000;
+            background: #f8fafc;
+            padding: 2px 6px;
+            margin-bottom: 4px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px 10px;
+            font-size: 11px;
+            line-height: 1.25;
+            border-radius: 2px;
+        }
+        .color-chip-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            background: #fff;
+            border: 1px solid #cbd5e1;
+            border-radius: 2px;
+            padding: 0 5px;
+            font-size: 10.5px;
+        }
+        .tbl-cutting-compact th,
+        .tbl-cutting-compact td {
+            padding: 1.5px 3px;
+            font-size: 11px;
+            line-height: 1.2;
+        }
 
         .copy-footer-note {
             font-size: 10px;
@@ -534,6 +640,30 @@ $designDisplay = $lot['design_number'] ?: '39/26';
                 max-height: 35mm !important;
                 min-height: 26mm !important;
                 height: 100% !important;
+            }
+            .section-cutting .sketch-svg {
+                min-height: 20mm !important;
+                max-height: 28mm !important;
+            }
+            .section-cutting .sketch-img-wrap {
+                height: 22mm !important;
+            }
+            .colors-detail-bar {
+                padding: 1px 4px !important;
+                margin-bottom: 1mm !important;
+                font-size: 9px !important;
+                line-height: 1.15 !important;
+                gap: 2px 6px !important;
+            }
+            .color-chip-item {
+                padding: 0 3px !important;
+                font-size: 8.5px !important;
+            }
+            .tbl-cutting-compact th,
+            .tbl-cutting-compact td {
+                padding: 0.8px 2px !important;
+                font-size: 9.2px !important;
+                line-height: 1.12 !important;
             }
             .sketch-meta {
                 font-size: 8.5px !important;
@@ -704,49 +834,7 @@ $designDisplay = $lot['design_number'] ?: '39/26';
 
             <!-- Col 3 (Left): Sweater Prototype Sketch / Photo & SAM Box -->
             <div class="col-3 section-col-flex">
-                <div class="sweater-card">
-                    <?php if ($sketchImagePath): ?>
-                        <div class="d-flex align-items-center justify-content-center p-1" style="height: 70px; background: #fff; border-radius: 2px; overflow: hidden;">
-                            <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Photo" class="sketch-img" style="max-height: 68px; max-width: 100%; object-fit: contain; margin: 0 auto; display: block;">
-                        </div>
-                    <?php else: ?>
-                        <svg class="sketch-svg" viewBox="0 0 160 140" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <!-- Body -->
-                            <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
-                            <!-- Ribbed Border -->
-                            <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
-                            <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
-                            <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
-                            <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
-                            <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
-                            <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
-                            <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
-                            <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
-                            <!-- Neck (V-Neck) -->
-                            <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                            <!-- Sleeves -->
-                            <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
-                                <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                                <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                            <?php else: ?>
-                                <!-- Sleeveless Cross lines -->
-                                <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                                <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                            <?php endif; ?>
-                        </svg>
-                    <?php endif; ?>
-
-                    <div class="d-flex justify-content-between align-items-center px-1 my-1">
-                        <span class="small fw-bold">mins: <strong class="badge-boxed" dir="ltr"><?= clean($samMins) ?></strong></span>
-                        <span class="badge bg-light text-dark border font-latin" style="font-size: 9.5px;"><?= clean($lot['product_name']) ?></span>
-                    </div>
-
-                    <div class="sketch-meta">
-                        <div><span>DESIGN:</span> <strong dir="ltr"><?= clean($designDisplay) ?></strong></div>
-                        <div><span>NUMBER:</span> <span dir="ltr"><?= clean($lot['product_code'] ?: '—') ?></span></div>
-                        <div><span>YARN:</span> <span><?= clean($lot['yarn_type'] ?? 'Wool') ?></span></div>
-                    </div>
-                </div>
+                <?php render_sweater_diagram_card($sketchImagePath, $lot, $designDisplay, 'mins', (string)$samMins, $sleevedQty); ?>
             </div>
         </div>
 
@@ -888,22 +976,28 @@ $designDisplay = $lot['design_number'] ?: '39/26';
     <!-- ======================================================================= -->
     <!-- SECTION 3: CUTTING MASTER SECTION (Cutting Master Copy) -->
     <!-- ======================================================================= -->
-    <?php if (in_array($copyFilter, ['all', 'cutting'])): ?>
-    <div class="form-section">
+    <?php if (in_array($copyFilter, ['all', 'cutting'])):
+        $totalColorsCount = count($colorSummary);
+        $cuttingCompact = ($totalColorsCount > 4);
+        $cutBadgeText = $hasAnatomy
+            ? ($sleevedQty > 0 && $sleevelessQty > 0 ? 'Mixed Cut' : ($sleevedQty > 0 ? 'With Sleeves' : 'Sleeveless'))
+            : 'Standard';
+    ?>
+    <div class="form-section section-cutting">
         <table class="header-grid-tbl">
             <tr>
-                <td style="width: 25%;">
+                <td style="width: 22%;">
                     <span class="lbl">Cutting Master:</span> <span class="val fw-bold">Ali Raza (Cutting Dept)</span>
                 </td>
-                <td style="width: 38%; text-align: center;">
-                    <span class="badge bg-dark text-white px-2 py-1" style="font-size: 11.5px;">
-                        Total Quantity: <?= number_format($totalLotPieces) ?> pcs 
-                        <?php if ($hasAnatomy): ?>
-                            (With Sleeves: <?= number_format($sleevedQty) ?> | Sleeveless: <?= number_format($sleevelessQty) ?>)
-                        <?php endif; ?>
+                <td style="width: 42%; text-align: center;">
+                    <span class="badge bg-primary text-white px-2 py-1 me-1" style="font-size: 11px;" dir="ltr">
+                        Total Colors: <?= $totalColorsCount ?>
+                    </span>
+                    <span class="badge bg-dark text-white px-2 py-1" style="font-size: 11px;" dir="ltr">
+                        Total Qty: <?= number_format($totalLotPieces) ?> pcs<?php if ($hasAnatomy): ?> (With Sleeves: <?= number_format($sleevedQty) ?> | Sleeveless: <?= number_format($sleevelessQty) ?>)<?php endif; ?>
                     </span>
                 </td>
-                <td style="width: 12%;">
+                <td style="width: 11%;">
                     <span class="lbl">Size:</span> <span class="badge-boxed" dir="ltr"><?= clean($sizeDisplay) ?></span>
                 </td>
                 <td style="width: 11%;">
@@ -915,96 +1009,108 @@ $designDisplay = $lot['design_number'] ?: '39/26';
             </tr>
         </table>
 
-        <!-- Dynamic Product-Centric Cutting Table (Roomy, Wide & Dynamic Columns) -->
-        <table class="tbl-grid tbl-cutting" style="table-layout: fixed; width: 100%;">
-            <thead>
-                <tr>
-                    <th style="width: 10%;">Sketch</th>
-                    <th style="width: 24%;">Color</th>
-                    <th style="width: 24%;">Product / Design Type</th>
-                    <th style="width: 14%;">With Sleeves</th>
-                    <th style="width: 14%;">Sleeveless</th>
-                    <th style="width: 14%;">Total Cut</th>
-                </tr>
-            </thead>
-            <tbody>
-                <?php 
-                $sumBazoCut = 0;
-                $sumSandoCut = 0;
-                $sumTotalCut = 0;
-                $cIndex = 0;
-                $totalColorsCount = count($colorSummary);
-                foreach ($colorSummary as $cs): 
-                    $cIndex++;
-                    $cQty = (int)$cs['total_qty'];
-                    if ($hasAnatomy && $totalLotPieces > 0) {
-                        if ($cIndex === $totalColorsCount) {
-                            $cBazo = max(0, $sleevedQty - $sumBazoCut);
-                            $cSando = max(0, $sleevelessQty - $sumSandoCut);
-                        } else {
-                            $cBazo = (int)round(($sleevedQty / $totalLotPieces) * $cQty);
-                            $cSando = max(0, $cQty - $cBazo);
-                        }
-                    } else {
-                        $cBazo = $cQty;
-                        $cSando = 0;
-                    }
-                    $sumBazoCut += $cBazo;
-                    $sumSandoCut += $cSando;
-                    $sumTotalCut += $cQty;
-                ?>
-                    <tr>
-                        <td class="p-1 text-center" style="vertical-align: middle;">
-                            <?php if ($sketchImagePath): ?>
-                                <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Sketch" style="max-height: 38px; max-width: 45px; object-fit: contain; display: block; margin: auto;">
-                            <?php else: ?>
-                                <svg class="sketch-svg" style="height: 32px; width: 100%; max-width: 40px; margin: auto; display: block;" viewBox="0 0 160 140" fill="none">
-                                    <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#fff"/>
-                                    <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#fff"/>
-                                    <?php if ($cBazo > 0): ?>
-                                        <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#fff"/>
-                                        <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#fff"/>
-                                    <?php endif; ?>
-                                </svg>
-                            <?php endif; ?>
-                        </td>
-                        <td>
-                            <div class="d-flex align-items-center justify-content-center gap-1">
-                                <span class="rounded-circle border d-inline-block" style="width: 8px; height: 8px; background: <?= clean($cs['hex_code']) ?>;"></span>
-                                <strong class="font-monospace" dir="ltr"><?= clean($cs['color_code']) ?></strong>
-                                <span>-</span>
-                                <span class="fw-bold"><?= clean($cs['color_name']) ?></span>
-                            </div>
-                        </td>
-                        <td class="fw-bold">
-                            <?= clean($lot['product_name']) ?>
-                            <?php if (!empty($lot['product_type']) && $lot['product_type'] !== $lot['product_name']): ?>
-                                <span class="text-muted small">(<?= clean($lot['product_type']) ?>)</span>
-                            <?php endif; ?>
-                        </td>
-                        <td class="fw-bold" dir="ltr"><?= (int)$cBazo ?></td>
-                        <td class="fw-bold text-muted" dir="ltr"><?= (int)$cSando ?></td>
-                        <td class="fw-bold" dir="ltr"><?= (int)$cQty ?></td>
-                    </tr>
+        <!-- Top Colors Detail Summary Bar (Visible above breakdown & product diagram) -->
+        <div class="colors-detail-bar">
+            <span class="fw-bold text-dark font-latin" dir="ltr">
+                Colors Detail (<?= $totalColorsCount ?>):
+            </span>
+            <?php if (!empty($colorSummary)): ?>
+                <?php foreach ($colorSummary as $cs): ?>
+                    <span class="color-chip-item" dir="ltr">
+                        <span class="rounded-circle border d-inline-block" style="width: 7px; height: 7px; background: <?= clean($cs['hex_code']) ?>;"></span>
+                        <strong><?= clean($cs['color_code']) ?></strong>
+                        <span><?= clean($cs['color_name']) ?>:</span>
+                        <strong><?= (int)$cs['total_qty'] ?></strong>
+                    </span>
                 <?php endforeach; ?>
-                <?php for ($i = count($colorSummary); $i < 3; $i++): ?>
-                    <tr>
-                        <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td>
-                    </tr>
-                <?php endfor; ?>
-            </tbody>
-            <tfoot>
-                <tr class="table-light fw-bold" style="background: #e9ecef !important;">
-                    <td colspan="3" class="text-start pe-3">Total Cut Breakdown:</td>
-                    <td dir="ltr"><?= (int)$sumBazoCut ?></td>
-                    <td dir="ltr"><?= (int)$sumSandoCut ?></td>
-                    <td dir="ltr"><?= (int)$sumTotalCut ?></td>
-                </tr>
-            </tfoot>
-        </table>
+            <?php else: ?>
+                <span class="text-muted small font-latin">No color variants recorded</span>
+            <?php endif; ?>
+        </div>
+
+        <div class="row g-2 align-items-stretch section-body-row">
+            <!-- Col 1 (Right in RTL): Color & Cutting Breakdown Table -->
+            <div class="col-9 section-col-flex">
+                <table class="tbl-grid tbl-cutting <?= $cuttingCompact ? 'tbl-cutting-compact' : '' ?>" style="table-layout: fixed; width: 100%;">
+                    <thead>
+                        <tr>
+                            <th style="width: 31%;">Color</th>
+                            <th style="width: 27%;">Product / Design Type</th>
+                            <th style="width: 14%;">With Sleeves</th>
+                            <th style="width: 14%;">Sleeveless</th>
+                            <th style="width: 14%;">Total Cut</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php 
+                        $sumBazoCut = 0;
+                        $sumSandoCut = 0;
+                        $sumTotalCut = 0;
+                        $cIndex = 0;
+                        foreach ($colorSummary as $cs): 
+                            $cIndex++;
+                            $cQty = (int)$cs['total_qty'];
+                            if ($hasAnatomy && $totalLotPieces > 0) {
+                                if ($cIndex === $totalColorsCount) {
+                                    $cBazo = max(0, $sleevedQty - $sumBazoCut);
+                                    $cSando = max(0, $sleevelessQty - $sumSandoCut);
+                                } else {
+                                    $cBazo = (int)round(($sleevedQty / $totalLotPieces) * $cQty);
+                                    $cSando = max(0, $cQty - $cBazo);
+                                }
+                            } else {
+                                $cBazo = $cQty;
+                                $cSando = 0;
+                            }
+                            $sumBazoCut += $cBazo;
+                            $sumSandoCut += $cSando;
+                            $sumTotalCut += $cQty;
+                        ?>
+                            <tr>
+                                <td>
+                                    <div class="d-flex align-items-center justify-content-center gap-1 text-truncate">
+                                        <span class="rounded-circle border d-inline-block flex-shrink-0" style="width: 8px; height: 8px; background: <?= clean($cs['hex_code']) ?>;"></span>
+                                        <strong class="font-monospace" dir="ltr"><?= clean($cs['color_code']) ?></strong>
+                                        <span>-</span>
+                                        <span class="fw-bold text-truncate"><?= clean($cs['color_name']) ?></span>
+                                    </div>
+                                </td>
+                                <td class="fw-bold text-truncate">
+                                    <?= clean($lot['product_name']) ?>
+                                    <?php if (!empty($lot['product_type']) && $lot['product_type'] !== $lot['product_name']): ?>
+                                        <span class="text-muted small">(<?= clean($lot['product_type']) ?>)</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="fw-bold" dir="ltr"><?= (int)$cBazo ?></td>
+                                <td class="fw-bold text-muted" dir="ltr"><?= (int)$cSando ?></td>
+                                <td class="fw-bold" dir="ltr"><?= (int)$cQty ?></td>
+                            </tr>
+                        <?php endforeach; ?>
+                        <?php for ($i = $totalColorsCount; $i < 3; $i++): ?>
+                            <tr>
+                                <td>&nbsp;</td><td></td><td></td><td></td><td></td>
+                            </tr>
+                        <?php endfor; ?>
+                    </tbody>
+                    <tfoot>
+                        <tr class="table-light fw-bold" style="background: #e9ecef !important;">
+                            <td colspan="2" class="text-start pe-3">Total Cut Breakdown (<?= $totalColorsCount ?> Colors):</td>
+                            <td dir="ltr"><?= (int)$sumBazoCut ?></td>
+                            <td dir="ltr"><?= (int)$sumSandoCut ?></td>
+                            <td dir="ltr"><?= (int)$sumTotalCut ?></td>
+                        </tr>
+                    </tfoot>
+                </table>
+            </div>
+
+            <!-- Col 2 (Left in RTL): Product Prototype Diagram Card (Matches Section 1) -->
+            <div class="col-3 section-col-flex">
+                <?php render_sweater_diagram_card($sketchImagePath, $lot, $designDisplay, 'Cut', $cutBadgeText, $sleevedQty, true); ?>
+            </div>
+        </div>
 
         <div class="copy-footer-note">
-            Copy #3: Cutting Department Traveller (Copy #3: Cutting Master Copy) — Dynamic Color & Design Breakdown
+            Copy #3: Cutting Department Traveller (Copy #3: Cutting Master Copy) — Product Diagram &amp; <?= $totalColorsCount ?>-Color Breakdown
         </div>
     </div>
     <?php endif; ?>
@@ -1020,41 +1126,49 @@ $designDisplay = $lot['design_number'] ?: '39/26';
     <!-- ======================================================================= -->
     <!-- SECTION 4: BAND PLATE / HAND PRINT EXPENSE -->
     <!-- ======================================================================= -->
-    <?php if (in_array($copyFilter, ['all', 'bandplate'])): ?>
+    <?php if (in_array($copyFilter, ['all', 'bandplate'])):
+        $bpCompact = (count($colorSummary) > 4);
+        $colSums = array_fill(0, count($bandPlateElements), 0);
+    ?>
     <div class="form-section">
         <table class="header-grid-tbl">
             <tr>
-                <td style="width: 38%;">
-                    <span class="lbl fw-bold">Band Plate Expense & Print Log</span>
+                <td style="width: 24%;">
+                    <span class="lbl fw-bold">Band Plate Expense &amp; Print</span>
                 </td>
-                <td style="width: 13%;">
+                <td style="width: 20%;">
+                    <span class="lbl">Operator:</span> <span class="val fw-bold"><?= clean($operatorDisplay) ?></span>
+                </td>
+                <td style="width: 14%;">
                     <span class="lbl">Size:</span> <span class="badge-boxed" dir="ltr"><?= clean($sizeDisplay) ?></span>
                 </td>
-                <td style="width: 13%;">
+                <td style="width: 12%;">
                     <span class="lbl">Design:</span> <span class="badge-boxed" dir="ltr"><?= clean($designDisplay) ?></span>
                 </td>
-                <td style="width: 12%;">
-                    <span class="lbl">Quantity:</span> <span class="badge-boxed" dir="ltr"><?= (int)$lot['total_pieces'] ?></span>
+                <td style="width: 10%;">
+                    <span class="lbl">Qty:</span> <span class="badge-boxed" dir="ltr"><?= (int)$lot['total_pieces'] ?></span>
                 </td>
-                <td style="width: 24%; text-align: left;">
+                <td style="width: 20%; text-align: left;">
                     <span class="lbl">Lot #:</span> <span class="badge-lot-dark" dir="ltr"><?= clean($lot['lot_number']) ?></span>
                 </td>
             </tr>
         </table>
 
-        <!-- Dynamic Product Elements Table (Print & Band Plate Only - No Back, No Sleeves, No Extra Total) -->
-        <table class="tbl-grid" style="table-layout: fixed; width: 100%;">
+        <!-- Dynamic Kharcha / Band Plate Elements Table (Excludes Front, Back, Sleeves) -->
+        <table class="tbl-grid <?= $bpCompact ? 'tbl-cutting-compact' : '' ?>" style="table-layout: fixed; width: 100%;">
             <thead>
                 <tr>
                     <th style="width: 28%;">Color (Color)</th>
                     <?php 
                     $elemColWidth = count($bandPlateElements) > 0 ? (72 / count($bandPlateElements)) : 72;
-                    foreach ($bandPlateElements as $elem): 
+                    foreach ($bandPlateElements as $elem):
+                        $fVal = (float)$elem['qty'];
+                        $fDisp = rtrim(rtrim(number_format($fVal, 2, '.', ''), '0'), '.');
                     ?>
                         <th style="width: <?= number_format($elemColWidth, 1) ?>%;">
                             <?= clean($elem['name']) ?>
-                            <?php if ($elem['qty'] > 1): ?>
-                                <span class="badge bg-light text-dark border px-1" dir="ltr">×<?= (int)$elem['qty'] ?></span>
+                            <?php if ($fVal > 0 && abs($fVal - 1.0) > 0.001): ?>
+                                <span class="badge bg-light text-dark border px-1" dir="ltr"><?= $fVal == 0.5 ? '÷2' : '×' . $fDisp ?></span>
                             <?php endif; ?>
                         </th>
                     <?php endforeach; ?>
@@ -1067,10 +1181,11 @@ $designDisplay = $lot['design_number'] ?: '39/26';
                 ?>
                     <tr>
                         <td class="fw-bold font-monospace" dir="ltr"><?= clean($cs['color_code']) ?> (<?= clean($cs['color_name']) ?>)</td>
-                        <?php foreach ($bandPlateElements as $elem): 
-                            $ePieces = $cQty * $elem['qty'];
+                        <?php foreach ($bandPlateElements as $eIdx => $elem): 
+                            $ePieces = (int)round($cQty * (float)$elem['qty']);
+                            $colSums[$eIdx] += $ePieces;
                         ?>
-                            <td class="fw-semibold" dir="ltr"><?= (int)$ePieces ?></td>
+                            <td class="fw-semibold" dir="ltr"><?= $ePieces ?></td>
                         <?php endforeach; ?>
                     </tr>
                 <?php endforeach; ?>
@@ -1083,10 +1198,27 @@ $designDisplay = $lot['design_number'] ?: '39/26';
                     </tr>
                 <?php endfor; ?>
             </tbody>
+            <tfoot>
+                <tr class="table-light fw-bold" style="background: #e9ecef !important;">
+                    <td class="text-start pe-2">Total:</td>
+                    <?php foreach ($bandPlateElements as $eIdx => $elem):
+                        $sumVal = $colSums[$eIdx] ?? 0;
+                    ?>
+                        <td dir="ltr">
+                            <?= (int)$sumVal ?>
+                            <?php if (!empty($elem['is_gala']) && $sumVal > 0):
+                                $div8 = ($sumVal % 8 === 0) ? (int)($sumVal / 8) : number_format($sumVal / 8, 2);
+                            ?>
+                                <span class="badge bg-white text-dark border ms-1" style="font-size: 9.5px;" title="Band Plate ÷ 8">÷8 = <?= $div8 ?></span>
+                            <?php endif; ?>
+                        </td>
+                    <?php endforeach; ?>
+                </tr>
+            </tfoot>
         </table>
 
         <div class="copy-footer-note">
-            Copy #4: Head Fit & Band Plate Record (Copy #4: Head Fit & Band Plate Record) — Dynamic Pattern Components
+            Copy #4: Head Fit &amp; Band Plate Record (Copy #4: Head Fit &amp; Band Plate Record) — Dynamic Pattern Components
         </div>
     </div>
     <?php endif; ?>

@@ -2,8 +2,10 @@
 error.log
 *.log
 
-# Backups (keep schema.sql, ignore generated dumps)
+# Backups (keep schema.sql, ignore generated dumps & update staging/backups)
 backups/*.sql
+backups/update_staging/
+backups/update_backups/
 !backups/.gitkeep
 
 # OS / Editor files

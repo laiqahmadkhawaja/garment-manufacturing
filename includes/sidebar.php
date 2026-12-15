@@ -168,5 +168,11 @@ $activeNav = $activeNav ?? 'dashboard';
             <i class="bi bi-sliders"></i>
             <span>Factory Settings & Users</span>
         </a>
+        <?php if (function_exists('has_role') && has_role('super_admin')): ?>
+        <a href="<?= BASE_URL ?>modules/settings/system_update.php" class="nav-link <?= $activeNav === 'system_update' ? 'active' : '' ?>">
+            <i class="bi bi-cloud-arrow-up-fill text-info"></i>
+            <span>System Update</span>
+        </a>
+        <?php endif; ?>
     </nav>
 </aside>

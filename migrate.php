@@ -6,59 +6,70 @@
  */
 require_once __DIR__ . '/config/config.php';
 
-$isCli = (php_sapi_name() === 'cli');
+$isEmbedded = !empty($MIGRATE_EMBEDDED) || !empty($GLOBALS['MIGRATE_EMBEDDED']);
+$isCli = (php_sapi_name() === 'cli') && !$isEmbedded;
 $db = get_db();
 
 $results = [];
+$GLOBALS['results'] = &$results;
+$GLOBALS['isCli'] = $isCli;
 $startTime = microtime(true);
 
-function add_log(string $title, string $status, string $message, string $type = 'success'): void {
-    global $results, $isCli;
-    $results[] = [
-        'title' => $title,
-        'status' => $status,
-        'message' => $message,
-        'type' => $type
-    ];
-    if ($isCli) {
-        $prefix = ($type === 'success') ? "[OK]" : (($type === 'warning') ? "[SKIP]" : "[ERR]");
-        echo "$prefix $title: $message\n";
+if (!function_exists('add_log')) {
+    function add_log(string $title, string $status, string $message, string $type = 'success'): void {
+        global $results, $isCli;
+        $results[] = [
+            'title' => $title,
+            'status' => $status,
+            'message' => $message,
+            'type' => $type
+        ];
+        if ($isCli) {
+            $prefix = ($type === 'success') ? "[OK]" : (($type === 'warning') ? "[SKIP]" : "[ERR]");
+            echo "$prefix $title: $message\n";
+        }
     }
 }
 
-function column_exists(PDO $db, string $table, string $column): bool {
-    $stmt = $db->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS 
-                          WHERE TABLE_SCHEMA = DATABASE() 
-                            AND TABLE_NAME = ? 
-                            AND COLUMN_NAME = ?");
-    $stmt->execute([$table, $column]);
-    return (int)$stmt->fetchColumn() > 0;
-}
-
-function add_column_safe(PDO $db, string $table, string $column, string $definition, ?string $afterCol = null, ?callable $onAdded = null): void {
-    try {
-        if (column_exists($db, $table, $column)) {
-            add_log("$table.$column", 'VERIFIED', "Column $column already exists.", 'success');
-            return;
-        }
-        $afterSql = ($afterCol !== null && column_exists($db, $table, $afterCol)) ? " AFTER `$afterCol`" : '';
-        $db->exec("ALTER TABLE `$table` ADD COLUMN `$column` $definition$afterSql");
-        if ($onAdded !== null) {
-            $onAdded($db);
-        }
-        add_log("$table.$column", 'ADDED', "Added missing column $column.", 'success');
-    } catch (Exception $e) {
-        add_log("$table.$column", 'FAILED', $e->getMessage(), 'danger');
+if (!function_exists('column_exists')) {
+    function column_exists(PDO $db, string $table, string $column): bool {
+        $stmt = $db->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS 
+                              WHERE TABLE_SCHEMA = DATABASE() 
+                                AND TABLE_NAME = ? 
+                                AND COLUMN_NAME = ?");
+        $stmt->execute([$table, $column]);
+        return (int)$stmt->fetchColumn() > 0;
     }
 }
 
-function get_column_extra(PDO $db, string $table, string $column): string {
-    $stmt = $db->prepare("SELECT EXTRA FROM information_schema.COLUMNS 
-                          WHERE TABLE_SCHEMA = DATABASE() 
-                            AND TABLE_NAME = ? 
-                            AND COLUMN_NAME = ?");
-    $stmt->execute([$table, $column]);
-    return strtoupper((string)$stmt->fetchColumn());
+if (!function_exists('add_column_safe')) {
+    function add_column_safe(PDO $db, string $table, string $column, string $definition, ?string $afterCol = null, ?callable $onAdded = null): void {
+        try {
+            if (column_exists($db, $table, $column)) {
+                add_log("$table.$column", 'VERIFIED', "Column $column already exists.", 'success');
+                return;
+            }
+            $afterSql = ($afterCol !== null && column_exists($db, $table, $afterCol)) ? " AFTER `$afterCol`" : '';
+            $db->exec("ALTER TABLE `$table` ADD COLUMN `$column` $definition$afterSql");
+            if ($onAdded !== null) {
+                $onAdded($db);
+            }
+            add_log("$table.$column", 'ADDED', "Added missing column $column.", 'success');
+        } catch (Exception $e) {
+            add_log("$table.$column", 'FAILED', $e->getMessage(), 'danger');
+        }
+    }
+}
+
+if (!function_exists('get_column_extra')) {
+    function get_column_extra(PDO $db, string $table, string $column): string {
+        $stmt = $db->prepare("SELECT EXTRA FROM information_schema.COLUMNS 
+                              WHERE TABLE_SCHEMA = DATABASE() 
+                                AND TABLE_NAME = ? 
+                                AND COLUMN_NAME = ?");
+        $stmt->execute([$table, $column]);
+        return strtoupper((string)$stmt->fetchColumn());
+    }
 }
 
 // =========================================================================
@@ -411,6 +422,14 @@ try {
 }
 
 $elapsed = round((microtime(true) - $startTime) * 1000, 2);
+
+// If embedded inside System Updater, return structured results cleanly
+if ($isEmbedded) {
+    return [
+        'results' => $results,
+        'elapsed_ms' => $elapsed
+    ];
+}
 
 // If CLI, end here
 if ($isCli) {

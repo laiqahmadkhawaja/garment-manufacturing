@@ -120,6 +120,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <h4 class="fw-bold mb-1 text-dark">Factory Settings & Administration</h4>
                 <p class="text-muted small mb-0">Company branding, user permissions and database disaster recovery</p>
             </div>
+            <a href="<?= BASE_URL ?>modules/settings/system_update.php" class="btn btn-primary btn-sm d-flex align-items-center gap-1 shadow-sm">
+                <i class="bi bi-cloud-arrow-up-fill"></i>
+                <span>System Update (ZIP / Folder)</span>
+            </a>
         </div>
 
         <ul class="nav nav-pills mb-4 gap-2" id="settingsTab" role="tablist">
