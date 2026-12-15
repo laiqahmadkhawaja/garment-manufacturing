@@ -35,6 +35,23 @@ function column_exists(PDO $db, string $table, string $column): bool {
     return (int)$stmt->fetchColumn() > 0;
 }
 
+function add_column_safe(PDO $db, string $table, string $column, string $definition, ?string $afterCol = null, ?callable $onAdded = null): void {
+    try {
+        if (column_exists($db, $table, $column)) {
+            add_log("$table.$column", 'VERIFIED', "Column $column already exists.", 'success');
+            return;
+        }
+        $afterSql = ($afterCol !== null && column_exists($db, $table, $afterCol)) ? " AFTER `$afterCol`" : '';
+        $db->exec("ALTER TABLE `$table` ADD COLUMN `$column` $definition$afterSql");
+        if ($onAdded !== null) {
+            $onAdded($db);
+        }
+        add_log("$table.$column", 'ADDED', "Added missing column $column.", 'success');
+    } catch (Exception $e) {
+        add_log("$table.$column", 'FAILED', $e->getMessage(), 'danger');
+    }
+}
+
 function get_column_extra(PDO $db, string $table, string $column): string {
     $stmt = $db->prepare("SELECT EXTRA FROM information_schema.COLUMNS 
                           WHERE TABLE_SCHEMA = DATABASE() 
@@ -49,6 +66,24 @@ function get_column_extra(PDO $db, string $table, string $column): string {
 // (Resolves MySQL Error 3105 on server)
 // =========================================================================
 try {
+    $db->exec("CREATE TABLE IF NOT EXISTS lot_operator_element_entries (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        lot_id INT NOT NULL,
+        element_id INT NOT NULL,
+        entry_date DATE NOT NULL,
+        operator1_id INT NULL,
+        operator1_pieces INT DEFAULT 0,
+        operator2_id INT NULL,
+        operator2_pieces INT DEFAULT 0,
+        total_pieces INT NOT NULL DEFAULT 0,
+        cut_pieces INT NOT NULL DEFAULT 0,
+        required_pieces INT NOT NULL DEFAULT 0,
+        minutes_spent DECIMAL(8,2) DEFAULT 0.00,
+        notes VARCHAR(255) NULL,
+        created_by INT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
     if (column_exists($db, 'lot_operator_element_entries', 'total_pieces')) {
         $extra = get_column_extra($db, 'lot_operator_element_entries', 'total_pieces');
         if (strpos($extra, 'GENERATED') !== false) {
@@ -71,99 +106,69 @@ try {
 // MIGRATION 2: ENSURE ALL COLUMNS IN lot_operator_element_entries
 // =========================================================================
 $loeColumns = [
-    'cut_pieces' => "ALTER TABLE lot_operator_element_entries ADD COLUMN cut_pieces INT NOT NULL DEFAULT 0 AFTER total_pieces",
-    'required_pieces' => "ALTER TABLE lot_operator_element_entries ADD COLUMN required_pieces INT NOT NULL DEFAULT 0 AFTER cut_pieces",
-    'minutes_spent' => "ALTER TABLE lot_operator_element_entries ADD COLUMN minutes_spent DECIMAL(8,2) DEFAULT 0.00 AFTER required_pieces",
-    'notes' => "ALTER TABLE lot_operator_element_entries ADD COLUMN notes VARCHAR(255) NULL AFTER minutes_spent",
-    'created_by' => "ALTER TABLE lot_operator_element_entries ADD COLUMN created_by INT NULL AFTER notes",
-    'created_at' => "ALTER TABLE lot_operator_element_entries ADD COLUMN created_at DATETIME DEFAULT CURRENT_TIMESTAMP AFTER created_by"
+    'cut_pieces'      => ["INT NOT NULL DEFAULT 0", 'total_pieces'],
+    'required_pieces' => ["INT NOT NULL DEFAULT 0", 'cut_pieces'],
+    'minutes_spent'   => ["DECIMAL(8,2) DEFAULT 0.00", 'required_pieces'],
+    'notes'           => ["VARCHAR(255) NULL", 'minutes_spent'],
+    'created_by'      => ["INT NULL", 'notes'],
+    'created_at'      => ["DATETIME DEFAULT CURRENT_TIMESTAMP", 'created_by'],
 ];
-
-foreach ($loeColumns as $col => $sql) {
-    try {
-        if (!column_exists($db, 'lot_operator_element_entries', $col)) {
-            $db->exec($sql);
-            add_log("lot_operator_element_entries.$col", 'ADDED', "Added missing column $col.", 'success');
-        } else {
-            add_log("lot_operator_element_entries.$col", 'VERIFIED', "Column $col already exists.", 'success');
-        }
-    } catch (Exception $e) {
-        add_log("lot_operator_element_entries.$col", 'FAILED', $e->getMessage(), 'danger');
-    }
+foreach ($loeColumns as $col => [$def, $after]) {
+    add_column_safe($db, 'lot_operator_element_entries', $col, $def, $after);
 }
 
 // =========================================================================
 // MIGRATION 3: ENSURE ALL REQUIRED COLUMNS IN lots TABLE
 // =========================================================================
 $lotColumns = [
-    'shift_type' => "ALTER TABLE lots ADD COLUMN shift_type ENUM('Single Shift', 'Double Shift') DEFAULT 'Single Shift' AFTER supervisor_name",
-    'machine_name' => "ALTER TABLE lots ADD COLUMN machine_name VARCHAR(100) NULL AFTER shift_type",
-    'night_operator_id' => "ALTER TABLE lots ADD COLUMN night_operator_id INT NULL AFTER operator_id",
-    'size_mode' => "ALTER TABLE lots ADD COLUMN size_mode ENUM('Single Size', 'Multi Size') DEFAULT 'Single Size' AFTER total_sizes",
-    'single_size_id' => "ALTER TABLE lots ADD COLUMN single_size_id INT NULL AFTER size_mode",
-    'has_anatomy_variants' => "ALTER TABLE lots ADD COLUMN has_anatomy_variants TINYINT(1) DEFAULT 0 AFTER single_size_id",
-    'anatomy_breakdown' => "ALTER TABLE lots ADD COLUMN anatomy_breakdown TEXT NULL AFTER has_anatomy_variants",
-    'measurements_json' => "ALTER TABLE lots ADD COLUMN measurements_json TEXT NULL AFTER anatomy_breakdown",
-    'sketch_image' => "ALTER TABLE lots ADD COLUMN sketch_image VARCHAR(255) NULL AFTER measurements_json"
+    'shift_type'           => ["ENUM('Single Shift', 'Double Shift') DEFAULT 'Single Shift'", 'supervisor_name'],
+    'machine_name'         => ["VARCHAR(100) NULL DEFAULT 'CMS 430'", 'shift_type'],
+    'operator_id'          => ["INT NULL", 'machine_name'],
+    'night_operator_id'    => ["INT NULL", 'operator_id'],
+    'size_mode'            => ["ENUM('Single Size', 'Multi Size') DEFAULT 'Single Size'", 'total_sizes'],
+    'single_size_id'       => ["INT NULL", 'size_mode'],
+    'has_anatomy_variants' => ["TINYINT(1) DEFAULT 0", 'single_size_id'],
+    'anatomy_breakdown'    => ["LONGTEXT NULL", 'has_anatomy_variants'],
+    'measurements_json'    => ["LONGTEXT NULL", 'anatomy_breakdown'],
+    'sketch_image'         => ["VARCHAR(255) NULL", 'measurements_json'],
 ];
-
-foreach ($lotColumns as $col => $sql) {
-    try {
-        if (!column_exists($db, 'lots', $col)) {
-            $db->exec($sql);
-            add_log("lots.$col", 'ADDED', "Added missing column $col.", 'success');
-        } else {
-            add_log("lots.$col", 'VERIFIED', "Column $col already exists.", 'success');
-        }
-    } catch (Exception $e) {
-        add_log("lots.$col", 'FAILED', $e->getMessage(), 'danger');
-    }
+foreach ($lotColumns as $col => [$def, $after]) {
+    add_column_safe($db, 'lots', $col, $def, $after);
 }
 
 // =========================================================================
 // MIGRATION 4: ENSURE WORKERS TABLE COLUMNS
 // =========================================================================
 $workerColumns = [
-    'worker_type' => "ALTER TABLE workers ADD COLUMN worker_type VARCHAR(50) DEFAULT 'Piece Rate' AFTER department_id",
-    'rate_per_minute' => "ALTER TABLE workers ADD COLUMN rate_per_minute DECIMAL(8,2) DEFAULT 2.50 AFTER daily_wage",
-    'default_rate' => "ALTER TABLE workers ADD COLUMN default_rate DECIMAL(10,2) DEFAULT 0.00 AFTER rate_per_minute"
+    'worker_type'     => ["VARCHAR(50) NOT NULL DEFAULT 'Piece Rate'", 'cnic'],
+    'rate_basis'      => ["ENUM('element_wise', 'whole_sweater') NOT NULL DEFAULT 'whole_sweater'", 'worker_type'],
+    'default_rate'    => ["DECIMAL(12,2) NOT NULL DEFAULT 0.00", 'department_id'],
+    'rate_per_minute' => ["DECIMAL(8,2) NOT NULL DEFAULT 2.50", 'default_rate'],
 ];
-
-foreach ($workerColumns as $col => $sql) {
-    try {
-        if (!column_exists($db, 'workers', $col)) {
-            $db->exec($sql);
-            add_log("workers.$col", 'ADDED', "Added missing column $col.", 'success');
-        } else {
-            add_log("workers.$col", 'VERIFIED', "Column $col already exists.", 'success');
-        }
-    } catch (Exception $e) {
-        add_log("workers.$col", 'FAILED', $e->getMessage(), 'danger');
-    }
+foreach ($workerColumns as $col => [$def, $after]) {
+    $cb = ($col === 'rate_basis')
+        ? function (PDO $db): void { $db->exec("UPDATE workers SET rate_basis = 'element_wise' WHERE worker_type = 'Minute Rate'"); }
+        : null;
+    add_column_safe($db, 'workers', $col, $def, $after, $cb);
 }
 
 // =========================================================================
 // MIGRATION 5: ENSURE PRODUCTION_ENTRIES TABLE COLUMNS
 // =========================================================================
-$peColumns = [
-    'shift' => "ALTER TABLE production_entries ADD COLUMN shift VARCHAR(50) NULL AFTER worker_id",
-    'minutes_per_piece' => "ALTER TABLE production_entries ADD COLUMN minutes_per_piece DECIMAL(8,2) DEFAULT 0.00 AFTER rate",
-    'worker_minute_rate' => "ALTER TABLE production_entries ADD COLUMN worker_minute_rate DECIMAL(8,2) DEFAULT 2.50 AFTER minutes_per_piece",
-    'total_minutes' => "ALTER TABLE production_entries ADD COLUMN total_minutes DECIMAL(10,2) DEFAULT 0.00 AFTER worker_minute_rate",
-    'created_by' => "ALTER TABLE production_entries ADD COLUMN created_by INT NULL AFTER notes"
-];
+try {
+    $db->exec("ALTER TABLE production_entries MODIFY COLUMN color_id INT NULL");
+    $db->exec("ALTER TABLE production_entries MODIFY COLUMN size_id INT NULL");
+} catch (Exception $e) {}
 
-foreach ($peColumns as $col => $sql) {
-    try {
-        if (!column_exists($db, 'production_entries', $col)) {
-            $db->exec($sql);
-            add_log("production_entries.$col", 'ADDED', "Added missing column $col.", 'success');
-        } else {
-            add_log("production_entries.$col", 'VERIFIED', "Column $col already exists.", 'success');
-        }
-    } catch (Exception $e) {
-        add_log("production_entries.$col", 'FAILED', $e->getMessage(), 'danger');
-    }
+$peColumns = [
+    'shift'              => ["VARCHAR(50) NULL DEFAULT 'General'", 'worker_id'],
+    'minutes_per_piece'  => ["DECIMAL(8,2) DEFAULT 0.00", 'rate'],
+    'worker_minute_rate' => ["DECIMAL(8,2) DEFAULT 2.50", 'minutes_per_piece'],
+    'total_minutes'      => ["DECIMAL(10,2) DEFAULT 0.00", 'worker_minute_rate'],
+    'created_by'         => ["INT NULL", 'notes'],
+];
+foreach ($peColumns as $col => [$def, $after]) {
+    add_column_safe($db, 'production_entries', $col, $def, $after);
 }
 
 // =========================================================================
@@ -176,14 +181,196 @@ try {
         `element_id` INT NOT NULL,
         `custom_sam_minutes` DECIMAL(8,2) NULL,
         `custom_piece_rate` DECIMAL(10,2) NULL,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         UNIQUE KEY `uk_worker_element` (`worker_id`, `element_id`),
         INDEX `idx_wer_worker` (`worker_id`),
         INDEX `idx_wer_element` (`element_id`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    if (!column_exists($db, 'worker_element_rates', 'created_at')) {
+        $db->exec("ALTER TABLE worker_element_rates ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER custom_piece_rate");
+        add_log('worker_element_rates.created_at', 'ADDED', 'Added missing created_at column.', 'success');
+    }
     add_log('Table worker_element_rates', 'VERIFIED', 'Custom worker rates table created / verified.', 'success');
 } catch (Exception $e) {
     add_log('Table worker_element_rates', 'FAILED', $e->getMessage(), 'danger');
+}
+
+// =========================================================================
+// MIGRATION 6B: ENSURE OPERATIONS, MATERIAL PURCHASES, SUPPLIER LEDGER & WAREHOUSE TRANSFERS
+// =========================================================================
+add_column_safe($db, 'operations', 'description', 'TEXT NULL', 'name');
+
+$mpColumns = [
+    'payment_status'    => ["ENUM('Paid', 'Partial', 'Credit') NOT NULL DEFAULT 'Credit'", 'total_amount'],
+    'paid_amount'       => ["DECIMAL(14,2) NOT NULL DEFAULT 0.00", 'payment_status'],
+    'balance_amount'    => ["DECIMAL(14,2) NOT NULL DEFAULT 0.00", 'paid_amount'],
+    'payment_method'    => ["VARCHAR(50) NULL", 'balance_amount'],
+    'account_id'        => ["INT NULL", 'payment_method'],
+    'payment_reference' => ["VARCHAR(100) NULL", 'account_id'],
+];
+foreach ($mpColumns as $col => [$def, $after]) {
+    add_column_safe($db, 'material_purchases', $col, $def, $after);
+}
+
+// =========================================================================
+// MIGRATION 6C: FULL SCHEMA PARITY (COLORS, DESIGNS, SIZES, ELEMENTS, DISPATCHES, ACCOUNTS)
+// =========================================================================
+add_column_safe($db, 'colors', 'color_code', 'VARCHAR(50) NULL', 'id');
+add_column_safe($db, 'colors', 'yarn_stock_kg', 'DECIMAL(12,2) NOT NULL DEFAULT 0.00', 'hex_code');
+add_column_safe($db, 'lot_variants', 'color_code', 'VARCHAR(50) NULL', 'color_id');
+add_column_safe($db, 'designs', 'sketch_image', 'VARCHAR(255) NULL', 'name');
+add_column_safe($db, 'designs', 'machine_type', "VARCHAR(60) DEFAULT 'CMS 430'", 'sketch_image');
+add_column_safe($db, 'designs', 'measurements_json', 'LONGTEXT NULL', 'machine_type');
+add_column_safe($db, 'sizes', 'measurements_json', 'LONGTEXT NULL', 'sort_order');
+
+add_column_safe($db, 'product_elements', 'multiplier', 'DECIMAL(8,2) NOT NULL DEFAULT 1.00', 'quantity');
+add_column_safe($db, 'product_elements', 'pieces_per_palla', 'DECIMAL(8,2) NOT NULL DEFAULT 1.00', 'multiplier');
+add_column_safe($db, 'product_elements', 'pallas_per_garment', 'DECIMAL(8,4) NOT NULL DEFAULT 1.0000', 'pieces_per_palla');
+add_column_safe($db, 'product_elements', 'rate_per_palla', 'DECIMAL(10,2) NOT NULL DEFAULT 0.00', 'pallas_per_garment');
+add_column_safe($db, 'product_elements', 'tracks_at_operator', 'TINYINT(1) DEFAULT 1', 'rate_per_palla');
+add_column_safe($db, 'product_elements', 'default_sam_minutes', 'DECIMAL(6,2) DEFAULT 0.00', 'tracks_at_operator');
+try {
+    $db->exec("ALTER TABLE product_elements MODIFY COLUMN quantity DECIMAL(8,2) NOT NULL DEFAULT 1.00");
+    $db->exec("ALTER TABLE product_elements MODIFY COLUMN multiplier DECIMAL(8,2) NOT NULL DEFAULT 1.00");
+} catch (Exception $e) {}
+
+add_column_safe($db, 'material_purchase_items', 'color_id', 'INT NULL', 'material_id');
+add_column_safe($db, 'materials', 'color_id', 'INT NULL', 'category');
+
+$dispColumns = [
+    'payment_status'    => ["ENUM('Credit', 'Partial', 'Paid') NOT NULL DEFAULT 'Credit'", 'total_value'],
+    'paid_amount'       => ["DECIMAL(14,2) NOT NULL DEFAULT 0.00", 'payment_status'],
+    'balance_amount'    => ["DECIMAL(14,2) NOT NULL DEFAULT 0.00", 'paid_amount'],
+    'payment_method'    => ["VARCHAR(50) NULL DEFAULT 'Cash'", 'balance_amount'],
+    'account_id'        => ["INT NULL DEFAULT NULL", 'payment_method'],
+    'payment_reference' => ["VARCHAR(100) NULL DEFAULT NULL", 'account_id'],
+];
+foreach ($dispColumns as $col => [$def, $after]) {
+    add_column_safe($db, 'dispatches', $col, $def, $after);
+}
+
+try {
+    $db->exec("CREATE TABLE IF NOT EXISTS garment_types (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(80) NOT NULL,
+        code VARCHAR(30) NULL,
+        sort_order INT DEFAULT 0,
+        is_active TINYINT(1) DEFAULT 1,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    add_log('Table garment_types', 'VERIFIED', 'Garment types table created / verified.', 'success');
+} catch (Exception $e) {
+    add_log('Table garment_types', 'FAILED', $e->getMessage(), 'danger');
+}
+
+foreach (['inventory_transactions', 'finished_goods_stock', 'packing_entries', 'dispatches', 'stock_adjustments'] as $tbl) {
+    try {
+        $db->exec("ALTER TABLE `$tbl` MODIFY COLUMN warehouse_id INT NULL DEFAULT NULL");
+    } catch (Exception $e) {}
+}
+try {
+    $db->exec("UPDATE departments SET code = CONCAT('DEP-', id) WHERE code IS NULL OR code = ''");
+    $db->exec("ALTER TABLE departments MODIFY COLUMN code VARCHAR(50) NULL DEFAULT NULL");
+    $db->exec("UPDATE product_categories SET code = CONCAT('CAT-', id) WHERE code IS NULL OR code = ''");
+    $db->exec("ALTER TABLE product_categories MODIFY COLUMN code VARCHAR(50) NULL DEFAULT NULL");
+} catch (Exception $e) {}
+
+try {
+    $db->exec("CREATE TABLE IF NOT EXISTS `account_transactions` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `account_id` INT NOT NULL,
+        `transaction_date` DATE NOT NULL,
+        `transaction_type` ENUM('Deposit', 'Withdrawal', 'Transfer In', 'Transfer Out', 'Customer Payment', 'Supplier Payment', 'Labour Payment', 'Expense', 'Opening Balance', 'Adjustment') NOT NULL,
+        `amount` DECIMAL(14,2) NOT NULL,
+        `debit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `credit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `running_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `related_account_id` INT NULL,
+        `reference_type` VARCHAR(50) NULL,
+        `reference_id` INT NULL,
+        `reference_no` VARCHAR(100) NULL,
+        `description` TEXT NULL,
+        `created_by` INT NULL,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_acc_date` (`account_id`, `transaction_date`),
+        FOREIGN KEY (`account_id`) REFERENCES `cash_bank_accounts`(`id`) ON DELETE CASCADE,
+        FOREIGN KEY (`related_account_id`) REFERENCES `cash_bank_accounts`(`id`) ON DELETE SET NULL,
+        FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    add_log('Table account_transactions', 'VERIFIED', 'Account transactions table created / verified.', 'success');
+} catch (Exception $e) {
+    add_log('Table account_transactions', 'FAILED', $e->getMessage(), 'danger');
+}
+
+try {
+    $db->exec("CREATE TABLE IF NOT EXISTS `supplier_ledger` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `supplier_id` INT NOT NULL,
+        `transaction_date` DATE NOT NULL,
+        `transaction_type` ENUM('Purchase', 'Payment', 'Return', 'Opening Balance') NOT NULL,
+        `reference_type` VARCHAR(50) NULL,
+        `reference_id` INT NULL,
+        `debit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `credit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `running_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `description` TEXT NULL,
+        `created_by` INT NULL,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_supp_date` (`supplier_id`, `transaction_date`),
+        FOREIGN KEY (`supplier_id`) REFERENCES `suppliers`(`id`) ON DELETE CASCADE,
+        FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    add_log('Table supplier_ledger', 'VERIFIED', 'Supplier ledger table created / verified.', 'success');
+} catch (Exception $e) {
+    add_log('Table supplier_ledger', 'FAILED', $e->getMessage(), 'danger');
+}
+
+try {
+    $db->exec("CREATE TABLE IF NOT EXISTS `warehouse_transfers` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `transfer_number` VARCHAR(50) NOT NULL UNIQUE,
+        `transfer_date` DATE NOT NULL,
+        `from_warehouse_id` INT NOT NULL,
+        `to_warehouse_id` INT NOT NULL,
+        `lot_id` INT NOT NULL,
+        `product_id` INT NOT NULL,
+        `design_id` INT NULL,
+        `color_id` INT NOT NULL,
+        `size_id` INT NOT NULL,
+        `quantity` INT NOT NULL,
+        `remarks` TEXT NULL,
+        `created_by` INT NULL,
+        `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_wt_from` (`from_warehouse_id`),
+        INDEX `idx_wt_to` (`to_warehouse_id`),
+        INDEX `idx_wt_lot` (`lot_id`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    add_log('Table warehouse_transfers', 'VERIFIED', 'Warehouse transfers table created / verified.', 'success');
+} catch (Exception $e) {
+    add_log('Table warehouse_transfers', 'FAILED', $e->getMessage(), 'danger');
+}
+
+try {
+    $db->exec("ALTER TABLE `inventory_transactions` MODIFY COLUMN `transaction_type` ENUM('Purchase', 'Material Issue', 'Material Return', 'Packing', 'Dispatch', 'Dispatch Return', 'Transfer In', 'Transfer Out', 'Adjustment') NOT NULL");
+    add_log('inventory_transactions.transaction_type', 'VERIFIED', 'ENUM supports Transfer In / Transfer Out.', 'success');
+} catch (Exception $e) {
+    add_log('inventory_transactions.transaction_type', 'FAILED', $e->getMessage(), 'danger');
+}
+
+// =========================================================================
+// MIGRATION 6D: CLEAN ORPHANED FOREIGN KEY ROWS (Prevents phpMyAdmin Import Error #1452)
+// =========================================================================
+try {
+    $cleaned = 0;
+    $cleaned += $db->exec("DELETE de FROM design_elements de LEFT JOIN designs d ON de.design_id = d.id WHERE d.id IS NULL");
+    $cleaned += $db->exec("UPDATE inventory_transactions it LEFT JOIN lots l ON it.lot_id = l.id SET it.lot_id = NULL WHERE it.lot_id IS NOT NULL AND l.id IS NULL");
+    $cleaned += $db->exec("DELETE loe FROM lot_operator_element_entries loe LEFT JOIN lots l ON loe.lot_id = l.id WHERE l.id IS NULL");
+    $cleaned += $db->exec("DELETE loe FROM lot_operator_element_entries loe LEFT JOIN product_elements pe ON loe.element_id = pe.id WHERE pe.id IS NULL");
+    $cleaned += $db->exec("DELETE lsh FROM lot_status_history lsh LEFT JOIN lots l ON lsh.lot_id = l.id WHERE l.id IS NULL");
+    add_log('FK Orphan Integrity', $cleaned > 0 ? 'REPAIRED' : 'VERIFIED', $cleaned > 0 ? "Cleaned $cleaned orphaned foreign-key references." : 'No orphaned foreign-key rows found.', 'success');
+} catch (Exception $e) {
+    add_log('FK Orphan Integrity', 'FAILED', $e->getMessage(), 'danger');
 }
 
 // =========================================================================

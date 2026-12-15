@@ -36,16 +36,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && isset($_POST['action']) 
     } else {
         $db->beginTransaction();
         try {
-            // Get latest running balance
-            $balStmt = $db->prepare("SELECT running_balance FROM customer_ledger WHERE customer_id = ? ORDER BY id DESC LIMIT 1");
-            $balStmt->execute([$customerId]);
-            $lastBal = $balStmt->fetchColumn();
-
-            if ($lastBal === false) {
-                $lastBal = (float)$customer['opening_balance'];
-            } else {
-                $lastBal = (float)$lastBal;
-            }
+            // Get latest running balance (materializes opening balance row if needed)
+            $lastBal = get_customer_ledger_last_balance($db, $customerId);
 
             // Payment reduces customer debt (credit)
             $newBal = $lastBal - $amount;
@@ -151,7 +143,7 @@ $dispStmt = $db->prepare("SELECT d.*, wh.name AS warehouse_name,
         FROM dispatch_items di JOIN products p ON di.product_id = p.id 
         WHERE di.dispatch_id = d.id) AS product_names
 FROM dispatches d
-JOIN warehouses wh ON d.warehouse_id = wh.id
+LEFT JOIN warehouses wh ON d.warehouse_id = wh.id
 WHERE d.customer_id = ?
 ORDER BY d.dispatch_date DESC, d.id DESC");
 $dispStmt->execute([$customerId]);

@@ -134,20 +134,20 @@ function initSearchableSelects(container = document) {
             entityType = 'operation';
         }
 
-        let searchPlaceholder = '🔍 Type to filter options...';
+        let searchPlaceholder = 'Type to filter options...';
         let emptyNoticeHtml = '<i class="bi bi-search me-1"></i> No matching options found';
         let defaultPlaceholder = '-- Select Option --';
 
         if (entityType === 'lot') {
-            searchPlaceholder = '🔍 Type lot # or product to filter...';
+            searchPlaceholder = 'Type lot # or product to filter...';
             emptyNoticeHtml = '<i class="bi bi-inbox me-1"></i> No matching lots found';
             defaultPlaceholder = '-- Select Lot --';
         } else if (entityType === 'worker') {
-            searchPlaceholder = '🔍 Type worker name, code (WRK-), or wage type...';
+            searchPlaceholder = 'Type worker name, code (WRK-), or wage type...';
             emptyNoticeHtml = '<i class="bi bi-person-x me-1"></i> No matching workers/operators found';
             defaultPlaceholder = '-- Select Worker / Operator --';
         } else if (entityType === 'operation') {
-            searchPlaceholder = '🔍 Type stage name, #, or dept to filter...';
+            searchPlaceholder = 'Type stage name, #, or dept to filter...';
             emptyNoticeHtml = '<i class="bi bi-gear me-1"></i> No matching operations found';
             defaultPlaceholder = '-- Select Operation / Stage --';
         }
@@ -165,10 +165,10 @@ function initSearchableSelects(container = document) {
         // Hide native select offscreen while maintaining form submit and DOM accessibility
         select.classList.add('searchable-native-hidden');
 
-        // Create Trigger Button
+        // Create Trigger Button (avoid Bootstrap .form-select class so we don't render double chevrons)
         const trigger = document.createElement('button');
         trigger.type = 'button';
-        trigger.className = 'btn searchable-lot-trigger form-select text-start d-flex justify-content-between align-items-center w-100 ' + 
+        trigger.className = 'btn searchable-lot-trigger text-start d-flex justify-content-between align-items-center w-100 ' + 
                             (isSm ? 'form-select-sm ' : '');
         if (select.classList.contains('fw-bold')) trigger.classList.add('fw-bold');
         if (select.classList.contains('fw-semibold')) trigger.classList.add('fw-semibold');

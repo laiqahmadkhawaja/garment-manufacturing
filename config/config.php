@@ -43,11 +43,17 @@ function get_db(): PDO {
         ];
         try {
             $instance = new PDO($dsn, DB_USER, DB_PASS, $options);
+            try {
+                $instance->exec("SET SESSION sql_mode = (SELECT REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', ''))");
+            } catch (Throwable $ignore) {}
         } catch (PDOException $e) {
             // Smart local fallback: if running on local environment and DB_PASS failed, try empty password
             if (!empty(DB_PASS) && (DB_HOST === '127.0.0.1' || DB_HOST === 'localhost')) {
                 try {
                     $instance = new PDO($dsn, DB_USER, '', $options);
+                    try {
+                        $instance->exec("SET SESSION sql_mode = (SELECT REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', ''))");
+                    } catch (Throwable $ignore) {}
                     return $instance;
                 } catch (PDOException $e2) {
                     // Fall through to original exception reporting
@@ -1094,5 +1100,57 @@ function redirect_next_production_step(int $lotId, int $operationId, string $mes
         $message .= " — All workflow stages for this lot are complete!";
         redirect("modules/production/index.php?lot_id=$lotId", $message);
     }
+}
+
+/**
+ * Fetch a worker's latest ledger running balance, materializing their opening_balance
+ * row in worker_ledger if no ledger rows exist yet so SUM(credit)-SUM(debit) stays in sync.
+ */
+function get_worker_ledger_last_balance(PDO $db, int $workerId): float {
+    $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
+    $balStmt->execute([$workerId]);
+    $lastBal = $balStmt->fetchColumn();
+    if ($lastBal !== false) {
+        return (float)$lastBal;
+    }
+
+    $wStmt = $db->prepare("SELECT opening_balance, joining_date FROM workers WHERE id = ?");
+    $wStmt->execute([$workerId]);
+    $wRow = $wStmt->fetch();
+    $openBal = $wRow ? (float)$wRow['opening_balance'] : 0.00;
+    if ($openBal != 0.0) {
+        $credit = $openBal > 0 ? $openBal : 0.00;
+        $debit = $openBal < 0 ? abs($openBal) : 0.00;
+        $txDate = !empty($wRow['joining_date']) ? $wRow['joining_date'] : date('Y-m-d');
+        $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, debit, credit, running_balance, description, created_by)
+                      VALUES (?, ?, 'Opening Balance', 'OPENING', ?, ?, ?, 'Initial opening balance', ?)")
+           ->execute([$workerId, $txDate, $debit, $credit, $openBal, $_SESSION['user_id'] ?? null]);
+    }
+    return $openBal;
+}
+
+/**
+ * Fetch a customer's latest ledger running balance, materializing their opening_balance
+ * row in customer_ledger if no ledger rows exist yet so SUM(debit)-SUM(credit) stays in sync.
+ */
+function get_customer_ledger_last_balance(PDO $db, int $customerId): float {
+    $balStmt = $db->prepare("SELECT running_balance FROM customer_ledger WHERE customer_id = ? ORDER BY id DESC LIMIT 1");
+    $balStmt->execute([$customerId]);
+    $lastBal = $balStmt->fetchColumn();
+    if ($lastBal !== false) {
+        return (float)$lastBal;
+    }
+
+    $cStmt = $db->prepare("SELECT opening_balance FROM customers WHERE id = ?");
+    $cStmt->execute([$customerId]);
+    $openBal = (float)$cStmt->fetchColumn();
+    if ($openBal != 0.0) {
+        $debit = $openBal > 0 ? $openBal : 0.00;
+        $credit = $openBal < 0 ? abs($openBal) : 0.00;
+        $db->prepare("INSERT INTO customer_ledger (customer_id, transaction_date, transaction_type, reference_type, debit, credit, running_balance, description, created_by)
+                      VALUES (?, CURRENT_DATE(), 'Opening Balance', 'OPENING', ?, ?, ?, 'Initial opening balance', ?)")
+           ->execute([$customerId, $debit, $credit, $openBal, $_SESSION['user_id'] ?? null]);
+    }
+    return $openBal;
 }
 

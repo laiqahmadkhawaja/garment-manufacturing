@@ -10,7 +10,7 @@ require_login();
 $customerId = (int)($_GET['customer_id'] ?? $_GET['id'] ?? 0);
 $db = get_db();
 
-$allCustomers = $db->query("SELECT id, name, company_name, phone FROM customers WHERE is_active = 1 ORDER BY name ASC")->fetchAll();
+$allCustomers = $db->query("SELECT id, name, contact_person, phone FROM customers WHERE is_active = 1 ORDER BY name ASC")->fetchAll();
 
 if ($customerId <= 0 && !empty($allCustomers)) {
     $customerId = (int)$allCustomers[0]['id'];

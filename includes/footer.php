@@ -6,7 +6,7 @@ $flashMessages = get_flash_messages();
 ?>
     <footer class="app-footer py-3 px-4 border-top bg-white text-muted small text-center text-md-start d-flex flex-column flex-md-row justify-content-between align-items-center">
         <div>
-            &copy; <?= date('Y') ?> <strong><?= clean(get_setting('company_name', 'Garment ERP')) ?></strong>. All rights reserved.
+            &copy; <?= date('Y') ?> <strong><?= clean(rtrim(get_setting('company_name', 'Garment ERP'), '.')) ?></strong>. All rights reserved.
         </div>
         <div class="mt-2 mt-md-0 text-secondary">
             <span>Garment Production & Labour Management System v<?= APP_VERSION ?></span>
@@ -23,7 +23,7 @@ $flashMessages = get_flash_messages();
 <?php if (($activeNav ?? '') === 'dashboard'): ?>
 <script src="<?= BASE_URL ?>assets/js/chart.min.js"></script>
 <?php endif; ?>
-<script src="<?= BASE_URL ?>assets/js/app.js"></script>
+<script src="<?= BASE_URL ?>assets/js/app.js?v=<?= @filemtime(__DIR__ . '/../assets/js/app.js') ?: APP_VERSION ?>"></script>
 
 <!-- Trigger Flash Messages as Toasts or Alerts -->
 <?php if (!empty($flashMessages)): ?>

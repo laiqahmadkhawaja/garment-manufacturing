@@ -266,8 +266,6 @@ html, body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-}
-    justify-content: space-between;
     background-color: #ffffff;
 }
 
@@ -290,6 +288,30 @@ html, body {
     padding: 0.6rem 0.85rem;
     color: var(--text-primary);
     transition: all 0.15s ease;
+}
+
+.form-select {
+    padding-right: 2.25rem;
+}
+
+.form-control-sm, .form-select-sm {
+    padding: 0.28rem 0.55rem;
+    font-size: 0.82rem;
+    border-radius: 6px;
+}
+
+.form-select-sm {
+    padding-right: 1.85rem;
+}
+
+.input-group > input[type="number"].form-control {
+    min-width: 68px;
+}
+
+input[type="date"].form-control,
+input[type="date"].form-control-sm {
+    padding-left: 0.5rem;
+    padding-right: 0.45rem;
 }
 
 .form-control:focus, .form-select:focus {

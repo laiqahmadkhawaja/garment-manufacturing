@@ -41,6 +41,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } else {
         $db->beginTransaction();
         try {
+            $wInfoStmt = $db->prepare("SELECT id, name, code, opening_balance FROM workers WHERE id = ?");
+            $wInfoStmt->execute([$workerId]);
+            $worker = $wInfoStmt->fetch();
+            if (!$worker) {
+                throw new Exception('Selected worker record not found.');
+            }
+
             $payNum = generate_doc_number('PAY-', 'worker_payments', 'payment_number');
 
             // 1. Insert Payment Record
@@ -62,17 +69,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $paymentId = (int)$db->lastInsertId();
 
             // 2. Insert Debit Transaction in Worker Ledger
-            // Get last running balance
-            $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
-            $balStmt->execute([$workerId]);
-            $lastBal = $balStmt->fetchColumn();
-            if ($lastBal === false) {
-                $wStmt = $db->prepare("SELECT opening_balance FROM workers WHERE id = ?");
-                $wStmt->execute([$workerId]);
-                $lastBal = (float)$wStmt->fetchColumn();
-            } else {
-                $lastBal = (float)$lastBal;
-            }
+            $lastBal = get_worker_ledger_last_balance($db, $workerId);
 
             // Debit reduces factory liability (decreases running payable balance)
             $newBal = $lastBal - $amount;

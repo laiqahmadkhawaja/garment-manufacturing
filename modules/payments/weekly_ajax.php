@@ -66,15 +66,8 @@ try {
         ]);
         $paymentId = (int)$db->lastInsertId();
 
-        // 2. Fetch last running balance
-        $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
-        $balStmt->execute([$workerId]);
-        $lastBal = $balStmt->fetchColumn();
-        if ($lastBal === false) {
-            $lastBal = (float)$worker['opening_balance'];
-        } else {
-            $lastBal = (float)$lastBal;
-        }
+        // 2. Fetch last running balance (materializes opening balance row if needed)
+        $lastBal = get_worker_ledger_last_balance($db, $workerId);
 
         // 3. New running balance (Payment debit reduces factory liability)
         $newBal = $lastBal - $amount;
@@ -185,15 +178,8 @@ try {
             ]);
             $paymentId = (int)$db->lastInsertId();
 
-            // Last balance
-            $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
-            $balStmt->execute([$wId]);
-            $lastBal = $balStmt->fetchColumn();
-            if ($lastBal === false) {
-                $lastBal = (float)$wRow['opening_balance'];
-            } else {
-                $lastBal = (float)$lastBal;
-            }
+            // Last balance (materializes opening balance row if needed)
+            $lastBal = get_worker_ledger_last_balance($db, $wId);
 
             $newBal = $lastBal - $amt;
 

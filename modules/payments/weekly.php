@@ -449,16 +449,15 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
                     <div class="row g-2 align-items-end">
                         <!-- Settlement Cutoff Date (To Date) -->
-                        <div class="col-12 col-sm-6 col-md-2">
-                            <label class="form-label small fw-bold text-dark mb-1 d-flex justify-content-between align-items-center">
-                                <span><i class="bi bi-calendar-check text-primary me-1"></i>Settlement Date</span>
-                                <small class="text-muted">Calculation Date</small>
+                        <div class="col-12 col-sm-6 col-md-3 col-lg-2">
+                            <label class="form-label small fw-bold text-dark mb-1">
+                                <i class="bi bi-calendar-check text-primary me-1"></i>Settlement Date
                             </label>
                             <input type="date" name="date_to" id="inp_date_to" class="form-control form-control-sm fw-bold border-primary" value="<?= clean($dateTo) ?>">
                         </div>
 
                         <!-- From Date -->
-                        <div class="col-12 col-sm-6 col-md-2">
+                        <div class="col-12 col-sm-6 col-md-3 col-lg-2">
                             <label class="form-label small fw-bold text-muted mb-1 d-flex justify-content-between align-items-center">
                                 <span>From Date</span>
                                 <button type="button" class="btn btn-link btn-xs p-0 text-decoration-none" id="btn_quick_7days" title="Set to 7 days ending on Settlement Date" style="font-size: 11px;">
@@ -469,7 +468,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Search -->
-                        <div class="col-12 col-sm-6 col-md-2">
+                        <div class="col-12 col-sm-6 col-md-6 col-lg-4">
                             <label class="form-label small fw-bold text-muted mb-1">Search</label>
                             <div class="input-group input-group-sm">
                                 <span class="input-group-text"><i class="bi bi-search"></i></span>
@@ -478,7 +477,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Department -->
-                        <div class="col-6 col-sm-6 col-md-2">
+                        <div class="col-6 col-sm-6 col-md-4 col-lg-2">
                             <label class="form-label small fw-bold text-muted mb-1">Department</label>
                             <select name="department_id" class="form-select form-select-sm">
                                 <option value="">-- All Departments --</option>
@@ -491,7 +490,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Wage Type -->
-                        <div class="col-6 col-sm-6 col-md-2">
+                        <div class="col-6 col-sm-6 col-md-4 col-lg-2">
                             <label class="form-label small fw-bold text-muted mb-1">Wage Type</label>
                             <select name="wage_type" class="form-select form-select-sm">
                                 <option value="">-- All Wage Types --</option>
@@ -503,7 +502,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Balance Status -->
-                        <div class="col-6 col-sm-6 col-md-2">
+                        <div class="col-6 col-sm-6 col-md-3 mt-2">
                             <label class="form-label small fw-bold text-muted mb-1">Status</label>
                             <select name="balance_status" class="form-select form-select-sm">
                                 <option value="">-- All Workers --</option>
@@ -514,7 +513,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Lot Filter -->
-                        <div class="col-12 col-md-3 mt-2">
+                        <div class="col-12 col-md-5 mt-2">
                             <label class="form-label small fw-bold text-muted mb-1">Filter by Specific Lot</label>
                             <select name="lot_id" class="form-select form-select-sm searchable-lot">
                                 <option value="">-- All Lots in Period --</option>
@@ -579,7 +578,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <!-- Quick Day Switcher Buttons -->
                             <div class="btn-group btn-group-sm ms-1" role="group">
                                 <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2 btn-set-pay-date <?= ($paymentDateDefault === $today) ? 'active fw-bold' : '' ?>" data-date="<?= $today ?>">
-                                    Today (Today)
+                                    Today
                                 </button>
                                 <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2 btn-set-pay-date <?= ($paymentDateDefault === $yesterday) ? 'active fw-bold' : '' ?>" data-date="<?= $yesterday ?>">
                                     Yesterday
@@ -588,7 +587,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <i class="bi bi-check2-circle text-warning-emphasis"></i> Thu
                                 </button>
                                 <button type="button" class="btn btn-xs btn-outline-success py-1 px-2 btn-set-pay-date <?= ($paymentDateDefault === $lastFriday) ? 'active fw-bold' : '' ?>" data-date="<?= $lastFriday ?>">
-                                    Friday (Fri)
+                                    Fri
                                 </button>
                             </div>
                         </div>
@@ -674,10 +673,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <th style="width: 45px;">#</th>
                                     <th style="min-width: 190px;">Worker & Dept</th>
                                     <th style="min-width: 120px;">Lots Worked</th>
-                                    <th class="text-end" style="min-width: 100px; white-space: nowrap;">Period Earned<br><small class="text-muted fw-normal">Period Earned</small></th>
-                                    <th class="text-end" style="min-width: 100px; white-space: nowrap;">Period Paid<br><small class="text-muted fw-normal">Period Paid</small></th>
-                                    <th class="text-end" style="min-width: 120px; white-space: nowrap;">Net Balance<br><small class="text-muted fw-normal">Net Balance</small></th>
-                                    <th class="text-end" style="min-width: 110px; white-space: nowrap;">Last Paid<br><small class="text-muted fw-normal">Last Paid</small></th>
+                                    <th class="text-end" style="min-width: 100px; white-space: nowrap;">Period Earned</th>
+                                    <th class="text-end" style="min-width: 100px; white-space: nowrap;">Period Paid</th>
+                                    <th class="text-end" style="min-width: 120px; white-space: nowrap;">Net Balance</th>
+                                    <th class="text-end" style="min-width: 110px; white-space: nowrap;">Last Paid</th>
                                     <th class="text-end no-print" style="width: 215px; min-width: 215px;">
                                         Paying Now *
                                         <div class="mt-1">
@@ -1340,12 +1339,15 @@ document.addEventListener('DOMContentLoaded', function() {
             let filledCount = 0;
             let totalFilled = 0;
             document.querySelectorAll('#tblWeeklyWorkers tbody tr.worker-row').forEach(tr => {
+                if (tr.style.display === 'none') return;
                 const lastPaid = parseFloat(tr.dataset.lastPaid) || 0;
                 const wId = tr.dataset.workerId;
                 const inp = document.getElementById('inp_pay_' + wId);
+                const chk = tr.querySelector('.chk-worker-select');
                 if (inp) {
                     if (lastPaid > 0) {
                         inp.value = lastPaid.toFixed(2);
+                        if (chk) chk.checked = true;
                         tr.classList.remove('worker-skipped');
                         const badge = tr.querySelector('.badge-skipped');
                         if (badge) badge.remove();
@@ -1353,16 +1355,15 @@ document.addEventListener('DOMContentLoaded', function() {
                         totalFilled += lastPaid;
                     } else {
                         inp.value = '0.00';
+                        if (chk) chk.checked = false;
                     }
                 }
             });
-            // Crucial: Checkboxes remain unselected so bulk disburse is never accidental.
-            // User pays individually by clicking "Pay" on the workers they want to disburse!
             updateLiveSummary();
             if (typeof showToast === 'function') {
-                showToast(`Last week disbursements auto-filled for ${filledCount} workers (Total: Rs. ${totalFilled.toLocaleString()}). Click Pay next to each worker to disburse.`, 'success');
+                showToast(`Last week disbursements auto-filled for ${filledCount} workers (Total: Rs. ${totalFilled.toLocaleString()}). Click Pay or Pay Selected to disburse.`, 'success');
             } else {
-                alert(`Last week payment amounts filled for ${filledCount} workers. Click 'Pay' on the workers you want to disburse.`);
+                alert(`Last week payment amounts filled for ${filledCount} workers. Click 'Pay' or 'Pay Selected' to disburse.`);
             }
         });
     }
@@ -1373,12 +1374,15 @@ document.addEventListener('DOMContentLoaded', function() {
             let filledCount = 0;
             let totalFilled = 0;
             document.querySelectorAll('#tblWeeklyWorkers tbody tr.worker-row').forEach(tr => {
+                if (tr.style.display === 'none') return;
                 const curBal = parseFloat(tr.dataset.currentBalance) || 0;
                 const wId = tr.dataset.workerId;
                 const inp = document.getElementById('inp_pay_' + wId);
+                const chk = tr.querySelector('.chk-worker-select');
                 if (inp) {
                     if (curBal > 0) {
                         inp.value = curBal.toFixed(2);
+                        if (chk) chk.checked = true;
                         tr.classList.remove('worker-skipped');
                         const badge = tr.querySelector('.badge-skipped');
                         if (badge) badge.remove();
@@ -1386,6 +1390,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         totalFilled += curBal;
                     } else {
                         inp.value = '0.00';
+                        if (chk) chk.checked = false;
                     }
                 }
             });

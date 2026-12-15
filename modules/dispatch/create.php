@@ -19,7 +19,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     check_csrf();
     $customerId = (int)($_POST['customer_id'] ?? 0);
     $dispatchDate = trim($_POST['dispatch_date'] ?? date('Y-m-d'));
-    $warehouseId = (int)($_POST['warehouse_id'] ?? 1);
+    $warehouseId = !empty($_POST['warehouse_id']) ? (int)$_POST['warehouse_id'] : get_default_warehouse_id('finished');
     $challanNo = trim($_POST['challan_no'] ?? '');
     $vehicleDetails = trim($_POST['vehicle_details'] ?? '');
     $notes = trim($_POST['notes'] ?? '');
@@ -209,16 +209,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
             // 5. Update Customer Ledger
             if ($grandTotalValue > 0) {
-                $cbalStmt = $db->prepare("SELECT running_balance FROM customer_ledger WHERE customer_id = ? ORDER BY id DESC LIMIT 1");
-                $cbalStmt->execute([$customerId]);
-                $lastCbal = $cbalStmt->fetchColumn();
-                if ($lastCbal === false) {
-                    $cQuery = $db->prepare("SELECT opening_balance FROM customers WHERE id = ?");
-                    $cQuery->execute([$customerId]);
-                    $lastCbal = (float)$cQuery->fetchColumn();
-                } else {
-                    $lastCbal = (float)$lastCbal;
-                }
+                $lastCbal = get_customer_ledger_last_balance($db, $customerId);
 
                 $lotNums = array_map(function($l) { return 'LOT #' . $l['lot_number']; }, $affectedLots);
                 $dispDesc = "Dispatch #$dispNum (Challan #$challanNo) - {$grandTotalPieces} pcs across " . implode(', ', $lotNums);
@@ -306,7 +297,7 @@ $sqlStock = "SELECT fg.*, p.name AS product_name, d.design_number, c.name AS col
              JOIN colors c ON fg.color_id = c.id 
              JOIN sizes s ON fg.size_id = s.id 
              JOIN lots l ON fg.lot_id = l.id 
-             JOIN warehouses wh ON fg.warehouse_id = wh.id 
+             LEFT JOIN warehouses wh ON fg.warehouse_id = wh.id 
              WHERE fg.current_stock > 0";
 if ($preselectedLotId > 0) {
     $sqlStock .= " ORDER BY (fg.lot_id = $preselectedLotId) DESC, l.id DESC, p.name ASC";

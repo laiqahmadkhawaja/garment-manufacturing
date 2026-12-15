@@ -128,11 +128,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         <?php endif; ?>
 
-        <div class="card-modern" style="max-width: 900px;">
+        <div class="card-modern shadow-sm border-0">
             <div class="card-modern-header">
                 <h6 class="fw-bold mb-0 text-dark">Artisan Profile Information</h6>
             </div>
-            <div class="card-modern-body">
+            <div class="card-modern-body p-4">
                 <form method="POST" action="">
                     <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
 
@@ -150,7 +150,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <input type="text" name="phone" class="form-control" placeholder="0300-1234567" value="<?= clean($_POST['phone'] ?? '') ?>">
                         </div>
 
-                        <div class="col-12 col-md-3">
+                        <div class="col-12 col-md-4">
                             <label class="form-label fw-bold text-dark">Wage / Worker Type *</label>
                             <?php $selType = $_POST['worker_type'] ?? 'Piece Rate'; ?>
                             <select name="worker_type" id="wrk_type" class="form-select fw-semibold border-primary">
@@ -161,7 +161,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <option value="Contractor" <?= $selType === 'Contractor' ? 'selected' : '' ?>>🤝 Contractor</option>
                             </select>
                         </div>
-                        <div class="col-12 col-md-3">
+                        <div class="col-12 col-md-4">
                             <label class="form-label">Primary Department</label>
                             <select name="department_id" id="wrk_dept" class="form-select">
                                 <option value="">-- Select Department --</option>
@@ -170,7 +170,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <?php endforeach; ?>
                             </select>
                         </div>
-                        <div class="col-12 col-md-3">
+                        <div class="col-12 col-md-4">
                             <label class="form-label fw-bold text-dark">Rate & Work Basis *</label>
                             <select name="rate_basis" id="wrk_rate_basis" class="form-select fw-semibold border-primary">
                                 <option value="whole_sweater" <?= (isset($_POST['rate_basis']) && $_POST['rate_basis'] === 'whole_sweater') ? 'selected' : '' ?>>👕 Whole Sweaters (Tailoring, Buttons, Pressing)</option>
@@ -180,7 +180,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Piece Rate -->
-                        <div class="col-12 col-md-3" id="grp_piece_rate">
+                        <div class="col-12 col-md-6" id="grp_piece_rate">
                             <label class="form-label fw-bold text-primary" id="lbl_piece_rate">Default Piece Rate *</label>
                             <div class="input-group">
                                 <span class="input-group-text bg-primary text-white fw-bold">Rs.</span>
@@ -191,7 +191,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
 
                         <!-- Minute Rate -->
-                        <div class="col-12 col-md-3" id="grp_min_rate">
+                        <div class="col-12 col-md-6" id="grp_min_rate">
                             <label class="form-label fw-semibold text-success">Minute Rate *</label>
                             <div class="input-group">
                                 <span class="input-group-text bg-success text-white fw-bold">Rs.</span>

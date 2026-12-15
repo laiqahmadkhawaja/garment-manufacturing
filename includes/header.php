@@ -24,7 +24,7 @@ $user = current_user();
     <!-- Offline Local CSS -->
     <link rel="stylesheet" href="<?= BASE_URL ?>assets/css/bootstrap.min.css">
     <link rel="stylesheet" href="<?= BASE_URL ?>assets/css/bootstrap-icons.css">
-    <link rel="stylesheet" href="<?= BASE_URL ?>assets/css/app.css">
+    <link rel="stylesheet" href="<?= BASE_URL ?>assets/css/app.css?v=<?= @filemtime(__DIR__ . '/../assets/css/app.css') ?: APP_VERSION ?>">
     
     <!-- Global Base URL for JavaScript -->
     <script>

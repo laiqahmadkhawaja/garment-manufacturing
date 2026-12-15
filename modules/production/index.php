@@ -236,9 +236,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     // Day Operator Ledger Update
                     if ($dayTotalLabour > 0 && $firstDayId && $dayWorkerId > 0) {
-                        $wStmt = $db->prepare("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = ?))");
-                        $wStmt->execute([$dayWorkerId, $dayWorkerId]);
-                        $lastBal = (float)$wStmt->fetchColumn();
+                        $lastBal = get_worker_ledger_last_balance($db, $dayWorkerId);
                         $newBal = $lastBal + $dayTotalLabour;
 
                         $dayLedgerDesc = ($isDayDaily ?? false)
@@ -318,9 +316,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         // Night Operator Ledger Update
                         if ($nightTotalLabour > 0 && $firstNightId && $nightWorkerId > 0) {
-                            $wStmt = $db->prepare("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = ?))");
-                            $wStmt->execute([$nightWorkerId, $nightWorkerId]);
-                            $lastBal = (float)$wStmt->fetchColumn();
+                            $lastBal = get_worker_ledger_last_balance($db, $nightWorkerId);
                             $newBal = $lastBal + $nightTotalLabour;
 
                             $nightLedgerDesc = ($isNightDaily ?? false)
@@ -622,6 +618,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $cutMins = (float)($_POST['cutting_minutes'] ?? 2.0);
                     $cutMinRate = (float)($_POST['cutting_min_rate'] ?? 2.50);
+                    $labourAmount = 0.00;
+
+                    // Check worker wage type for Cutting before matrix/single branches
+                    $cutWTypeStmt = $db->prepare("SELECT worker_type FROM workers WHERE id = ?");
+                    $cutWTypeStmt->execute([$workerId]);
+                    $cutWorkerWageType = (string)($cutWTypeStmt->fetchColumn() ?: 'Piece Rate');
+                    $isCutDaily = (stripos($cutWorkerWageType, 'daily') !== false || stripos($cutWorkerWageType, 'day') !== false);
+                    $isCutMonthly = (stripos($cutWorkerWageType, 'month') !== false || stripos($cutWorkerWageType, 'salary') !== false);
 
                     if (!empty($matrixData)) {
                         $baseDocNum = generate_doc_number('PE-CUT-', 'production_entries', 'entry_number');
@@ -658,17 +662,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 // Track Rejections with specific color & size
                                 if ($rej > 0) {
                                     $db->prepare("INSERT INTO production_rejections 
-                                        (production_entry_id, lot_id, operation_id, worker_id, color_id, size_id, quantity, reason, created_by)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, 'Cutting defect / damage', ?)")
-                                       ->execute([$lastPeId, $lotId, $operationId, $workerId, $cId, $sId, $rej, $_SESSION['user_id'] ?? null]);
+                                        (production_entry_id, lot_id, operation_id, color_id, size_id, quantity, reason)
+                                        VALUES (?, ?, ?, ?, ?, ?, 'Cutting defect / damage')")
+                                       ->execute([$lastPeId, $lotId, $operationId, $cId, $sId, $rej]);
                                 }
 
                                 // Track Rework with specific color & size
                                 if ($rew > 0) {
                                     $db->prepare("INSERT INTO production_rework 
-                                        (production_entry_id, lot_id, operation_id, worker_id, color_id, size_id, quantity, rework_notes, created_by)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, 'Recut / touchup required', ?)")
-                                       ->execute([$lastPeId, $lotId, $operationId, $workerId, $cId, $sId, $rew, $_SESSION['user_id'] ?? null]);
+                                        (production_entry_id, lot_id, operation_id, color_id, size_id, quantity, notes, status)
+                                        VALUES (?, ?, ?, ?, ?, ?, 'Recut / touchup required', 'Pending')")
+                                       ->execute([$lastPeId, $lotId, $operationId, $cId, $sId, $rew]);
                                 }
 
                                 $matrixTotalGood += $good;
@@ -679,13 +683,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             }
                         }
 
-                        // Check worker wage type for Cutting
-                        $cutWTypeStmt = $db->prepare("SELECT worker_type FROM workers WHERE id = ?");
-                        $cutWTypeStmt->execute([$workerId]);
-                        $cutWorkerWageType = (string)($cutWTypeStmt->fetchColumn() ?: 'Piece Rate');
-                        $isCutDaily = (stripos($cutWorkerWageType, 'daily') !== false || stripos($cutWorkerWageType, 'day') !== false);
-                        $isCutMonthly = (stripos($cutWorkerWageType, 'month') !== false || stripos($cutWorkerWageType, 'month') !== false || stripos($cutWorkerWageType, 'salary') !== false);
-
+                        // Apply wage type rules for Matrix Cutting
                         if ($isCutDaily) {
                             $labourAmount = $rate;
                             if ($matrixSavedCount > 0 && $lastPeId) {
@@ -729,9 +727,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     // Credit Cutting Master Ledger
                     if ($labourAmount > 0 && $lastPeId) {
-                        $wStmt = $db->prepare("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = ?))");
-                        $wStmt->execute([$workerId, $workerId]);
-                        $lastBal = (float)$wStmt->fetchColumn();
+                        $lastBal = get_worker_ledger_last_balance($db, $workerId);
                         $newBal = $lastBal + $labourAmount;
 
                         $cutLedgerDesc = $isCutDaily
@@ -1057,7 +1053,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $entry['good_qty'],
                                 $workerId,
                                 $rate,
-                                $entry['labour_amount'],
+                                $entryLabour,
                                 $packageNo,
                                 'Workflow Packing Matrix Operation',
                                 $selectedWhId,
@@ -1125,16 +1121,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     // Worker Ledger update (double entry: credit earned labour if totalLabour > 0)
                     if ($totalLabour > 0) {
-                        $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
-                        $balStmt->execute([$workerId]);
-                        $lastBal = $balStmt->fetchColumn();
-                        if ($lastBal === false) {
-                            $wStmt = $db->prepare("SELECT opening_balance FROM workers WHERE id = ?");
-                            $wStmt->execute([$workerId]);
-                            $lastBal = (float)$wStmt->fetchColumn();
-                        } else {
-                            $lastBal = (float)$lastBal;
-                        }
+                        $lastBal = get_worker_ledger_last_balance($db, $workerId);
 
                         $newBal = $lastBal + $totalLabour;
                         $varCount = count($entriesToSave);
@@ -1425,16 +1412,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 // 4. Update Worker Ledger (Double-Entry: Credit worker earnings)
-                $balStmt = $db->prepare("SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1");
-                $balStmt->execute([$workerId]);
-                $lastBal = $balStmt->fetchColumn();
-                if ($lastBal === false) {
-                    $wStmt = $db->prepare("SELECT opening_balance FROM workers WHERE id = ?");
-                    $wStmt->execute([$workerId]);
-                    $lastBal = (float)$wStmt->fetchColumn();
-                } else {
-                    $lastBal = (float)$lastBal;
-                }
+                $lastBal = get_worker_ledger_last_balance($db, $workerId);
 
                 $newBal = $lastBal + $labourAmount;
 
@@ -1610,11 +1588,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         <div class="card-modern shadow-sm mb-4 border-0 bg-white">
             <div class="card-modern-body p-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
                 <div class="btn-group" role="group">
-                    <button type="button" class="btn <?= (empty($preselectedMode) && empty($_POST)) ? 'btn-primary' : 'btn-outline-secondary' ?> fw-bold px-3 py-2" id="tabBtnFastDesk">
-                        <i class="bi bi-lightning-charge-fill me-1"></i> ⚡ Worker Fast Desk
+                    <button type="button" class="btn <?= (empty($preselectedMode) && empty($_POST)) ? 'btn-primary' : 'btn-light border text-dark' ?> fw-bold px-3 py-2" id="tabBtnFastDesk">
+                        <i class="bi bi-lightning-charge-fill me-1"></i> Worker Fast Desk
                     </button>
-                    <button type="button" class="btn <?= (!empty($preselectedMode) || !empty($_POST)) ? 'btn-primary' : 'btn-outline-secondary' ?> fw-semibold px-3 py-2" id="tabBtnAdvancedMatrix">
-                        <i class="bi bi-sliders me-1"></i> 📋 Detailed Matrix Form
+                    <button type="button" class="btn <?= (!empty($preselectedMode) || !empty($_POST)) ? 'btn-primary' : 'btn-light border text-dark' ?> fw-semibold px-3 py-2" id="tabBtnAdvancedMatrix">
+                        <i class="bi bi-sliders me-1"></i> Detailed Matrix Form
                     </button>
                 </div>
                 <div class="text-muted small">
@@ -1768,17 +1746,17 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             </div>
 
                             <!-- Mode Switcher -->
-                            <div class="btn-group btn-group-sm" role="group">
+                            <div class="btn-group btn-group-sm flex-wrap" role="group">
                                 <button type="button" class="btn btn-primary fw-semibold" id="btnModeOperator">
-                                    <i class="bi bi-person-workspace me-1"></i> 🧵 1. Operator Knitting & Elements
+                                    <i class="bi bi-person-workspace me-1"></i> 1. Operator Knitting & Elements
                                 </button>
-                                <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnModeCutting">
-                                    <i class="bi bi-scissors me-1"></i> ✂️ 2. Cutting Master
+                                <button type="button" class="btn btn-light border text-dark fw-semibold" id="btnModeCutting">
+                                    <i class="bi bi-scissors me-1"></i> 2. Cutting Master
                                 </button>
-                                <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnModeMatrix">
-                                    <i class="bi bi-grid-3x3-gap-fill me-1"></i> ⚡ 3. Fast Matrix (Other Stages)
+                                <button type="button" class="btn btn-light border text-dark fw-semibold" id="btnModeMatrix">
+                                    <i class="bi bi-grid-3x3-gap-fill me-1"></i> 3. Fast Matrix (Other Stages)
                                 </button>
-                                <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnModeSingle">
+                                <button type="button" class="btn btn-light border text-dark fw-semibold" id="btnModeSingle">
                                     <i class="bi bi-list-check me-1"></i> 4. Single Item
                                 </button>
                             </div>
@@ -2285,9 +2263,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <div id="downstreamCommonFields" class="row g-3 d-none">
                                 <!-- Worker & Piece Rate Scheme -->
                                 <div class="col-12 col-md-5" id="grpDownstreamWorkerCol">
-                                    <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-1 mb-1">
                                         <label class="form-label fw-semibold mb-0">Worker / Operator *</label>
-                                        <span id="workerCountBadge" class="badge bg-light text-secondary border small d-none">0 matching</span>
+                                        <span id="workerCountBadge" class="badge bg-light text-secondary border small text-truncate d-none" style="max-width: 100%;">0 matching</span>
                                     </div>
                                     <select name="worker_id" id="pe_worker_id" class="form-select fw-semibold">
                                         <option value="">-- Select Operation First --</option>
@@ -2295,7 +2273,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 </div>
 
                                 <!-- Destination Warehouse (Shown dynamically when operation is Packing) -->
-                                <div class="col-12 col-md-3 d-none" id="grpPackingWarehouse">
+                                <div class="col-12 col-md-6 d-none" id="grpPackingWarehouse">
                                     <div class="d-flex justify-content-between align-items-center mb-1">
                                         <label class="form-label fw-bold text-success mb-0">
                                             <i class="bi bi-building me-1"></i> Deposit Warehouse *
@@ -2304,7 +2282,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <select name="packing_warehouse_id" id="pe_packing_wh_id" class="form-select fw-semibold border-success">
                                         <?php foreach ($finishedWarehouses as $wh): ?>
                                             <option value="<?= $wh['id'] ?>" <?= (stripos($wh['name'], 'Main') !== false ? 'selected' : '') ?>>
-                                                📦 <?= clean($wh['name']) ?> <?= !empty($wh['location']) ? ' (' . clean($wh['location']) . ')' : '' ?>
+                                                <?= clean($wh['name']) ?><?= !empty($wh['location']) ? ' (' . clean($wh['location']) . ')' : '' ?>
                                             </option>
                                         <?php endforeach; ?>
                                     </select>
@@ -2615,7 +2593,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (fastDeskContainer) fastDeskContainer.classList.add('d-none');
             if (advancedFormContainer) advancedFormContainer.classList.remove('d-none');
             if (tabBtnFastDesk) {
-                tabBtnFastDesk.className = 'btn btn-outline-secondary fw-semibold px-3 py-2';
+                tabBtnFastDesk.className = 'btn btn-light border text-dark fw-semibold px-3 py-2';
             }
             if (tabBtnAdvancedMatrix) {
                 tabBtnAdvancedMatrix.className = 'btn btn-primary fw-bold px-3 py-2';
@@ -2627,7 +2605,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 tabBtnFastDesk.className = 'btn btn-primary fw-bold px-3 py-2';
             }
             if (tabBtnAdvancedMatrix) {
-                tabBtnAdvancedMatrix.className = 'btn btn-outline-secondary fw-semibold px-3 py-2';
+                tabBtnAdvancedMatrix.className = 'btn btn-light border text-dark fw-semibold px-3 py-2';
             }
             loadFastDeskSheet();
         }
@@ -3628,10 +3606,10 @@ document.addEventListener('DOMContentLoaded', function() {
     function switchMode(mode) {
         modeInput.value = mode;
 
-        if (btnModeOperator) btnModeOperator.className = 'btn btn-outline-secondary fw-semibold';
-        if (btnModeCutting) btnModeCutting.className = 'btn btn-outline-secondary fw-semibold';
-        if (btnModeMatrix) btnModeMatrix.className = 'btn btn-outline-secondary fw-semibold';
-        if (btnModeSingle) btnModeSingle.className = 'btn btn-outline-secondary fw-semibold';
+        if (btnModeOperator) btnModeOperator.className = 'btn btn-light border text-dark fw-semibold';
+        if (btnModeCutting) btnModeCutting.className = 'btn btn-light border text-dark fw-semibold';
+        if (btnModeMatrix) btnModeMatrix.className = 'btn btn-light border text-dark fw-semibold';
+        if (btnModeSingle) btnModeSingle.className = 'btn btn-light border text-dark fw-semibold';
 
         const goodInput = document.getElementById('pe_good_qty');
         const varSelect = document.getElementById('pe_variant_key');
@@ -4911,6 +4889,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         updateCuttingRate(false);
                     }
 
+                    const isOpMode = (modeInput && modeInput.value === 'operator_initial');
                     if (targetOpId && data.operations.some(op => op.operation_id == targetOpId)) {
                         const selectedOpt = opSelect.options[opSelect.selectedIndex];
                         if (selectedOpt) {
@@ -5105,8 +5084,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const grpSchemeCol = document.getElementById('grpDownstreamRateSchemeCol');
         if (selectedText.includes('pack')) {
             if (grpPackingWh) grpPackingWh.classList.remove('d-none');
-            if (grpWorkerCol) grpWorkerCol.className = 'col-12 col-md-4';
-            if (grpSchemeCol) grpSchemeCol.className = 'col-12 col-md-5';
+            if (grpWorkerCol) grpWorkerCol.className = 'col-12 col-md-6';
+            if (grpSchemeCol) grpSchemeCol.className = 'col-12';
         } else {
             if (grpPackingWh) grpPackingWh.classList.add('d-none');
             if (grpWorkerCol) grpWorkerCol.className = 'col-12 col-md-5';

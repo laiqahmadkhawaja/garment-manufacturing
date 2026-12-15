@@ -25,7 +25,7 @@ $sql = "SELECT fg.*, p.name AS product_name, p.code AS product_code, d.design_nu
         JOIN colors c ON fg.color_id = c.id 
         JOIN sizes s ON fg.size_id = s.id 
         JOIN lots l ON fg.lot_id = l.id 
-        JOIN warehouses wh ON fg.warehouse_id = wh.id 
+        LEFT JOIN warehouses wh ON fg.warehouse_id = wh.id 
         WHERE 1=1";
 
 $params = [];

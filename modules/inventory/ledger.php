@@ -17,7 +17,7 @@ $sql = "SELECT it.*, wh.name AS warehouse_name, u.full_name AS recorder_name,
                p.name AS product_name, d.design_number, c.name AS color_name, s.name AS size_name,
                l.lot_number
         FROM inventory_transactions it
-        JOIN warehouses wh ON it.warehouse_id = wh.id
+        LEFT JOIN warehouses wh ON it.warehouse_id = wh.id
         LEFT JOIN materials m ON it.material_id = m.id
         LEFT JOIN products p ON it.product_id = p.id
         LEFT JOIN designs d ON it.design_id = d.id

@@ -238,6 +238,7 @@ CREATE TABLE `workers` (
     `address` TEXT NULL,
     `cnic` VARCHAR(30) NULL,
     `worker_type` VARCHAR(50) NOT NULL DEFAULT 'Piece Rate',
+    `rate_basis` ENUM('element_wise', 'whole_sweater') NOT NULL DEFAULT 'whole_sweater',
     `department_id` INT NULL,
     `default_rate` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     `rate_per_minute` DECIMAL(8,2) NOT NULL DEFAULT 2.50,
@@ -290,6 +291,7 @@ CREATE TABLE `lots` (
     `design_id` INT NULL,
     `supervisor_name` VARCHAR(100) NULL,
     `shift_type` ENUM('Single Shift', 'Double Shift') DEFAULT 'Single Shift',
+    `machine_name` VARCHAR(100) NULL DEFAULT 'CMS 430',
     `operator_id` INT NULL,
     `night_operator_id` INT NULL,
     `expected_date` DATE NULL,
@@ -302,6 +304,7 @@ CREATE TABLE `lots` (
     `has_anatomy_variants` TINYINT(1) DEFAULT 0,
     `anatomy_breakdown` LONGTEXT NULL,
     `measurements_json` JSON NULL,
+    `sketch_image` VARCHAR(255) NULL,
     `status` ENUM('Draft', 'In Production', 'Production Completed', 'Partially Packed', 'Ready Stock', 'Partially Dispatched', 'Dispatched', 'Closed') NOT NULL DEFAULT 'Draft',
     `created_by` INT NULL,
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -885,7 +888,7 @@ CREATE TABLE `inventory_transactions` (
     `size_id` INT NULL,
     `lot_id` INT NULL,
     `warehouse_id` INT NULL,
-    `transaction_type` ENUM('Purchase', 'Material Issue', 'Material Return', 'Packing', 'Dispatch', 'Dispatch Return', 'Adjustment') NOT NULL,
+    `transaction_type` ENUM('Purchase', 'Material Issue', 'Material Return', 'Packing', 'Dispatch', 'Dispatch Return', 'Transfer In', 'Transfer Out', 'Adjustment') NOT NULL,
     `quantity_in` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     `quantity_out` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     `unit_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -996,6 +999,41 @@ CREATE TABLE `notifications` (
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE,
     FOREIGN KEY (`role_id`) REFERENCES `roles`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DROP TABLE IF EXISTS `worker_element_rates`;
+CREATE TABLE `worker_element_rates` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `worker_id` INT NOT NULL,
+    `element_id` INT NOT NULL,
+    `custom_sam_minutes` DECIMAL(8,2) NULL,
+    `custom_piece_rate` DECIMAL(10,2) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY `uq_worker_element` (`worker_id`, `element_id`),
+    FOREIGN KEY (`worker_id`) REFERENCES `workers`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`element_id`) REFERENCES `product_elements`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DROP TABLE IF EXISTS `warehouse_transfers`;
+CREATE TABLE `warehouse_transfers` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `transfer_number` VARCHAR(50) NOT NULL UNIQUE,
+    `transfer_date` DATE NOT NULL,
+    `from_warehouse_id` INT NOT NULL,
+    `to_warehouse_id` INT NOT NULL,
+    `lot_id` INT NOT NULL,
+    `product_id` INT NOT NULL,
+    `design_id` INT NULL,
+    `color_id` INT NOT NULL,
+    `size_id` INT NOT NULL,
+    `quantity` INT NOT NULL,
+    `remarks` TEXT NULL,
+    `created_by` INT NULL,
+    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX `idx_wt_from` (`from_warehouse_id`),
+    INDEX `idx_wt_to` (`to_warehouse_id`),
+    INDEX `idx_wt_lot` (`lot_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 SET FOREIGN_KEY_CHECKS = 1;
