@@ -73,6 +73,16 @@ foreach ($workerBalances as $wb) {
 
 // Today's Labour Cost
 $today = date('Y-m-d');
+
+ensure_production_adjustments_schema($db);
+$recentAdjustments = $db->query("SELECT pa.*, l.lot_number, w.name AS worker_name, o.name AS target_op_name, so.name AS source_op_name
+                                 FROM production_adjustments pa
+                                 JOIN lots l ON pa.lot_id = l.id
+                                 JOIN workers w ON pa.worker_id = w.id
+                                 JOIN operations o ON pa.target_operation_id = o.id
+                                 LEFT JOIN operations so ON pa.source_operation_id = so.id
+                                 ORDER BY pa.id DESC
+                                 LIMIT 8")->fetchAll(PDO::FETCH_ASSOC);
 $stmt = $db->prepare("SELECT COALESCE(SUM(labour_amount), 0) FROM production_entries WHERE entry_date = ?");
 $stmt->execute([$today]);
 $todayLabour = (float)$stmt->fetchColumn();
@@ -378,6 +388,66 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </div>
             </div>
         </div>
+
+        <?php if (!empty($recentAdjustments)): ?>
+        <!-- Recent Quantity & Wage Auto-Reconciliations -->
+        <div class="card-modern mb-4 border-warning-subtle shadow-sm">
+            <div class="card-modern-header bg-warning bg-opacity-10 d-flex justify-content-between align-items-center">
+                <div>
+                    <h6 class="fw-bold mb-0 text-dark">
+                        <i class="bi bi-sliders text-warning-emphasis me-2"></i>Recent Quantity &amp; Wage Auto-Reconciliations
+                    </h6>
+                    <span class="text-muted small">Downstream stages automatically trimmed when preceding stages recorded defects/shortages</span>
+                </div>
+                <span class="badge bg-warning text-dark"><?= count($recentAdjustments) ?> Recent</span>
+            </div>
+            <div class="card-modern-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-modern table-hover align-middle mb-0" style="font-size: 0.85rem;">
+                        <thead>
+                            <tr>
+                                <th>Lot #</th>
+                                <th>Adjusted Stage &amp; Worker</th>
+                                <th class="text-center">Qty Change</th>
+                                <th class="text-end">Wage Change</th>
+                                <th>Reason</th>
+                                <th class="text-end">View Lot</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($recentAdjustments as $ra): ?>
+                                <tr>
+                                    <td>
+                                        <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= (int)$ra['lot_id'] ?>" class="fw-bold text-primary text-decoration-none">
+                                            LOT #<?= clean($ra['lot_number']) ?>
+                                        </a>
+                                        <div class="small text-muted"><?= date('d M Y, H:i', strtotime($ra['created_at'])) ?></div>
+                                    </td>
+                                    <td>
+                                        <div class="fw-semibold text-dark"><?= clean($ra['target_op_name']) ?></div>
+                                        <div class="small text-muted"><?= clean($ra['worker_name']) ?></div>
+                                    </td>
+                                    <td class="text-center">
+                                        <span class="text-muted"><?= (int)$ra['original_qty'] ?></span> → <strong><?= (int)$ra['adjusted_qty'] ?></strong>
+                                        <span class="badge bg-danger-subtle text-danger ms-1"><?= (int)$ra['qty_diff'] ?> pcs</span>
+                                    </td>
+                                    <td class="text-end">
+                                        <span class="badge bg-danger-subtle text-danger"><?= format_currency($ra['labour_diff']) ?></span>
+                                    </td>
+                                    <td class="small text-dark"><?= clean($ra['reason']) ?></td>
+                                    <td class="text-end">
+                                        <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= (int)$ra['lot_id'] ?>" class="btn btn-xs btn-outline-primary py-0 px-2">
+                                            <i class="bi bi-eye me-1"></i> Details
+                                        </a>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+        <?php endif; ?>
 
     </div> <!-- end app-content -->
 

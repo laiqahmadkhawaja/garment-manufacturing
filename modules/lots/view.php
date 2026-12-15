@@ -215,12 +215,18 @@ $wStmt = $db->prepare("SELECT lws.*, o.name AS op_name, o.code AS op_code, o.def
 $wStmt->execute([$lotId]);
 $workflowSteps = $wStmt->fetchAll();
 
-$lotPackOpId = 9;
+$lotPackOpId = 0;
+$prodPackMax = 0;
 foreach ($workflowSteps as $ws) {
-    if (($ws['code'] ?? '') === 'OP-PACK' || stripos($ws['operation_name'] ?? '', 'Pack') !== false) {
-        $lotPackOpId = (int)$ws['operation_id'];
-        break;
+    if (is_packing_operation($ws)) {
+        if ($lotPackOpId <= 0) {
+            $lotPackOpId = (int)$ws['operation_id'];
+        }
+        $prodPackMax = max($prodPackMax, (int)$ws['good_done']);
     }
+}
+if ($lotPackOpId <= 0) {
+    $lotPackOpId = (int)($db->query("SELECT o.id FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%' ORDER BY o.id ASC LIMIT 1")->fetchColumn() ?: 11);
 }
 
 // 3. Worker Entries on this Lot
@@ -263,13 +269,13 @@ $totalMaterialReturnedCost = 0;
 foreach ($materialReturns as $mr) { $totalMaterialReturnedCost += (float)$mr['total_cost']; }
 $netMaterialCost = max(0, $totalMaterialIssuedCost - $totalMaterialReturnedCost);
 
-// 5. Packing Entries
+// 5. Packing Entries (kept in sync with Packing workflow operation)
 $pkStmt = $db->prepare("SELECT pe.*, c.name AS color_name, s.name AS size_name, w.name AS worker_name, wh.name AS warehouse_name 
                         FROM packing_entries pe 
                         LEFT JOIN colors c ON pe.color_id = c.id 
                         LEFT JOIN sizes s ON pe.size_id = s.id 
                         LEFT JOIN workers w ON pe.packing_worker_id = w.id 
-                        JOIN warehouses wh ON pe.warehouse_id = wh.id 
+                        LEFT JOIN warehouses wh ON pe.warehouse_id = wh.id 
                         WHERE pe.lot_id = ? 
                         ORDER BY pe.id DESC");
 $pkStmt->execute([$lotId]);
@@ -280,13 +286,16 @@ foreach ($packingEntries as $pk) {
     $totalPackedPcs += (int)$pk['packed_qty'];
     $totalPackingLabour += (float)$pk['labour_amount'];
 }
+if ($prodPackMax > $totalPackedPcs) {
+    $totalPackedPcs = min((int)$lot['total_pieces'], $prodPackMax);
+}
 
 // 6. Finished Goods Warehouse Stock
-$fgStmt = $db->prepare("SELECT fg.*, c.name AS color_name, s.name AS size_name, wh.name AS warehouse_name 
+$fgStmt = $db->prepare("SELECT fg.*, COALESCE(c.name, 'All Colors') AS color_name, COALESCE(s.name, 'Standard') AS size_name, COALESCE(wh.name, 'Default Warehouse') AS warehouse_name 
                         FROM finished_goods_stock fg 
-                        JOIN colors c ON fg.color_id = c.id 
-                        JOIN sizes s ON fg.size_id = s.id 
-                        JOIN warehouses wh ON fg.warehouse_id = wh.id 
+                        LEFT JOIN colors c ON fg.color_id = c.id 
+                        LEFT JOIN sizes s ON fg.size_id = s.id 
+                        LEFT JOIN warehouses wh ON fg.warehouse_id = wh.id 
                         WHERE fg.lot_id = ?");
 $fgStmt->execute([$lotId]);
 $fgStocks = $fgStmt->fetchAll();
@@ -299,7 +308,7 @@ foreach ($workflowSteps as $ws) {
 $grandTotalCost = $netMaterialCost + $totalProductionLabour + $totalPackingLabour;
 $costPerPiece = $lot['total_pieces'] > 0 ? ($grandTotalCost / $lot['total_pieces']) : 0;
 
-// 8. History
+// 8. History & Auto-Reconciliation Adjustments
 $histStmt = $db->prepare("SELECT lsh.*, u.full_name AS changer_name 
                           FROM lot_status_history lsh 
                           LEFT JOIN users u ON lsh.changed_by = u.id 
@@ -307,6 +316,28 @@ $histStmt = $db->prepare("SELECT lsh.*, u.full_name AS changer_name
                           ORDER BY lsh.id DESC");
 $histStmt->execute([$lotId]);
 $statusHistory = $histStmt->fetchAll();
+
+ensure_production_adjustments_schema($db);
+$adjStmt = $db->prepare("SELECT pa.*,
+                                w.name AS worker_name, w.code AS worker_code,
+                                so.name AS source_op_name,
+                                to_op.name AS target_op_name,
+                                spe.entry_number AS source_entry_number,
+                                tpe.entry_number AS target_entry_number
+                         FROM production_adjustments pa
+                         JOIN workers w ON pa.worker_id = w.id
+                         LEFT JOIN operations so ON pa.source_operation_id = so.id
+                         JOIN operations to_op ON pa.target_operation_id = to_op.id
+                         LEFT JOIN production_entries spe ON pa.source_entry_id = spe.id
+                         LEFT JOIN production_entries tpe ON pa.target_entry_id = tpe.id
+                         WHERE pa.lot_id = ?
+                         ORDER BY pa.id DESC");
+$adjStmt->execute([$lotId]);
+$lotAdjustments = $adjStmt->fetchAll(PDO::FETCH_ASSOC);
+$adjByOpId = [];
+foreach ($lotAdjustments as $la) {
+    $adjByOpId[(int)$la['target_operation_id']][] = $la;
+}
 
 // Overall progress calculation based on last operation
 $lastOpGood = 0;
@@ -522,6 +553,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             <li class="nav-item">
                 <button class="nav-link fw-semibold" data-bs-toggle="tab" data-bs-target="#tab-production">
                     <i class="bi bi-gear-wide-connected me-1"></i> Production Stages
+                    <?php if (!empty($lotAdjustments)): ?>
+                        <span class="badge bg-warning text-dark ms-1"><?= count($lotAdjustments) ?> Adjusted</span>
+                    <?php endif; ?>
                 </button>
             </li>
             <li class="nav-item">
@@ -538,13 +572,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link fw-semibold" data-bs-toggle="tab" data-bs-target="#tab-packing">
-                    <i class="bi bi-box-seam me-1"></i> Packing (<?= count($packingEntries) ?>)
-                </button>
-            </li>
-            <li class="nav-item">
                 <button class="nav-link fw-semibold" data-bs-toggle="tab" data-bs-target="#tab-inventory">
-                    <i class="bi bi-tags me-1"></i> Finished Goods
+                    <i class="bi bi-tags me-1"></i> Finished Goods &amp; Ready Stock
                 </button>
             </li>
             <li class="nav-item">
@@ -859,6 +888,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             <td>
                                                 <div class="fw-bold text-dark"><?= clean($ws['op_name']) ?></div>
                                                 <div class="text-muted small">Standard Rate: Rs. <?= number_format($ws['default_rate'], 2) ?></div>
+                                                <?php if (!empty($adjByOpId[(int)$ws['operation_id']])):
+                                                    $opAdjs = $adjByOpId[(int)$ws['operation_id']];
+                                                    $totAdjDiff = array_sum(array_column($opAdjs, 'qty_diff'));
+                                                ?>
+                                                    <div class="mt-1">
+                                                        <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle" style="font-size: 0.7rem;">
+                                                            <i class="bi bi-arrow-down-circle me-1"></i>Auto-Adjusted <?= (int)$totAdjDiff ?> pcs
+                                                        </span>
+                                                    </div>
+                                                <?php endif; ?>
                                             </td>
                                             <td><?= clean($ws['dept_name']) ?></td>
                                             <td class="text-center fw-bold"><?= number_format($lot['total_pieces']) ?></td>
@@ -914,6 +953,64 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
                     </div>
                 </div>
+
+                <?php if (!empty($lotAdjustments)): ?>
+                <div class="card-modern mt-4 border-warning-subtle shadow-sm">
+                    <div class="card-modern-header bg-warning bg-opacity-10 d-flex justify-content-between align-items-center">
+                        <div>
+                            <h6 class="fw-bold mb-0 text-dark">
+                                <i class="bi bi-sliders text-warning-emphasis me-2"></i>Auto-Reconciled Quantity & Wage Adjustments
+                            </h6>
+                            <span class="text-muted small">Automatically adjusted when a preceding stage reported defective or fewer good pieces after a downstream entry</span>
+                        </div>
+                        <span class="badge bg-warning text-dark"><?= count($lotAdjustments) ?> Adjustment(s)</span>
+                    </div>
+                    <div class="card-modern-body p-0">
+                        <div class="table-responsive">
+                            <table class="table table-modern align-middle mb-0" style="font-size: 0.86rem;">
+                                <thead>
+                                    <tr>
+                                        <th>Date</th>
+                                        <th>Affected Stage</th>
+                                        <th>Worker</th>
+                                        <th class="text-center">Claimed → Final</th>
+                                        <th class="text-end">Wage Adjustment</th>
+                                        <th>Reason & Source Stage</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach ($lotAdjustments as $la): ?>
+                                        <tr>
+                                            <td class="small text-muted text-nowrap"><?= date('d M Y, H:i', strtotime($la['created_at'])) ?></td>
+                                            <td>
+                                                <span class="fw-bold text-dark"><?= clean($la['target_op_name']) ?></span>
+                                                <?php if (!empty($la['target_entry_number'])): ?>
+                                                    <div class="small text-muted font-monospace"><?= clean($la['target_entry_number']) ?></div>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td>
+                                                <span class="fw-semibold"><?= clean($la['worker_name']) ?></span>
+                                                <div class="small text-muted"><?= clean($la['worker_code']) ?></div>
+                                            </td>
+                                            <td class="text-center">
+                                                <span class="text-muted text-decoration-line-through"><?= (int)$la['original_qty'] ?></span>
+                                                <i class="bi bi-arrow-right mx-1 text-muted"></i>
+                                                <span class="fw-bold text-primary"><?= (int)$la['adjusted_qty'] ?> pcs</span>
+                                                <div><span class="badge bg-danger-subtle text-danger border border-danger-subtle"><?= (int)$la['qty_diff'] ?> pcs</span></div>
+                                            </td>
+                                            <td class="text-end">
+                                                <div class="small text-muted"><?= format_currency($la['original_labour']) ?> → <strong class="text-dark"><?= format_currency($la['adjusted_labour']) ?></strong></div>
+                                                <span class="badge bg-danger-subtle text-danger"><?= format_currency($la['labour_diff']) ?></span>
+                                            </td>
+                                            <td class="small text-dark"><?= clean($la['reason']) ?></td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
             </div>
 
             <!-- TAB 3: WORKER ENTRIES -->
@@ -1242,60 +1339,22 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </div>
             </div>
 
-            <!-- TAB 5: PACKING -->
-            <div class="tab-pane fade" id="tab-packing">
+            <!-- TAB 5: FINISHED GOODS INVENTORY & WAREHOUSE STOCK -->
+            <div class="tab-pane fade" id="tab-inventory">
                 <div class="card-modern">
                     <div class="card-modern-header d-flex justify-content-between align-items-center">
                         <div>
-                            <h6 class="fw-bold mb-0 text-dark">Packing Entries</h6>
-                            <span class="text-muted small">Transforms completed production pieces into finished goods warehouse stock</span>
+                            <h6 class="fw-bold mb-0 text-dark">Finished Warehouse Stock Traceable to Lot #<?= clean($lot['lot_number']) ?></h6>
+                            <span class="text-muted small">Automatically updated when the Packing workflow operation is saved</span>
                         </div>
-                        <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lotId ?>&operation_id=<?= $lotPackOpId ?>" class="btn btn-sm btn-primary">
-                            <i class="bi bi-box-seam-fill me-1"></i> Record Workflow Packing
-                        </a>
-                    </div>
-                    <div class="card-modern-body p-0">
-                        <div class="table-responsive">
-                            <table class="table table-modern align-middle mb-0">
-                                <thead>
-                                    <tr>
-                                        <th>Packing #</th>
-                                        <th>Date</th>
-                                        <th>Color & Size</th>
-                                        <th class="text-center">Packed Qty</th>
-                                        <th>Package / Box</th>
-                                        <th>Packing Worker</th>
-                                        <th class="text-end">Labour</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <?php if (empty($packingEntries)): ?>
-                                        <tr><td colspan="7" class="text-center py-4 text-muted">No packing recorded yet.</td></tr>
-                                    <?php else: ?>
-                                        <?php foreach ($packingEntries as $pk): ?>
-                                            <tr>
-                                                <td class="fw-bold text-primary"><?= clean($pk['packing_number']) ?></td>
-                                                <td><?= format_date($pk['packing_date']) ?></td>
-                                                <td><?= clean($pk['color_name']) ?> / <span class="badge bg-light text-dark border"><?= clean($pk['size_name']) ?></span></td>
-                                                <td class="text-center fw-bold text-success fs-6"><?= number_format($pk['packed_qty']) ?> pcs</td>
-                                                <td><?= clean($pk['package_type']) ?> #<?= clean($pk['package_no'] ?: '-') ?></td>
-                                                <td><?= clean($pk['worker_name'] ?: 'In-house') ?></td>
-                                                <td class="text-end fw-bold"><?= format_currency($pk['labour_amount']) ?></td>
-                                            </tr>
-                                        <?php endforeach; ?>
-                                    <?php endif; ?>
-                                </tbody>
-                            </table>
+                        <div class="d-flex gap-2">
+                            <a href="<?= BASE_URL ?>modules/inventory/transfer.php" class="btn btn-sm btn-outline-primary">
+                                <i class="bi bi-arrow-left-right me-1"></i> Shift Warehouse
+                            </a>
+                            <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lotId ?>&operation_id=<?= $lotPackOpId ?>" class="btn btn-sm btn-primary">
+                                <i class="bi bi-box-seam-fill me-1"></i> Open Packing Operation
+                            </a>
                         </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- TAB 6: FINISHED GOODS INVENTORY -->
-            <div class="tab-pane fade" id="tab-inventory">
-                <div class="card-modern">
-                    <div class="card-modern-header">
-                        <h6 class="fw-bold mb-0 text-dark">Finished Warehouse Stock Traceable to Lot #<?= clean($lot['lot_number']) ?></h6>
                     </div>
                     <div class="card-modern-body p-0">
                         <div class="table-responsive">

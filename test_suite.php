@@ -27,6 +27,9 @@ function assert_test(string $name, bool $condition, string $detail = ''): void {
 
 // Ensure clean state for test run (SCOPED TO TEST DATA ONLY - Preserves real user lots & entries)
 $db->exec("SET FOREIGN_KEY_CHECKS=0");
+$db->exec("DELETE it FROM inventory_transactions it LEFT JOIN lots l ON it.lot_id = l.id WHERE it.lot_id IS NOT NULL AND (l.id IS NULL OR l.lot_number LIKE 'LOT-TEST-%' OR l.lot_number = 'LOT-101')");
+$db->exec("DELETE FROM warehouse_transfers WHERE lot_id IN (SELECT id FROM lots WHERE lot_number LIKE 'LOT-TEST-%' OR lot_number = 'LOT-101')");
+$db->exec("DELETE FROM production_adjustments WHERE lot_id IN (SELECT id FROM lots WHERE lot_number LIKE 'LOT-TEST-%' OR lot_number = 'LOT-101')");
 $db->exec("DELETE FROM dispatch_return_items WHERE lot_id IN (SELECT id FROM lots WHERE lot_number LIKE 'LOT-TEST-%' OR lot_number = 'LOT-101')");
 $db->exec("DELETE FROM dispatch_returns WHERE dispatch_id IN (SELECT id FROM dispatches WHERE dispatch_number = 'DIS-1001' OR dispatch_number LIKE '%TEST%')");
 $db->exec("DELETE FROM dispatch_items WHERE lot_id IN (SELECT id FROM lots WHERE lot_number LIKE 'LOT-TEST-%' OR lot_number = 'LOT-101')");
@@ -1316,6 +1319,522 @@ $scenario41Passed = (
 
 assert_test("41. Sequential Workflow Stage Gating & Predecessor Capacity", $scenario41Passed, 
     "Downstream stages strictly gated by predecessor good output; 0 output blocks next; 60 in Seq 1 unlocks 60 in Seq 2; 50 in Seq 2 unlocks exactly 50 in Seq 3; overage blocked");
+
+// ------------------------------------------------------------------------
+// Scenario 42: Fast Production Desk - Combined Day + Night Entry & Element Breakdown
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 42: COMBINED DAY + NIGHT FAST DESK & ELEMENT BREAKDOWN ---\n";
+
+$lotNum42 = 'LOT-TEST-DBLFAST-' . time();
+$wDay42Stmt = $db->query("SELECT id FROM workers WHERE is_active = 1 ORDER BY id ASC LIMIT 1");
+$wDay42 = (int)$wDay42Stmt->fetchColumn();
+$wNight42Stmt = $db->query("SELECT id FROM workers WHERE is_active = 1 AND id != $wDay42 ORDER BY id ASC LIMIT 1");
+$wNight42 = (int)$wNight42Stmt->fetchColumn() ?: $wDay42;
+
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, shift_type, operator_id, night_operator_id, status, created_by) 
+              VALUES (?, CURDATE(), 1, 200, 'Double Shift', ?, ?, 'In Production', 1)")->execute([$lotNum42, $wDay42, $wNight42]);
+$lotId42 = (int)$db->lastInsertId();
+
+// Attach Seq 1: Operator Knitting (60), Seq 2: Katai (8)
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 60, 1, 1, 'Pending')")->execute([$lotId42]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 8, 2, 1, 'Pending')")->execute([$lotId42]);
+
+$initDayBal42 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wDay42 ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = $wDay42))")->fetchColumn();
+$initNightBal42 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wNight42 ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = $wNight42))")->fetchColumn();
+
+// 1. Test get_fast_sheet_data via PHP CLI runner
+$getCmd = "php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_GET['action']='get_fast_sheet_data'; \$_GET['lot_id']='$lotId42'; include 'modules/production/ajax.php';");
+$getJsonRaw = shell_exec($getCmd);
+$getRes = json_decode($getJsonRaw, true);
+
+$sheetLot42 = $getRes['sheet'][0] ?? [];
+$opRow42 = $sheetLot42['operations'][0] ?? [];
+$hasDoubleMeta = (($sheetLot42['shift_type'] ?? '') === 'Double Shift' && (int)($sheetLot42['operator_id'] ?? 0) === $wDay42 && (int)($sheetLot42['night_operator_id'] ?? 0) === $wNight42);
+$hasElems42 = !empty($opRow42['elements']) && array_key_exists('op1_pieces', $opRow42['elements'][0]) && array_key_exists('op2_pieces', $opRow42['elements'][0]);
+
+// Prepare element maps for Day (80) & Night (70)
+$dayElMap42 = [];
+$nightElMap42 = [];
+foreach ($opRow42['elements'] as $el) {
+    $m = (float)($el['multiplier'] ?: 1);
+    $dayElMap42[$el['id']] = (int)ceil(80 * $m);
+    $nightElMap42[$el['id']] = (int)ceil(70 * $m);
+}
+
+// 2. Test save_fast_row_entry with Double Shift (Day: 80 @ 2.50, Night: 70 @ 3.00)
+$payload42 = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId42,
+    'operation_id' => 60,
+    'shift' => 'Double Shift',
+    'worker_id' => $wDay42,
+    'night_worker_id' => $wNight42,
+    'good_qty' => 80,
+    'night_good_qty' => 70,
+    'rate' => 2.50,
+    'night_rate' => 3.00,
+    'entry_date' => date('Y-m-d'),
+    'elements' => $dayElMap42,
+    'night_elements' => $nightElMap42,
+]);
+$saveCmd = "php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($payload42) . "'), true); include 'modules/production/ajax.php';");
+$saveJsonRaw = shell_exec($saveCmd);
+$saveRes42 = json_decode($saveJsonRaw, true);
+
+$saveOk42 = (($saveRes42['status'] ?? '') === 'success' && (int)($saveRes42['good_entered'] ?? 0) === 150 && (int)($saveRes42['new_pending'] ?? -1) === 50);
+
+// Verify two production_entries rows created (Day Shift & Night Shift)
+$peRows42 = $db->query("SELECT shift, worker_id, good_qty, labour_amount FROM production_entries WHERE lot_id = $lotId42 AND operation_id = 60 ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+$twoShiftsSaved = (count($peRows42) === 2 &&
+    $peRows42[0]['shift'] === 'Day Shift' && (int)$peRows42[0]['good_qty'] === 80 &&
+    $peRows42[1]['shift'] === 'Night Shift' && (int)$peRows42[1]['good_qty'] === 70);
+
+// Verify both worker ledgers updated cleanly
+$finDayBal42 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wDay42 ORDER BY id DESC LIMIT 1), 0)")->fetchColumn();
+$finNightBal42 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wNight42 ORDER BY id DESC LIMIT 1), 0)")->fetchColumn();
+$ledgersOk42 = ($wDay42 !== $wNight42)
+    ? ($finDayBal42 > $initDayBal42 && $finNightBal42 > $initNightBal42)
+    : ($finDayBal42 > $initDayBal42);
+
+// Verify element breakdown stored both operator1_pieces and operator2_pieces
+$elRowChk42 = $db->query("SELECT operator1_id, operator1_pieces, operator2_id, operator2_pieces, total_pieces FROM lot_operator_element_entries WHERE lot_id = $lotId42 LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+$elTracked42 = ($elRowChk42 && (int)$elRowChk42['operator1_pieces'] > 0 && (int)$elRowChk42['operator2_pieces'] > 0 && (int)$elRowChk42['total_pieces'] === ((int)$elRowChk42['operator1_pieces'] + (int)$elRowChk42['operator2_pieces']));
+
+// Verify sequential allowance unlocked 150 pcs for Seq 2 (Katai) & combined overage (40 + 30 > 50) is blocked
+$alNext42 = get_lot_stage_sequence_allowance($lotId42, 8);
+$nextUnlocked42 = ((int)$alNext42['max_available'] === 150);
+
+$overPayload42 = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId42,
+    'operation_id' => 60,
+    'shift' => 'Double Shift',
+    'worker_id' => $wDay42,
+    'night_worker_id' => $wNight42,
+    'good_qty' => 40,
+    'night_good_qty' => 30,
+    'rate' => 2.50,
+    'night_rate' => 3.00,
+]);
+$overCmd = "php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($overPayload42) . "'), true); include 'modules/production/ajax.php';");
+$overRes42 = json_decode(shell_exec($overCmd), true);
+$overBlocked42 = (($overRes42['status'] ?? '') === 'error');
+
+// Cleanup Scenario 42
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId42");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId42");
+$db->exec("DELETE FROM lot_operator_element_entries WHERE lot_id = $lotId42");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId42");
+$db->exec("DELETE FROM lots WHERE id = $lotId42");
+
+$scenario42Passed = (
+    $hasDoubleMeta &&
+    $hasElems42 &&
+    $saveOk42 &&
+    $twoShiftsSaved &&
+    $ledgersOk42 &&
+    $elTracked42 &&
+    $nextUnlocked42 &&
+    $overBlocked42
+);
+
+assert_test("42. Combined Day + Night Fast Desk & Element Breakdown", $scenario42Passed,
+    "Auto-detected Double Shift lot; saved Day (80) + Night (70) atomically into 2 entries, credited both ledgers, tracked Day/Night elements, unlocked 150 pcs downstream, and blocked combined overage");
+
+// ------------------------------------------------------------------------
+// Scenario 43: Completed Fast Desk Row Persistence + Inline Edit / Delete
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 43: COMPLETED ROW PERSISTENCE & INLINE EDIT/DELETE ---\n";
+
+$lotNum43 = 'LOT-TEST-EDITFAST-' . time();
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, shift_type, operator_id, status, created_by) 
+              VALUES (?, CURDATE(), 1, 100, 'Single Shift', ?, 'In Production', 1)")->execute([$lotNum43, $wDay42]);
+$lotId43 = (int)$db->lastInsertId();
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 60, 1, 1, 'Pending')")->execute([$lotId43]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 8, 2, 1, 'Pending')")->execute([$lotId43]);
+
+$initBal43 = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wDay42")->fetchColumn()
+           + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wDay42")->fetchColumn();
+
+// 1. Save full 100 pcs on Seq 1 (Completes Seq 1)
+$p43Save = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId43,
+    'operation_id' => 60,
+    'shift' => 'Day Shift',
+    'worker_id' => $wDay42,
+    'good_qty' => 100,
+    'rate' => 2.50,
+    'entry_date' => date('Y-m-d'),
+]);
+$res43Save = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($p43Save) . "'), true); include 'modules/production/ajax.php';")), true);
+$savedFull43 = (($res43Save['status'] ?? '') === 'success' && (int)($res43Save['new_pending'] ?? -1) === 0);
+
+// 2. Verify get_fast_sheet_data still includes the completed row & its saved entries list
+$res43Sheet = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_GET['action']='get_fast_sheet_data'; \$_GET['lot_id']='$lotId43'; include 'modules/production/ajax.php';")), true);
+$ops43 = $res43Sheet['sheet'][0]['operations'] ?? [];
+$completedRowKept = (!empty($ops43[0]) && (int)$ops43[0]['operation_id'] === 60 && (int)$ops43[0]['pending_balance'] === 0 && count($ops43[0]['entries'] ?? []) === 1);
+$entryId43 = (int)($ops43[0]['entries'][0]['id'] ?? 0);
+
+// 3. Edit entry via update_fast_entry: change qty from 100 -> 80 & rate 2.50 -> 3.00 (Rs. 240.00)
+$p43Upd = json_encode([
+    'action' => 'update_fast_entry',
+    'entry_id' => $entryId43,
+    'entry_date' => date('Y-m-d'),
+    'shift' => 'Day Shift',
+    'worker_id' => $wDay42,
+    'good_qty' => 80,
+    'rejected_qty' => 0,
+    'rework_qty' => 0,
+    'rate' => 3.00,
+]);
+$res43Upd = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($p43Upd) . "'), true); include 'modules/production/ajax.php';")), true);
+$afterUpdBal43 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wDay42 ORDER BY id DESC LIMIT 1), 0)")->fetchColumn();
+$updOk43 = (($res43Upd['status'] ?? '') === 'success' && (int)$res43Upd['new_good_done'] === 80 && (int)$res43Upd['new_pending'] === 20 && round($afterUpdBal43 - $initBal43, 2) === 240.00 && $res43Upd['step_status'] === 'In Progress');
+
+// 4. Delete entry via delete_fast_entry: verify pending restores to 100 & ledger returns to initBal43
+$p43Del = json_encode([
+    'action' => 'delete_fast_entry',
+    'entry_id' => $entryId43,
+]);
+$res43Del = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($p43Del) . "'), true); include 'modules/production/ajax.php';")), true);
+$afterDelBal43 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wDay42 ORDER BY id DESC LIMIT 1), (SELECT opening_balance FROM workers WHERE id = $wDay42))")->fetchColumn();
+$delOk43 = (($res43Del['status'] ?? '') === 'success' && (int)$res43Del['new_good_done'] === 0 && (int)$res43Del['new_pending'] === 100 && round($afterDelBal43 - $initBal43, 2) === 0.00 && $res43Del['step_status'] === 'Pending');
+
+// Cleanup Scenario 43
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId43");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId43");
+$db->exec("DELETE FROM lot_operator_element_entries WHERE lot_id = $lotId43");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId43");
+$db->exec("DELETE FROM lots WHERE id = $lotId43");
+
+$scenario43Passed = ($savedFull43 && $completedRowKept && $updOk43 && $delOk43);
+
+assert_test("43. Completed Row Persistence & Fast Desk Inline Edit/Delete", $scenario43Passed,
+    "Completed row stays visible with saved entries; update_fast_entry recalculated qty (80), pending (20), & ledger (+Rs.240); delete_fast_entry reversed cleanly back to 100 pending");
+
+// ------------------------------------------------------------------------
+// Scenario 44: Element Breakdown Scope (Operator & Palay Press Only, Not Cutting) + Scoped Workers
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 44: ELEMENT BREAKDOWN SCOPE & OPERATION-SCOPED WORKERS ---\n";
+
+$lotNum44 = 'LOT-TEST-SCOPE44-' . time();
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, shift_type, operator_id, night_operator_id, status, created_by) 
+              VALUES (?, CURDATE(), 1, 100, 'Double Shift', ?, ?, 'In Production', 1)")->execute([$lotNum44, $wDay42, $wNight42]);
+$lotId44 = (int)$db->lastInsertId();
+// Attach Seq 1: Operator Knitting (60), Seq 2: PALAY Press (13), Seq 3: Katai (8)
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 60, 1, 1, 'Pending')")->execute([$lotId44]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 13, 2, 1, 'Pending')")->execute([$lotId44]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 8, 3, 1, 'Pending')")->execute([$lotId44]);
+
+$sheet44 = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_GET['action']='get_fast_sheet_data'; \$_GET['lot_id']='$lotId44'; include 'modules/production/ajax.php';")), true);
+$ops44 = $sheet44['sheet'][0]['operations'] ?? [];
+$opRowOp = $ops44[0] ?? [];
+$opRowPP = $ops44[1] ?? [];
+$opRowCut = $ops44[2] ?? [];
+
+$breakdownScopeOk = (
+    !empty($opRowOp['show_element_breakdown']) && !empty($opRowOp['elements']) &&
+    !empty($opRowPP['show_element_breakdown']) && !empty($opRowPP['elements']) &&
+    empty($opRowCut['show_element_breakdown']) && empty($opRowCut['elements'])
+);
+
+// Verify allowed_worker_ids scoping: Cutting worker (6: Ali Raza) is in Cutting, NOT in PALAY Press
+$wCut44 = (int)$db->query("SELECT id FROM workers WHERE is_active = 1 AND department_id = (SELECT department_id FROM operations WHERE id = 8) LIMIT 1")->fetchColumn();
+$wPP44 = (int)$db->query("SELECT id FROM workers WHERE is_active = 1 AND department_id = (SELECT department_id FROM operations WHERE id = 13) LIMIT 1")->fetchColumn();
+$workerScopingOk = (
+    in_array($wCut44, $opRowCut['allowed_worker_ids'] ?? [], true) &&
+    !in_array($wCut44, $opRowPP['allowed_worker_ids'] ?? [], true) &&
+    in_array($wPP44, $opRowPP['allowed_worker_ids'] ?? [], true)
+);
+
+// Save Operator (100 pcs), then PALAY Press (100 pcs -> tracks palay_press_pieces), then Cutting (100 pcs -> paid whole-piece rate)
+$res44Op = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode(json_encode([
+    'action' => 'save_fast_row_entry', 'lot_id' => $lotId44, 'operation_id' => 60, 'shift' => 'Day Shift', 'worker_id' => $wDay42, 'good_qty' => 100, 'rate' => 2.50
+])) . "'), true); include 'modules/production/ajax.php';")), true);
+
+$res44PP = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode(json_encode([
+    'action' => 'save_fast_row_entry', 'lot_id' => $lotId44, 'operation_id' => 13, 'shift' => 'General', 'worker_id' => $wPP44, 'good_qty' => 100, 'rate' => 10.00
+])) . "'), true); include 'modules/production/ajax.php';")), true);
+
+$res44Cut = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode(json_encode([
+    'action' => 'save_fast_row_entry', 'lot_id' => $lotId44, 'operation_id' => 8, 'shift' => 'General', 'worker_id' => $wCut44, 'good_qty' => 100, 'rate' => 12.00
+])) . "'), true); include 'modules/production/ajax.php';")), true);
+
+$ppTracked = ((int)$db->query("SELECT COALESCE(MAX(palay_press_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = $lotId44")->fetchColumn() > 0);
+$cutWholePaid = (($res44Cut['status'] ?? '') === 'success' && (float)($res44Cut['labour_amount'] ?? 0) === 1200.00);
+
+// Cleanup Scenario 44
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId44");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId44");
+$db->exec("DELETE FROM lot_operator_element_entries WHERE lot_id = $lotId44");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId44");
+$db->exec("DELETE FROM lots WHERE id = $lotId44");
+
+$scenario44Passed = ($breakdownScopeOk && $workerScopingOk && $ppTracked && $cutWholePaid);
+assert_test("44. Element Breakdown Scope (Operator & Palay Press) & Worker Filtering", $scenario44Passed,
+    "Element Breakdown shown for Operator Knitting & PALAY Press only, hidden for Katai; Cutting paid whole-piece rate (Rs. 1,200); workers filtered per operation");
+
+// ------------------------------------------------------------------------
+// Scenario 45: Out-of-Order Fast Entry & Auto Downstream Defect Reconciliation
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 45: OUT-OF-ORDER ENTRY & AUTO RECONCILIATION ---\n";
+
+$lotNum45 = 'LOT-TEST-ADJ45-' . time();
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, shift_type, operator_id, status, created_by) 
+              VALUES (?, CURDATE(), 1, 209, 'Single Shift', ?, 'In Production', 1)")->execute([$lotNum45, $wDay42]);
+$lotId45 = (int)$db->lastInsertId();
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 60, 1, 1, 'Pending')")->execute([$lotId45]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 13, 2, 1, 'Pending')")->execute([$lotId45]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 8, 3, 1, 'Pending')")->execute([$lotId45]);
+
+// 1. Verify downstream operations are NOT disabled/blocked on Fast Desk even when predecessors have 0 done
+$sheet45 = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_GET['action']='get_fast_sheet_data'; \$_GET['lot_id']='$lotId45'; include 'modules/production/ajax.php';")), true);
+$ops45 = $sheet45['sheet'][0]['operations'] ?? [];
+$downstreamUnblocked = (
+    isset($ops45[1], $ops45[2]) &&
+    $ops45[1]['is_blocked'] === false && (int)$ops45[1]['max_available'] === 209 &&
+    $ops45[2]['is_blocked'] === false && (int)$ops45[2]['max_available'] === 209
+);
+
+$initCutBal45 = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wCut44")->fetchColumn()
+              + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wCut44")->fetchColumn();
+
+// 2. Cutting worker enters 209 pcs FIRST (out of order before PALAY Press submits)
+$res45Cut = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode(json_encode([
+    'action' => 'save_fast_row_entry', 'lot_id' => $lotId45, 'operation_id' => 8, 'shift' => 'General', 'worker_id' => $wCut44, 'good_qty' => 209, 'rate' => 12.00
+])) . "'), true); include 'modules/production/ajax.php';")), true);
+$cutSaved209 = (($res45Cut['status'] ?? '') === 'success' && (int)($res45Cut['new_good_done'] ?? 0) === 209 && (float)($res45Cut['labour_amount'] ?? 0) === 2508.00);
+
+// 3. PALAY Press worker later enters 208 good + 1 defective
+$res45PP = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode(json_encode([
+    'action' => 'save_fast_row_entry', 'lot_id' => $lotId45, 'operation_id' => 13, 'shift' => 'General', 'worker_id' => $wPP44, 'good_qty' => 208, 'rejected_qty' => 1, 'rate' => 10.00
+])) . "'), true); include 'modules/production/ajax.php';")), true);
+
+// 4. Verify Cutting entry, worker wage, ledger, and production_adjustments log
+$cutAfterRow = $db->query("SELECT good_qty, labour_amount FROM production_entries WHERE lot_id = $lotId45 AND operation_id = 8 LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+$finCutBal45 = (float)$db->query("SELECT COALESCE((SELECT running_balance FROM worker_ledger WHERE worker_id = $wCut44 ORDER BY id DESC LIMIT 1), 0)")->fetchColumn();
+$adjRow45 = $db->query("SELECT original_qty, adjusted_qty, qty_diff, labour_diff, reason FROM production_adjustments WHERE lot_id = $lotId45 LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+
+$autoTrimmedOk = (
+    ($res45PP['status'] ?? '') === 'success' &&
+    (int)($res45PP['adjustments_count'] ?? 0) === 1 &&
+    $cutAfterRow && (int)$cutAfterRow['good_qty'] === 208 && round((float)$cutAfterRow['labour_amount'], 2) === 2496.00 &&
+    round($finCutBal45 - $initCutBal45, 2) === 2496.00 &&
+    $adjRow45 && (int)$adjRow45['original_qty'] === 209 && (int)$adjRow45['adjusted_qty'] === 208 && (int)$adjRow45['qty_diff'] === -1 && round((float)$adjRow45['labour_diff'], 2) === -12.00 && !empty($adjRow45['reason'])
+);
+
+// Cleanup Scenario 45
+$db->exec("DELETE FROM production_adjustments WHERE lot_id = $lotId45");
+$db->exec("DELETE FROM production_rejections WHERE lot_id = $lotId45");
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId45");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId45");
+$db->exec("DELETE FROM lot_operator_element_entries WHERE lot_id = $lotId45");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId45");
+$db->exec("DELETE FROM lots WHERE id = $lotId45");
+
+$scenario45Passed = ($downstreamUnblocked && $cutSaved209 && $autoTrimmedOk);
+assert_test("45. Out-of-Order Fast Entry & Auto Downstream Defect Reconciliation", $scenario45Passed,
+    "Downstream stages enabled before predecessor entry; Cutting 209 auto-trimmed to 208 (-Rs. 12) when PALAY Press reported 208 good + 1 defect, with adjustment reason logged");
+
+// ------------------------------------------------------------------------
+// Scenario 46: Per-Element Worker Assignment, Real-Time Wage Transfer & Job Card Diagram
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 46: PER-ELEMENT WORKERS, WAGE TRANSFER & JOB CARD DIAGRAM ---\n";
+
+$wMolvi46 = (int)$db->query("SELECT id FROM workers WHERE department_id = 1 AND is_active = 1 AND id NOT IN ($wDay42, " . ($wNight42 ?: 0) . ") LIMIT 1")->fetchColumn();
+if (!$wMolvi46) {
+    $wMolvi46 = ($wNight42 && $wNight42 !== $wDay42) ? $wNight42 : $wCut44;
+}
+
+// Create temp product with 3 Palla-priced elements to test split & reassignment cleanly
+$db->prepare("INSERT INTO products (name, code, is_active, created_at) VALUES (?, ?, 1, NOW())")->execute(['Test Element Jacket ' . time(), 'TST-ELJ-' . time()]);
+$prodId46 = (int)$db->lastInsertId();
+$db->prepare("INSERT INTO product_elements (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, sort_order) VALUES
+    (?, 'Front Panel', 1.00, 1.00, 1.00, 1.0000, 20.00, 1),
+    (?, 'Bazo / Sleeves', 2.00, 2.00, 2.00, 1.0000, 30.00, 2),
+    (?, 'Bon', 2.00, 2.00, 2.00, 1.0000, 10.00, 3)")->execute([$prodId46, $prodId46, $prodId46]);
+$elRows46 = $db->query("SELECT id, element_name FROM product_elements WHERE product_id = $prodId46 ORDER BY sort_order ASC")->fetchAll(PDO::FETCH_ASSOC);
+$elFront46 = (int)$elRows46[0]['id'];
+$elBazo46  = (int)$elRows46[1]['id'];
+$elBon46   = (int)$elRows46[2]['id'];
+
+$lotNum46 = 'LOT-TEST-ELW46-' . time();
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, shift_type, operator_id, status, created_by)
+              VALUES (?, CURDATE(), ?, 100, 'Single Shift', ?, 'In Production', 1)")->execute([$lotNum46, $prodId46, $wDay42]);
+$lotId46 = (int)$db->lastInsertId();
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, 60, 1, 1, 'Pending'), (?, 8, 2, 1, 'Pending')")->execute([$lotId46, $lotId46]);
+
+$initAdnan46 = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wDay42")->fetchColumn()
+             + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wDay42")->fetchColumn();
+$initMolvi46 = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wMolvi46")->fetchColumn()
+             + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wMolvi46")->fetchColumn();
+
+// 1. Save Operator Knitting with split workers: Front (100) + Bazo (200) -> $wDay42, Bon (200) -> $wMolvi46
+$payload46 = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId46,
+    'operation_id' => 60,
+    'shift' => 'Day Shift',
+    'worker_id' => $wDay42,
+    'good_qty' => 100,
+    'rate' => 2.50,
+    'elements' => [$elFront46 => 100, $elBazo46 => 200, $elBon46 => 200],
+    'element_workers' => [$elFront46 => $wDay42, $elBazo46 => $wDay42, $elBon46 => $wMolvi46],
+]);
+$res46Save = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($payload46) . "'), true); include 'modules/production/ajax.php';")), true);
+
+// Expect Adnan credited Rs. (100*20 + 100*30) = 5,000; Molvi credited Rs. (100*10) = 1,000
+$balAdnanAfterSave = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wDay42")->fetchColumn()
+                   + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wDay42")->fetchColumn();
+$balMolviAfterSave = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wMolvi46")->fetchColumn()
+                   + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wMolvi46")->fetchColumn();
+$bonOpId46 = (int)$db->query("SELECT operator1_id FROM lot_operator_element_entries WHERE lot_id = $lotId46 AND element_id = $elBon46")->fetchColumn();
+
+$splitSaveOk = (
+    ($res46Save['status'] ?? '') === 'success' &&
+    $bonOpId46 === $wMolvi46 &&
+    round($balAdnanAfterSave - $initAdnan46, 2) === 5000.00 &&
+    round($balMolviAfterSave - $initMolvi46, 2) === 1000.00
+);
+
+// 2. Verify Print Job Card includes Left Garment Diagram & Custom Element Worker ('Molvi') + Switch Divider
+$_SESSION['user_id'] = 1;
+$_SESSION['user_role'] = 'admin';
+$_GET['id'] = $lotId46;
+ob_start();
+include __DIR__ . '/modules/lots/print_jobcard.php';
+$jcHtml46 = ob_get_clean();
+$wMolviName46 = (string)$db->query("SELECT name FROM workers WHERE id = $wMolvi46")->fetchColumn();
+$jobCardDiagramAndWorkerOk = (
+    strpos($jcHtml46, 'sweater-card') !== false &&
+    strpos($jcHtml46, 'sketch-svg') !== false &&
+    strpos($jcHtml46, 'op-worker-switch') !== false &&
+    strpos($jcHtml46, $wMolviName46) !== false
+);
+
+// 3. Reassign Bazo / Sleeves (worth Rs. 3,000) in real time from $wDay42 -> $wMolvi46
+$reassignPayload46 = json_encode([
+    'action' => 'reassign_element_worker',
+    'lot_id' => $lotId46,
+    'operation_id' => 60,
+    'element_id' => $elBazo46,
+    'slot' => 'op1',
+    'new_worker_id' => $wMolvi46,
+]);
+$res46Reassign = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($reassignPayload46) . "'), true); include 'modules/production/ajax.php';")), true);
+
+$balAdnanAfterReassign = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wDay42")->fetchColumn()
+                       + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wDay42")->fetchColumn();
+$balMolviAfterReassign = (float)$db->query("SELECT opening_balance FROM workers WHERE id = $wMolvi46")->fetchColumn()
+                       + (float)$db->query("SELECT COALESCE(SUM(credit - debit), 0) FROM worker_ledger WHERE worker_id = $wMolvi46")->fetchColumn();
+$bazoOpIdAfter46 = (int)$db->query("SELECT operator1_id FROM lot_operator_element_entries WHERE lot_id = $lotId46 AND element_id = $elBazo46")->fetchColumn();
+
+$reassignOk = (
+    ($res46Reassign['status'] ?? '') === 'success' &&
+    $bazoOpIdAfter46 === $wMolvi46 &&
+    round($balAdnanAfterReassign - $initAdnan46, 2) === 2000.00 &&
+    round($balMolviAfterReassign - $initMolvi46, 2) === 4000.00
+);
+
+// Cleanup Scenario 46
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId46");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId46");
+$db->exec("DELETE FROM lot_operator_element_entries WHERE lot_id = $lotId46");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId46");
+$db->exec("DELETE FROM lots WHERE id = $lotId46");
+$db->exec("DELETE FROM product_elements WHERE product_id = $prodId46");
+$db->exec("DELETE FROM products WHERE id = $prodId46");
+
+assert_test("46. Per-Element Worker Assignment, Real-Time Wage Transfer & Job Card Diagram", ($splitSaveOk && $jobCardDiagramAndWorkerOk && $reassignOk),
+    "Split element workers paid directly into own ledgers (Adnan Rs. 5,000, Molvi Rs. 1,000); Print Job Card displays left Garment Diagram + per-element worker names/divider; live element reassignment transferred Rs. 3,000 to Molvi");
+
+// ------------------------------------------------------------------------
+// Scenario 47: Fast Desk Workflow Packing -> Ready Stock, Finished Goods & Warehouse Shift
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 47: WORKFLOW PACKING SYNC, READY STOCK & WAREHOUSE SHIFT ---\n";
+
+$wPack47 = (int)$db->query("SELECT id FROM workers WHERE department_id = 13 AND is_active = 1 LIMIT 1")->fetchColumn() ?: 14;
+$packOpId47 = (int)$db->query("SELECT o.id FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.code IN ('OP-P', 'OP-PACK') OR dep.name LIKE '%Pack%' ORDER BY o.id ASC LIMIT 1")->fetchColumn() ?: 11;
+$cIds47 = $db->query("SELECT id FROM colors ORDER BY id ASC LIMIT 2")->fetchAll(PDO::FETCH_COLUMN);
+$c47a = (int)($cIds47[0] ?? 1);
+$c47b = (int)($cIds47[1] ?? $c47a);
+$s47 = (int)($db->query("SELECT id FROM sizes ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
+
+$lotNum47 = 'LOT-TEST-PACK47-' . time();
+$db->prepare("INSERT INTO lots (lot_number, lot_date, product_id, total_pieces, single_size_id, status, created_by)
+              VALUES (?, CURDATE(), 1, 100, ?, 'In Production', 1)")->execute([$lotNum47, $s47]);
+$lotId47 = (int)$db->lastInsertId();
+$db->prepare("INSERT INTO lot_variants (lot_id, color_id, size_id, quantity) VALUES (?, ?, ?, 60), (?, ?, ?, 40)")
+   ->execute([$lotId47, $c47a, $s47, $lotId47, $c47b, $s47]);
+$db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, ?, 1, 1, 'Pending')")
+   ->execute([$lotId47, $packOpId47]);
+
+// 1. Partial Fast Desk Packing (60/100 pcs) -> status becomes 'Partially Packed', finished_goods_stock = 60
+$payPack47a = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId47,
+    'operation_id' => $packOpId47,
+    'shift' => 'General',
+    'worker_id' => $wPack47,
+    'good_qty' => 60,
+    'rate' => 5.00,
+]);
+$res47a = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($payPack47a) . "'), true); include 'modules/production/ajax.php';")), true);
+$fg47a = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock WHERE lot_id = $lotId47")->fetchColumn();
+$st47a = (string)$db->query("SELECT status FROM lots WHERE id = $lotId47")->fetchColumn();
+$partialPack47Ok = (($res47a['status'] ?? '') === 'success' && !empty($res47a['is_packing_op']) && empty($res47a['is_packing_complete']) && $st47a === 'Partially Packed' && $fg47a === 60);
+
+// 2. Final Fast Desk Packing (remaining 40/100 pcs) -> status becomes 'Ready Stock', finished_goods_stock = 100 across variants
+$payPack47b = json_encode([
+    'action' => 'save_fast_row_entry',
+    'lot_id' => $lotId47,
+    'operation_id' => $packOpId47,
+    'shift' => 'General',
+    'worker_id' => $wPack47,
+    'good_qty' => 40,
+    'rate' => 5.00,
+]);
+$res47b = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($payPack47b) . "'), true); include 'modules/production/ajax.php';")), true);
+$fg47b = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock WHERE lot_id = $lotId47")->fetchColumn();
+$st47b = (string)$db->query("SELECT status FROM lots WHERE id = $lotId47")->fetchColumn();
+$pkLab47 = (float)$db->query("SELECT COALESCE(SUM(labour_amount), 0) FROM packing_entries WHERE lot_id = $lotId47")->fetchColumn();
+$fullPack47Ok = (($res47b['status'] ?? '') === 'success' && !empty($res47b['is_packing_complete']) && $st47b === 'Ready Stock' && $fg47b === 100 && round($pkLab47, 2) === 0.00);
+
+// 3. Shift packed stock to another active warehouse via confirm_packing_ready_warehouse
+$initWh47 = (int)($res47b['warehouse_id'] ?? 1);
+$altWh47 = (int)($db->query("SELECT id FROM warehouses WHERE is_active = 1 AND id != $initWh47 ORDER BY id DESC LIMIT 1")->fetchColumn() ?: $initWh47);
+$shiftPay47 = json_encode([
+    'action' => 'confirm_packing_ready_warehouse',
+    'lot_id' => $lotId47,
+    'target_warehouse_id' => $altWh47,
+    'set_status' => 'Ready Stock',
+]);
+$res47Shift = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($shiftPay47) . "'), true); include 'modules/production/ajax.php';")), true);
+$whAltStock47 = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock WHERE lot_id = $lotId47 AND warehouse_id = $altWh47")->fetchColumn();
+$shiftWhOk = (($res47Shift['status'] ?? '') === 'success' && $whAltStock47 === 100 && ($altWh47 === $initWh47 || (int)($res47Shift['moved_qty'] ?? 0) === 100));
+
+// 4. Reverse/delete second packing entry (40 pcs) via delete_fast_entry -> stock shrinks back to 60 & status -> 'Partially Packed'
+$lastPackEntId47 = (int)$db->query("SELECT id FROM production_entries WHERE lot_id = $lotId47 ORDER BY id DESC LIMIT 1")->fetchColumn();
+$delPackPay47 = json_encode(['action' => 'delete_fast_entry', 'entry_id' => $lastPackEntId47]);
+$res47Del = json_decode(shell_exec("php -r " . escapeshellarg("session_start(); \$_SESSION['user_id']=1; \$_SESSION['user_role']='admin'; \$_POST = json_decode(base64_decode('" . base64_encode($delPackPay47) . "'), true); include 'modules/production/ajax.php';")), true);
+$fg47AfterDel = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock WHERE lot_id = $lotId47")->fetchColumn();
+$st47AfterDel = (string)$db->query("SELECT status FROM lots WHERE id = $lotId47")->fetchColumn();
+$shrinkOk47 = (($res47Del['status'] ?? '') === 'success' && $fg47AfterDel === 60 && $st47AfterDel === 'Partially Packed');
+
+// Cleanup Scenario 47
+$db->exec("DELETE FROM warehouse_transfers WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM inventory_transactions WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM finished_goods_stock WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM packing_entries WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND lot_id = $lotId47");
+$db->exec("DELETE FROM production_entries WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM lot_workflow_steps WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM lot_variants WHERE lot_id = $lotId47");
+$db->exec("DELETE FROM lots WHERE id = $lotId47");
+
+assert_test("47. Fast Desk Packing -> Ready Stock, Finished Goods & Warehouse Shift", ($partialPack47Ok && $fullPack47Ok && $shiftWhOk && $shrinkOk47),
+    "OP-P Packing entry synced 60->100 pcs across lot_variants into finished_goods_stock (0 double-counted labour), transitioned Partially Packed -> Ready Stock, shifted 100 pcs to WH-MAIN, and reversed stock cleanly on delete");
 
 echo "\n========================================================================\n";
 echo "TEST SUITE SUMMARY: $passCount PASSED, $failCount FAILED\n";

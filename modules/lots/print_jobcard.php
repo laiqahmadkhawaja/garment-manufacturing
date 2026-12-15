@@ -25,6 +25,7 @@ if ($lotId <= 0 && !empty($activeLots)) {
 $stmt = $db->prepare("SELECT l.*, p.name AS product_name, p.code AS product_code, p.product_type,
                              COALESCE(l.design_number, d.design_number) AS design_number,
                              d.name AS design_name, d.machine_type, d.measurements_json,
+                             COALESCE(NULLIF(l.sketch_image, ''), d.sketch_image) AS sketch_image_file,
                              op.name AS operator_name, op.code AS operator_code,
                              nop.name AS night_operator_name,
                              s.name AS single_size_name, s.code AS single_size_code
@@ -130,8 +131,19 @@ if (empty($operatorEntries)) {
 }
 
 $isDoubleShift = ($lot['shift_type'] === 'Double Shift' || !empty($lot['night_operator_name']));
+$hasAnyOp2Pieces = $isDoubleShift;
+foreach ($operatorEntries as $chkOe) {
+    if ((int)($chkOe['operator2_pieces'] ?? 0) > 0 || !empty($chkOe['op2_name'])) {
+        $hasAnyOp2Pieces = true;
+        break;
+    }
+}
 $op1DisplayName = $lot['operator_name'] ?: 'Hashim (Op 1)';
 $op2DisplayName = $lot['night_operator_name'] ?: 'Adnan / Ali (Op 2)';
+
+$sketchImagePath = (!empty($lot['sketch_image_file']) && file_exists(__DIR__ . '/../../' . $lot['sketch_image_file'])) ? $lot['sketch_image_file'] : null;
+$anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
+$sleevedQty = isset($anatomyData['sleeved']) ? (int)$anatomyData['sleeved'] : null;
 
 // Cutting details
 $cutStmt = $db->prepare("SELECT pe.*, w.name AS cutter_name 
@@ -328,6 +340,48 @@ foreach ($wRows as $wr) {
             letter-spacing: 0.5px;
         }
 
+        /* Prototype Sweater / Garment Diagram Card (Matches 4-Copy Design Sheet) */
+        .sweater-card {
+            border: 1px solid #000;
+            padding: 3px;
+            text-align: center;
+            background: #fafafa;
+            border-radius: 2px;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .sketch-svg {
+            max-width: 100%;
+            height: 62px;
+            margin: 0 auto;
+            display: block;
+        }
+        .sketch-meta {
+            border-top: 1px dashed #777;
+            padding-top: 2px;
+            margin-top: 2px;
+            font-size: 8.5px;
+            line-height: 1.2;
+            text-align: left;
+            font-family: Consolas, 'Segoe UI', sans-serif;
+        }
+        .sketch-meta div {
+            display: flex;
+            justify-content: space-between;
+        }
+        .op-worker-switch td {
+            border-top: 2px solid #000 !important;
+        }
+        .el-worker-tag {
+            font-size: 8.5px;
+            font-weight: 700;
+            color: #1e3a8a;
+            display: block;
+            line-height: 1.1;
+        }
+
         .no-print-bar {
             background: #0f172a;
             color: #fff;
@@ -434,7 +488,7 @@ foreach ($wRows as $wr) {
                             <th style="width: 14%;">Lot #</th>
                             <th style="width: 26%;">Item</th>
                             <th style="width: 15%;">Operator 1</th>
-                            <?php if ($isDoubleShift): ?>
+                            <?php if ($hasAnyOp2Pieces): ?>
                                 <th style="width: 15%;">Operator 2</th>
                             <?php endif; ?>
                             <th style="width: 15%;">Total</th>
@@ -444,15 +498,27 @@ foreach ($wRows as $wr) {
                     <tbody>
                         <?php 
                         $hasPending = false;
+                        $prevOp1Id = null;
+                        $rowIdxJc = 0;
+                        $lotPrimaryOp1Id = (int)($lot['operator_id'] ?? 0);
+                        $lotPrimaryOp2Id = (int)($lot['night_operator_id'] ?? 0);
                         foreach ($operatorEntries as $oe): 
+                            $rowIdxJc++;
                             $req = (int)$oe['required_pieces'];
                             $p1 = (int)$oe['operator1_pieces'];
                             $p2 = (int)$oe['operator2_pieces'];
+                            $op1Id = (int)($oe['operator1_id'] ?? 0);
+                            $op2Id = (int)($oe['operator2_id'] ?? 0);
                             $tot = $p1 + $p2;
                             $bal = max(0, $req - $tot);
                             if ($bal > 0) $hasPending = true;
+                            $effGroupOpId = $op1Id > 0 ? $op1Id : $lotPrimaryOp1Id;
+                            $workerSwitched = ($rowIdxJc > 1 && $prevOp1Id !== null && $effGroupOpId !== $prevOp1Id);
+                            $prevOp1Id = $effGroupOpId;
+                            $showOp1CustomName = ($op1Id > 0 && !empty($oe['op1_name']) && $op1Id !== $lotPrimaryOp1Id);
+                            $showOp2CustomName = ($op2Id > 0 && !empty($oe['op2_name']) && $op2Id !== $lotPrimaryOp2Id);
                         ?>
-                            <tr>
+                            <tr class="<?= $workerSwitched ? 'op-worker-switch' : '' ?>">
                                 <td class="font-monospace fw-bold" dir="ltr"><?= clean($lot['lot_number']) ?></td>
                                 <td class="fw-bold text-start ps-2">
                                     <?= clean($oe['element_name']) ?>
@@ -463,9 +529,19 @@ foreach ($wRows as $wr) {
                                         <span style="font-size: 8.5px; color: #555; font-weight: normal;">(1 Palla=<?= $ppp ?>)</span>
                                     <?php endif; ?>
                                 </td>
-                                <td class="font-monospace fw-bold" dir="ltr"><?= $p1 > 0 ? $p1 : '—' ?></td>
-                                <?php if ($isDoubleShift): ?>
-                                    <td class="font-monospace fw-bold" dir="ltr"><?= $p2 > 0 ? $p2 : '—' ?></td>
+                                <td class="font-monospace fw-bold" dir="ltr">
+                                    <?php if ($showOp1CustomName): ?>
+                                        <span class="el-worker-tag"><?= clean($oe['op1_name']) ?></span>
+                                    <?php endif; ?>
+                                    <?= $p1 > 0 ? $p1 : '—' ?>
+                                </td>
+                                <?php if ($hasAnyOp2Pieces): ?>
+                                    <td class="font-monospace fw-bold" dir="ltr">
+                                        <?php if ($showOp2CustomName): ?>
+                                            <span class="el-worker-tag"><?= clean($oe['op2_name']) ?></span>
+                                        <?php endif; ?>
+                                        <?= $p2 > 0 ? $p2 : '—' ?>
+                                    </td>
                                 <?php endif; ?>
                                 <td class="font-monospace fw-bold <?= $bal > 0 ? 'cell-pending' : 'cell-done' ?>" dir="ltr">
                                     <?= $tot > 0 ? $tot : '0' ?>
@@ -484,35 +560,73 @@ foreach ($wRows as $wr) {
                 </div>
             </div>
 
-            <!-- Right 40%: Order Details, Header Info & Color Breakdown -->
+            <!-- Left 40% (in RTL): Order Details + Garment Diagram Card (Side-by-Side) & Color Breakdown -->
             <div class="col-5">
-                <table class="tbl-jc mb-1">
-                    <tr>
-                        <td style="width: 35%; background: #f8fafc;" class="fw-bold">Lot #:</td>
-                        <td style="width: 65%; text-align: right;" class="pe-2">
-                            <span class="badge-lot-dark font-monospace" dir="ltr"><?= clean($lot['lot_number']) ?></span>
-                        </td>
-                    </tr>
-                    <tr>
-                        <td class="fw-bold">Design No:</td>
-                        <td class="pe-2 font-monospace fw-bold" dir="ltr"><?= clean($lot['design_number'] ?: '901') ?></td>
-                    </tr>
-                    <tr>
-                        <td class="fw-bold">Detail:</td>
-                        <td class="pe-2"><?= clean($lot['product_name']) ?> (<?= clean($lot['yarn_type'] ?? 'Wool') ?>)</td>
-                    </tr>
-                    <tr>
-                        <td class="fw-bold">Size (Size):</td>
-                        <td class="pe-2 font-monospace fw-bold" dir="ltr"><?= clean($sizeDisplay) ?></td>
-                    </tr>
-                    <tr>
-                        <td class="fw-bold">Total Quantity:</td>
-                        <td class="pe-2">
-                            <strong class="badge-boxed font-monospace" dir="ltr"><?= (int)$lot['total_pieces'] ?> Pcs</strong>
-                            <span class="badge bg-light text-dark border ms-1 font-monospace"><?= $totalColorsCount ?> Color</span>
-                        </td>
-                    </tr>
-                </table>
+                <div class="row g-1 align-items-stretch mb-1">
+                    <div class="col-7">
+                        <table class="tbl-jc" style="height: 100%; font-size: 10px;">
+                            <tr>
+                                <td style="width: 38%; background: #f8fafc;" class="fw-bold">Lot #:</td>
+                                <td style="width: 62%; text-align: right;" class="pe-1">
+                                    <span class="badge-lot-dark font-monospace" dir="ltr" style="font-size: 10px;"><?= clean($lot['lot_number']) ?></span>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td class="fw-bold">Design No:</td>
+                                <td class="pe-1 font-monospace fw-bold" dir="ltr"><?= clean($lot['design_number'] ?: '901') ?></td>
+                            </tr>
+                            <tr>
+                                <td class="fw-bold">Detail:</td>
+                                <td class="pe-1"><?= clean($lot['product_name']) ?> (<?= clean($lot['yarn_type'] ?? 'Wool') ?>)</td>
+                            </tr>
+                            <tr>
+                                <td class="fw-bold">Size (Size):</td>
+                                <td class="pe-1 font-monospace fw-bold" dir="ltr"><?= clean($sizeDisplay) ?></td>
+                            </tr>
+                            <tr>
+                                <td class="fw-bold">Total Quantity:</td>
+                                <td class="pe-1">
+                                    <strong class="badge-boxed font-monospace" dir="ltr" style="font-size: 10px;"><?= (int)$lot['total_pieces'] ?> Pcs</strong>
+                                    <span class="badge bg-light text-dark border ms-1 font-monospace" style="font-size: 9px;"><?= $totalColorsCount ?> Color</span>
+                                </td>
+                            </tr>
+                        </table>
+                    </div>
+                    <div class="col-5">
+                        <div class="sweater-card">
+                            <?php if ($sketchImagePath): ?>
+                                <div class="d-flex align-items-center justify-content-center p-1" style="height: 62px; background: #fff; border-radius: 2px; overflow: hidden;">
+                                    <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Diagram" style="max-height: 60px; max-width: 100%; object-fit: contain; display: block; margin: 0 auto;">
+                                </div>
+                            <?php else: ?>
+                                <svg class="sketch-svg" viewBox="0 0 160 140" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
+                                    <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
+                                    <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
+                                    <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
+                                    <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
+                                    <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
+                                    <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
+                                    <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
+                                    <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
+                                    <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                    <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
+                                        <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                        <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                    <?php else: ?>
+                                        <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                                        <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                                    <?php endif; ?>
+                                </svg>
+                            <?php endif; ?>
+                            <div class="sketch-meta">
+                                <div><span>DESIGN:</span> <strong dir="ltr"><?= clean($lot['design_number'] ?: '901') ?></strong></div>
+                                <div><span>CODE:</span> <span dir="ltr"><?= clean($lot['product_code'] ?: '—') ?></span></div>
+                                <div><span>YARN:</span> <span><?= clean($lot['yarn_type'] ?? 'Wool') ?></span></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
 
                 <!-- Anatomy Multiplier Color Breakdown -->
                 <table class="tbl-jc" style="font-size: 10px;">

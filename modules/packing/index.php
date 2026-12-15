@@ -15,28 +15,32 @@ $preselectedLotId = (int)($_GET['lot_id'] ?? 0);
 if ($preselectedLotId > 0) {
     $pOpStmt = $db->prepare("SELECT lws.operation_id FROM lot_workflow_steps lws 
                              JOIN operations o ON lws.operation_id = o.id 
-                             WHERE lws.lot_id = ? AND (o.code = 'OP-PACK' OR o.name LIKE '%Pack%') 
+                             LEFT JOIN departments dep ON o.department_id = dep.id
+                             WHERE lws.lot_id = ? AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%') 
                              ORDER BY lws.sequence DESC LIMIT 1");
     $pOpStmt->execute([$preselectedLotId]);
     $pOpId = (int)$pOpStmt->fetchColumn();
     if (!$pOpId) {
-        $opFallback = $db->query("SELECT id FROM operations WHERE code = 'OP-PACK' OR name LIKE '%Pack%' LIMIT 1")->fetchColumn();
-        $pOpId = (int)($opFallback ?: 9);
+        $opFallback = $db->query("SELECT o.id FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%' LIMIT 1")->fetchColumn();
+        $pOpId = (int)($opFallback ?: 11);
     }
     redirect("modules/production/index.php?lot_id=$preselectedLotId&operation_id=$pOpId");
 }
 
 $pageTitle = 'Finished Goods & Packing';
-$activeNav = 'packing';
+$activeNav = 'finished_goods';
 
 // Fetch default packing operation ID
-$defPackOpStmt = $db->query("SELECT id FROM operations WHERE code = 'OP-PACK' OR name LIKE '%Pack%' ORDER BY id ASC LIMIT 1");
-$defaultPackOpId = (int)($defPackOpStmt->fetchColumn() ?: 9);
+$defPackOpStmt = $db->query("SELECT o.id FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%' ORDER BY o.id ASC LIMIT 1");
+$defaultPackOpId = (int)($defPackOpStmt->fetchColumn() ?: 11);
 
 // Fetch active lots with their packing progress
 $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.status, p.name AS product_name, d.design_number,
-                    (SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = l.id) AS total_packed,
-                    (SELECT lws.operation_id FROM lot_workflow_steps lws JOIN operations o ON lws.operation_id = o.id WHERE lws.lot_id = l.id AND (o.code = 'OP-PACK' OR o.name LIKE '%Pack%') LIMIT 1) AS lot_pack_op_id
+                    GREATEST(
+                        (SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = l.id),
+                        COALESCE((SELECT MAX(op_q) FROM (SELECT COALESCE(SUM(pe.good_qty), 0) AS op_q FROM production_entries pe JOIN operations o ON pe.operation_id = o.id LEFT JOIN departments dep ON o.department_id = dep.id WHERE pe.lot_id = l.id AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%') GROUP BY pe.operation_id) t), 0)
+                    ) AS total_packed,
+                    (SELECT lws.operation_id FROM lot_workflow_steps lws JOIN operations o ON lws.operation_id = o.id LEFT JOIN departments dep ON o.department_id = dep.id WHERE lws.lot_id = l.id AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%') LIMIT 1) AS lot_pack_op_id
                     FROM lots l 
                     JOIN products p ON l.product_id = p.id 
                     LEFT JOIN designs d ON l.design_id = d.id 
@@ -53,8 +57,8 @@ $recentPacking = $db->query("SELECT pe.*, l.lot_number, p.name AS product_name, 
                              FROM packing_entries pe 
                              JOIN lots l ON pe.lot_id = l.id 
                              JOIN products p ON pe.product_id = p.id 
-                             JOIN colors c ON pe.color_id = c.id 
-                             JOIN sizes s ON pe.size_id = s.id 
+                             LEFT JOIN colors c ON pe.color_id = c.id 
+                             LEFT JOIN sizes s ON pe.size_id = s.id 
                              LEFT JOIN workers w ON pe.packing_worker_id = w.id 
                              LEFT JOIN warehouses wh ON pe.warehouse_id = wh.id 
                              ORDER BY pe.id DESC LIMIT 15")->fetchAll();

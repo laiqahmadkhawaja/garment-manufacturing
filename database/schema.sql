@@ -328,6 +328,7 @@ CREATE TABLE `lot_operator_element_entries` (
     `operator2_pieces` INT DEFAULT 0,
     `total_pieces` INT NOT NULL DEFAULT 0,
     `cut_pieces` INT NOT NULL DEFAULT 0,
+    `palay_press_pieces` INT NOT NULL DEFAULT 0,
     `required_pieces` INT NOT NULL,
     `minutes_spent` DECIMAL(8,2) DEFAULT 0.00,
     `notes` VARCHAR(255) NULL,
@@ -412,6 +413,30 @@ CREATE TABLE `production_rejections` (
     FOREIGN KEY (`operation_id`) REFERENCES `operations`(`id`),
     FOREIGN KEY (`color_id`) REFERENCES `colors`(`id`),
     FOREIGN KEY (`size_id`) REFERENCES `sizes`(`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DROP TABLE IF EXISTS `production_adjustments`;
+CREATE TABLE `production_adjustments` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `lot_id` INT NOT NULL,
+    `source_entry_id` INT NULL,
+    `source_operation_id` INT NULL,
+    `target_entry_id` INT NOT NULL,
+    `target_operation_id` INT NOT NULL,
+    `worker_id` INT NOT NULL,
+    `original_qty` INT NOT NULL,
+    `adjusted_qty` INT NOT NULL,
+    `qty_diff` INT NOT NULL,
+    `original_labour` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    `adjusted_labour` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    `labour_diff` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    `reason` VARCHAR(500) NOT NULL,
+    `created_by` INT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (`lot_id`) REFERENCES `lots`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`target_entry_id`) REFERENCES `production_entries`(`id`) ON DELETE CASCADE,
+    FOREIGN KEY (`target_operation_id`) REFERENCES `operations`(`id`),
+    FOREIGN KEY (`worker_id`) REFERENCES `workers`(`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 DROP TABLE IF EXISTS `production_rework`;

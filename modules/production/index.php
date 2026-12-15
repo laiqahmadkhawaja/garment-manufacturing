@@ -845,13 +845,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $lotTotalPieces = (int)$lotRow['total_pieces'];
 
                     // Check if current operation is Packing (Unified Workflow Packing)
-                    $isPackingOp = false;
-                    $opCheck = $db->prepare("SELECT code, name FROM operations WHERE id = ?");
+                    $opCheck = $db->prepare("SELECT o.code, o.name, dep.name AS dept_name FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.id = ?");
                     $opCheck->execute([$operationId]);
                     $opRow = $opCheck->fetch();
-                    if ($opRow && ($opRow['code'] === 'OP-PACK' || stripos($opRow['name'], 'Pack') !== false)) {
-                        $isPackingOp = true;
-                    }
+                    $isPackingOp = is_packing_operation($opRow ?: null);
 
                     // 1. Stage-level sequential capacity check: cumulative good pieces cannot exceed predecessor good output
                     $seqAllowance = get_lot_stage_sequence_allowance($lotId, $operationId);
@@ -1223,13 +1220,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $currentLotStatus = $lotRow['status'] ?? '';
 
             // Check if current operation is Packing
-            $isPackingOp = false;
-            $opCheck = $db->prepare("SELECT code, name FROM operations WHERE id = ?");
+            $opCheck = $db->prepare("SELECT o.code, o.name, dep.name AS dept_name FROM operations o LEFT JOIN departments dep ON o.department_id = dep.id WHERE o.id = ?");
             $opCheck->execute([$operationId]);
             $opRow = $opCheck->fetch();
-            if ($opRow && ($opRow['code'] === 'OP-PACK' || stripos($opRow['name'], 'Pack') !== false)) {
-                $isPackingOp = true;
-            }
+            $isPackingOp = is_packing_operation($opRow ?: null);
 
             // 1. Stage-level capacity check: cumulative good pieces in this stage cannot exceed lot.total_pieces
             $stageGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ?");
@@ -1681,9 +1675,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <i class="bi bi-sun text-secondary me-1"></i> Shift
                             </label>
                             <select id="deskShiftSelect" class="form-select form-select-sm fw-semibold">
-                                <option value="Day Shift" selected>Day Shift</option>
+                                <option value="Auto" selected>Auto (By Lot Shift)</option>
+                                <option value="Double Shift">Day + Night (Both)</option>
+                                <option value="Day Shift">Day Shift</option>
                                 <option value="Night Shift">Night Shift</option>
-                                <option value="Single Shift">Single Shift</option>
+                                <option value="General">General</option>
                             </select>
                         </div>
                     </div>
@@ -1722,6 +1718,74 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             <!-- MAIN ACTIVE LOTS SHEET CONTAINER -->
             <div id="fastDeskSheet">
                 <!-- Rendered dynamically by loadFastDeskSheet() -->
+            </div>
+
+            <!-- INLINE EDIT SAVED ENTRIES MODAL -->
+            <div class="modal fade" id="fastEditEntriesModal" tabindex="-1" aria-hidden="true">
+                <div class="modal-dialog modal-xl modal-dialog-scrollable">
+                    <div class="modal-content border-0 shadow-lg rounded-4">
+                        <div class="modal-header bg-primary text-white py-3">
+                            <div>
+                                <h5 class="modal-title fw-bold mb-0" id="fastEditModalTitle">
+                                    <i class="bi bi-pencil-square me-2"></i> Edit Saved Production Entries
+                                </h5>
+                                <div class="small opacity-75 mt-1" id="fastEditModalSubtitle"></div>
+                            </div>
+                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body p-3" id="fastEditModalBody">
+                            <!-- Populated dynamically -->
+                        </div>
+                        <div class="modal-footer bg-light d-flex justify-content-between align-items-center">
+                            <span class="small text-muted"><i class="bi bi-info-circle me-1"></i> Updating an entry automatically recalculates worker ledger, stage status &amp; element counts.</span>
+                            <div class="d-flex gap-2">
+                                <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+                                <button type="button" class="btn btn-success btn-sm fw-bold d-none" id="btnSaveAllFastEdits">
+                                    <i class="bi bi-check-all me-1"></i> Save All Changes
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <!-- PACKING READY STOCK & WAREHOUSE SHIFT MODAL -->
+            <div class="modal fade" id="packingReadyWarehouseModal" tabindex="-1" aria-hidden="true">
+                <div class="modal-dialog modal-dialog-centered">
+                    <div class="modal-content border-0 shadow-lg rounded-4">
+                        <div class="modal-header bg-success text-white py-3">
+                            <div>
+                                <h5 class="modal-title fw-bold mb-0">
+                                    <i class="bi bi-box-seam-fill me-2"></i> Packing Complete &mdash; Ready Stock &amp; Warehouse
+                                </h5>
+                                <div class="small opacity-75 mt-1" id="packModalLotSubtitle"></div>
+                            </div>
+                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body p-4">
+                            <div class="alert alert-success py-2 px-3 small mb-3" id="packModalSummaryAlert"></div>
+                            <input type="hidden" id="packModalLotId" value="">
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold text-dark">Destination Warehouse (Finished Goods Godown)</label>
+                                <select id="packModalWarehouseSelect" class="form-select fw-semibold"></select>
+                                <div class="form-text small">Stock is deposited into the default warehouse automatically; choose any warehouse to shift this lot's packed goods immediately.</div>
+                            </div>
+                            <div class="mb-2">
+                                <label class="form-label fw-semibold text-dark">Lot Status</label>
+                                <select id="packModalStatusSelect" class="form-select fw-semibold">
+                                    <option value="Ready Stock" selected>Ready Stock (Finished &amp; Ready to Dispatch)</option>
+                                    <option value="Partially Packed">Partially Packed</option>
+                                    <option value="Production Completed">Production Completed</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="modal-footer bg-light d-flex justify-content-between">
+                            <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Keep Current Warehouse</button>
+                            <button type="button" class="btn btn-success btn-sm fw-bold px-3" id="btnConfirmPackWarehouseShift">
+                                <i class="bi bi-check2-circle me-1"></i> Confirm Ready Stock &amp; Shift Warehouse
+                            </button>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -2614,22 +2678,25 @@ document.addEventListener('DOMContentLoaded', function() {
     if (tabBtnFastDesk) tabBtnFastDesk.addEventListener('click', () => switchTopTab('fast_desk'));
     if (tabBtnAdvancedMatrix) tabBtnAdvancedMatrix.addEventListener('click', () => switchTopTab('advanced'));
 
-    async function loadFastDeskSheet() {
+    async function loadFastDeskSheet(silent = false) {
         if (!fastDeskSheet) return;
         const workerId = deskWorkerSelect ? deskWorkerSelect.value : '';
         const opId = deskOpFilter ? deskOpFilter.value : '';
         const lotId = deskLotFilter ? deskLotFilter.value : '';
+        const prevScrollY = window.scrollY;
 
-        fastDeskSheet.innerHTML = `
-            <div class="card-modern shadow-sm text-center py-5">
-                <div class="spinner-border text-primary" role="status"></div>
-                <div class="mt-2 text-dark fw-bold">Loading lots and operations...</div>
-                <div class="text-muted small">Please wait...</div>
-            </div>
-        `;
+        if (!silent) {
+            fastDeskSheet.innerHTML = `
+                <div class="card-modern shadow-sm text-center py-5">
+                    <div class="spinner-border text-primary" role="status"></div>
+                    <div class="mt-2 text-dark fw-bold">Loading lots and operations...</div>
+                    <div class="text-muted small">Please wait...</div>
+                </div>
+            `;
+        }
 
         try {
-            const url = `${BASE_URL}modules/production/ajax.php?action=get_fast_sheet_data&worker_id=${encodeURIComponent(workerId)}&operation_id=${encodeURIComponent(opId)}&lot_id=${encodeURIComponent(lotId)}`;
+            const url = `${BASE_URL}modules/production/ajax.php?action=get_fast_sheet_data&include_completed=1&worker_id=${encodeURIComponent(workerId)}&operation_id=${encodeURIComponent(opId)}&lot_id=${encodeURIComponent(lotId)}`;
             const res = await fetch(url);
             const rawText = await res.text();
             let data;
@@ -2650,6 +2717,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
             fastSheetCachedData = data;
             renderFastDeskSheet(data);
+            if (silent) {
+                window.scrollTo({ top: prevScrollY, behavior: 'instant' });
+            }
         } catch (err) {
             fastDeskSheet.innerHTML = `
                 <div class="alert alert-danger py-3">
@@ -2698,11 +2768,13 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         const selectedWorkerId = deskWorkerSelect ? parseInt(deskWorkerSelect.value, 10) : 0;
+        const topShiftPref = deskShiftSelect ? deskShiftSelect.value : 'Auto';
 
         let html = '';
         lots.forEach(lot => {
             const ops = lot.operations || [];
             if (ops.length === 0) return;
+            const lotIsDouble = (lot.shift_type === 'Double Shift');
 
             html += `
             <div class="card-modern mb-4 shadow-sm lot-block" data-lot-id="${lot.lot_id}">
@@ -2712,6 +2784,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         <span class="badge bg-white text-dark border fw-semibold">${escapeHtml(lot.product_name)}</span>
                         ${lot.design_number ? `<span class="badge bg-primary-subtle text-primary border border-primary-subtle">Design #${escapeHtml(lot.design_number)}</span>` : ''}
                         <span class="badge bg-secondary-subtle text-secondary">${escapeHtml(lot.single_size_name || 'Standard Size')}</span>
+                        ${lotIsDouble ? `<span class="badge bg-info-subtle text-info-emphasis border border-info-subtle"><i class="bi bi-brightness-high-fill text-warning me-1"></i>Double Shift (Day + Night)</span>` : ''}
                     </div>
                     <div class="d-flex align-items-center gap-2">
                         <span class="badge bg-dark fs-6 px-2 py-1">Total Lot: ${lot.total_pieces} pcs</span>
@@ -2728,15 +2801,15 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <tr class="small text-muted text-uppercase" style="font-size: 0.75rem;">
                                     <th style="width: 45px;" class="text-center">#</th>
                                     <th>Operation</th>
-                                    <th style="min-width: 160px;">Worker</th>
-                                    <th style="width: 100px;">Shift</th>
+                                    <th style="min-width: 205px;">Worker</th>
+                                    <th style="min-width: 125px;">Shift</th>
                                     <th class="text-center" style="width: 85px;">Total Lot</th>
                                     <th class="text-center" style="width: 85px;">Previous Good</th>
                                     <th class="text-center" style="width: 85px;">Pending</th>
-                                    <th class="text-center" style="min-width: 130px;">Today Good Pcs</th>
+                                    <th class="text-center" style="min-width: 145px;">Today Good Pcs</th>
                                     <th class="text-center" style="width: 110px;">Defects / Rework</th>
-                                    <th class="text-end" style="min-width: 120px;">Rate & Labour</th>
-                                    <th class="text-center" style="width: 125px;">Save</th>
+                                    <th class="text-end" style="min-width: 135px;">Rate & Labour</th>
+                                    <th class="text-center" style="width: 115px;">Save</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -2747,29 +2820,84 @@ document.addEventListener('DOMContentLoaded', function() {
                 const isBlocked = !!op.is_blocked;
                 const maxAvail = (typeof op.max_available !== 'undefined') ? op.max_available : op.pending_balance;
                 const suggestedQty = (typeof op.suggested_qty !== 'undefined') ? op.suggested_qty : Math.min(op.pending_balance, maxAvail);
-                const currentShiftVal = deskShiftSelect ? deskShiftSelect.value : 'Day Shift';
 
-                let workerOptionsHtml = `<option value="">-- Select Worker --</option>`;
-                allWorkers.forEach(w => {
-                    const isSelected = selectedWorkerId > 0 ? (w.id === selectedWorkerId) : (worker && w.id === worker.id);
-                    workerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" ${isSelected ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.code)}) - ${escapeHtml(w.department_name || '')}</option>`;
+                const lotDefaultShift = op.is_operator_op
+                    ? (lotIsDouble ? 'Double Shift' : 'Day Shift')
+                    : 'General';
+                const rowShiftInit = (topShiftPref === 'Auto' || !topShiftPref) ? lotDefaultShift : topShiftPref;
+                const isDoubleMode = (rowShiftInit === 'Double Shift');
+
+                const initDayQty = isDoubleMode
+                    ? (suggestedQty > 1 ? Math.ceil(suggestedQty / 2) : suggestedQty)
+                    : suggestedQty;
+                const initNightQty = isDoubleMode
+                    ? (suggestedQty > 1 ? Math.floor(suggestedQty / 2) : 0)
+                    : 0;
+
+                const dayDefaultWorkerId = selectedWorkerId > 0
+                    ? selectedWorkerId
+                    : (op.is_operator_op && lot.operator_id ? parseInt(lot.operator_id, 10) : 0);
+                const nightDefaultWorkerId = (op.is_operator_op && lot.night_operator_id)
+                    ? parseInt(lot.night_operator_id, 10)
+                    : 0;
+
+                let dayWorkerOptionsHtml = `<option value="">-- Select Worker --</option>`;
+                let nightWorkerOptionsHtml = `<option value="">-- Night Worker --</option>`;
+                let initDayRate = op.default_rate;
+                let initNightRate = op.default_rate;
+
+                const allowedWorkerSet = (op.allowed_worker_ids && op.allowed_worker_ids.length > 0)
+                    ? new Set(op.allowed_worker_ids.map(id => parseInt(id, 10)))
+                    : null;
+                const rowWorkers = allowedWorkerSet
+                    ? allWorkers.filter(w => allowedWorkerSet.has(parseInt(w.id, 10)))
+                    : allWorkers;
+
+                rowWorkers.forEach(w => {
+                    const wLabel = `${escapeHtml(w.name)} (${escapeHtml(w.code)}) - ${escapeHtml(w.department_name || '')}`;
+                    const wRate = parseFloat(w.default_rate) || 0;
+                    const isDaySel = (dayDefaultWorkerId > 0 && w.id === dayDefaultWorkerId);
+                    const isNightSel = (nightDefaultWorkerId > 0 && w.id === nightDefaultWorkerId);
+
+                    if (isDaySel && wRate > 0 && selectedWorkerId <= 0) initDayRate = wRate;
+                    if (isNightSel && wRate > 0) initNightRate = wRate;
+
+                    dayWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" ${isDaySel ? 'selected' : ''}>${wLabel}</option>`;
+                    nightWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" ${isNightSel ? 'selected' : ''}>${wLabel}</option>`;
                 });
 
-                const initialLabour = (suggestedQty * op.default_rate).toFixed(2);
+                const initDayLabour = initDayQty * initDayRate;
+                const initNightLabour = initNightQty * initNightRate;
+                const initialTotalLabour = (initDayLabour + initNightLabour).toFixed(2);
+                const opEntries = op.entries || [];
+                const hasSavedEntries = (opEntries.length > 0 || op.good_done > 0);
+                const savedEntriesLabour = opEntries.reduce((s, e) => s + (parseFloat(e.labour_amount) || 0), 0);
+
+                let savedWorkerBadgesHtml = '';
+                if (opEntries.length > 0) {
+                    savedWorkerBadgesHtml = opEntries.map(e => {
+                        const icon = e.shift === 'Night Shift' ? '🌙' : (e.shift === 'Day Shift' ? '☀️' : '👤');
+                        return `<div class="badge bg-white text-dark border text-start w-100 mb-1 px-2 py-1 d-flex justify-content-between align-items-center cursor-pointer btn-edit-fast-row" data-lot-id="${lot.lot_id}" data-op-id="${op.operation_id}" role="button" title="Click to change worker or edit entry" style="font-size: 0.72rem;">
+                                    <span>${icon} <strong>${escapeHtml(e.worker_name)}</strong></span>
+                                    <span class="text-success fw-bold">${e.good_qty > 0 ? `${e.good_qty} pcs` : `Rs.${parseFloat(e.labour_amount).toFixed(0)}`} <i class="bi bi-pencil ms-1 text-primary"></i></span>
+                                </div>`;
+                    }).join('');
+                }
 
                 html += `
-                <tr class="op-row ${isCompleted ? 'table-success bg-opacity-25' : (isBlocked ? 'table-secondary bg-opacity-25' : '')}" 
-                    data-lot-id="${lot.lot_id}" 
-                    data-op-id="${op.operation_id}" 
-                    data-pending="${op.pending_balance}" 
+                <tr class="op-row ${isCompleted ? 'table-success bg-opacity-25' : (isBlocked ? 'table-secondary bg-opacity-25' : '')}"
+                    data-lot-id="${lot.lot_id}"
+                    data-op-id="${op.operation_id}"
+                    data-pending="${op.pending_balance}"
                     data-max-avail="${maxAvail}"
                     data-prev-name="${escapeHtml(op.predecessor_op_name || '')}"
                     data-prev-good="${op.predecessor_good_done || 0}"
                     data-total="${op.required_qty}"
+                    data-lot-default-shift="${lotDefaultShift}"
                     data-search-text="${escapeHtml(lot.lot_number + ' ' + lot.product_name + ' ' + (lot.design_number || '') + ' ' + op.op_name + ' ' + (op.dept_name || '')).toLowerCase()}">
                     <td class="text-center fw-bold text-muted">${op.sequence}</td>
                     <td>
-                        <div class="fw-bold text-dark ${(op.is_operator_or_cutting && op.elements && op.elements.length > 0) ? 'toggle-elements-btn cursor-pointer' : ''}" ${(op.is_operator_or_cutting && op.elements && op.elements.length > 0) ? `data-target="elem-drawer-${lot.lot_id}-${op.operation_id}" role="button" title="Click to open Element and Palla breakdown entry"` : ''}>
+                        <div class="fw-bold text-dark ${(op.show_element_breakdown && op.elements && op.elements.length > 0) ? 'toggle-elements-btn cursor-pointer' : ''}" ${(op.show_element_breakdown && op.elements && op.elements.length > 0) ? `data-target="elem-drawer-${lot.lot_id}-${op.operation_id}" role="button" title="Click to open Element and Palla breakdown entry"` : ''}>
                             ${escapeHtml(op.op_name)}
                         </div>
                         <div class="d-flex flex-wrap align-items-center gap-1 mt-1">
@@ -2784,21 +2912,39 @@ document.addEventListener('DOMContentLoaded', function() {
                                 </span>
                             `}
                         </div>
-                        ${(op.is_operator_or_cutting && op.elements && op.elements.length > 0) ? `
+                        ${(op.show_element_breakdown && op.elements && op.elements.length > 0) ? `
                             <button type="button" class="btn btn-outline-primary btn-xs py-0 px-2 fw-semibold toggle-elements-btn mt-1 shadow-sm" style="font-size: 0.72rem; border-radius: 4px;" data-target="elem-drawer-${lot.lot_id}-${op.operation_id}">
                                 <i class="bi bi-puzzle me-1"></i>Element Breakdown (${op.elements.length})
                             </button>
                         ` : ''}
                     </td>
                     <td>
-                        <select class="form-select form-select-sm row-worker-select fw-semibold" style="font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
-                            ${workerOptionsHtml}
-                        </select>
+                        ${(isCompleted && savedWorkerBadgesHtml) ? savedWorkerBadgesHtml : `
+                            <div class="day-worker-wrap">
+                                <div class="d-flex align-items-center gap-1">
+                                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle px-1 py-0 day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.65rem;" title="Day Shift Worker">☀️ Day</span>
+                                    <select class="form-select form-select-sm row-worker-select fw-semibold" style="font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                        ${dayWorkerOptionsHtml}
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="night-worker-wrap mt-1 ${isDoubleMode ? '' : 'd-none'}">
+                                <div class="d-flex align-items-center gap-1">
+                                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle px-1 py-0" style="font-size: 0.65rem;" title="Night Shift Worker">🌙 Ngt</span>
+                                    <select class="form-select form-select-sm row-night-worker-select fw-semibold" style="font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                        ${nightWorkerOptionsHtml}
+                                    </select>
+                                </div>
+                            </div>
+                            ${(!isCompleted && savedWorkerBadgesHtml) ? `<div class="mt-1">${savedWorkerBadgesHtml}</div>` : ''}
+                        `}
                     </td>
                     <td>
-                        <select class="form-select form-select-sm row-shift-select" style="font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
-                            <option value="Day Shift" ${currentShiftVal === 'Day Shift' ? 'selected' : ''}>Day (Day)</option>
-                            <option value="Night Shift" ${currentShiftVal === 'Night Shift' ? 'selected' : ''}>Night (Night)</option>
+                        <select class="form-select form-select-sm row-shift-select fw-semibold" style="font-size: 0.76rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                            <option value="Day Shift" ${rowShiftInit === 'Day Shift' ? 'selected' : ''}>Day Shift</option>
+                            <option value="Night Shift" ${rowShiftInit === 'Night Shift' ? 'selected' : ''}>Night Shift</option>
+                            <option value="Double Shift" ${rowShiftInit === 'Double Shift' ? 'selected' : ''}>Day + Night (Both)</option>
+                            <option value="General" ${rowShiftInit === 'General' ? 'selected' : ''}>General</option>
                         </select>
                     </td>
                     <td class="text-center">
@@ -2807,7 +2953,11 @@ document.addEventListener('DOMContentLoaded', function() {
                     </td>
                     <td class="text-center">
                         <span class="fw-bold text-success fs-6 cell-good-done">${op.good_done}</span>
-                        <div class="text-muted" style="font-size: 0.65rem;">Previous Good</div>
+                        ${(op.day_good_done > 0 || op.night_good_done > 0) ? `
+                            <div class="text-muted" style="font-size: 0.63rem;">☀️${op.day_good_done || 0} | 🌙${op.night_good_done || 0}</div>
+                        ` : `
+                            <div class="text-muted" style="font-size: 0.65rem;">Previous Good</div>
+                        `}
                     </td>
                     <td class="text-center">
                         <span class="badge ${op.pending_balance > 0 ? 'bg-warning-subtle text-warning-emphasis' : 'bg-success-subtle text-success'} fs-6 cell-pending-bal">${op.pending_balance}</span>
@@ -2819,19 +2969,28 @@ document.addEventListener('DOMContentLoaded', function() {
                         ` : ''}
                     </td>
                     <td class="text-center">
-                        <div class="input-group input-group-sm mx-auto" style="max-width: 105px;">
+                        <div class="input-group input-group-sm mx-auto" style="max-width: 125px;">
+                            <span class="input-group-text px-1 bg-warning-subtle text-warning-emphasis border-warning-subtle day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.72rem;" title="Day Shift Good Pcs">☀️</span>
                             <input type="number" class="form-control form-control-sm text-center fw-bold input-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
-                                   value="${suggestedQty}" min="0" max="${maxAvail}" step="1" 
+                                   value="${initDayQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
+                                   ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                        </div>
+                        <div class="input-group input-group-sm mx-auto mt-1 night-qty-wrap ${isDoubleMode ? '' : 'd-none'}" style="max-width: 125px;">
+                            <span class="input-group-text px-1 bg-primary-subtle text-primary border-primary-subtle" style="font-size: 0.72rem;" title="Night Shift Good Pcs">🌙</span>
+                            <input type="number" class="form-control form-control-sm text-center fw-bold input-night-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
+                                   value="${initNightQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
                                    ${(isCompleted || isBlocked) ? 'disabled' : ''}>
                         </div>
                         <div class="validation-hint mt-1" style="font-size: 0.65rem;">
                             ${isBlocked ? `
-                                <span class="badge bg-secondary-subtle text-secondary border"><i class="bi bi-hourglass-split me-1"></i>Waiting for Previous</span>
+                                <span class="badge bg-danger-subtle text-danger border"><i class="bi bi-exclamation-circle me-1"></i>0 Available (Prev Shortage)</span>
+                            ` : (isDoubleMode ? `
+                                <span class="text-primary fw-semibold">Total: ${initDayQty + initNightQty} (Max: <span class="max-bal-text">${maxAvail}</span>)</span>
                             ` : (maxAvail < op.pending_balance ? `
                                 <span class="text-primary fw-semibold">(Max Available: <span class="max-bal-text">${maxAvail}</span>)</span>
                             ` : `
                                 <span class="text-muted">(Max: <span class="max-bal-text">${maxAvail}</span>)</span>
-                            `)}
+                            `))}
                         </div>
                     </td>
                     <td class="text-center">
@@ -2841,54 +3000,97 @@ document.addEventListener('DOMContentLoaded', function() {
                         </div>
                     </td>
                     <td class="text-end">
-                        <div class="d-flex align-items-center justify-content-end gap-1 mb-1">
-                            <span class="text-muted small" style="font-size: 0.68rem;">Rs.</span>
-                            <input type="number" step="0.25" class="form-control form-control-sm px-1 text-end fw-bold input-rate" value="${op.default_rate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
-                        </div>
-                        <span class="badge bg-success-subtle text-success fw-bold preview-labour-badge" style="font-size: 0.75rem;">
-                            Rs. ${initialLabour}
-                        </span>
+                        ${isCompleted && opEntries.length > 0 ? `
+                            <span class="badge bg-success-subtle text-success fw-bold px-2 py-1" style="font-size: 0.78rem;">
+                                Rs. ${savedEntriesLabour.toFixed(2)}
+                            </span>
+                            <div class="text-muted mt-1" style="font-size: 0.65rem;">Saved Total</div>
+                        ` : `
+                            <div class="d-flex align-items-center justify-content-end gap-1 mb-1">
+                                <span class="day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.68rem;" title="Day Rate">☀️</span>
+                                <span class="text-muted small" style="font-size: 0.68rem;">Rs.</span>
+                                <input type="number" step="0.25" class="form-control form-control-sm px-1 text-end fw-bold input-rate" value="${initDayRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                            </div>
+                            <div class="d-flex align-items-center justify-content-end gap-1 mb-1 night-rate-wrap ${isDoubleMode ? '' : 'd-none'}">
+                                <span style="font-size: 0.68rem;" title="Night Rate">🌙</span>
+                                <span class="text-muted small" style="font-size: 0.68rem;">Rs.</span>
+                                <input type="number" step="0.25" class="form-control form-control-sm px-1 text-end fw-bold input-night-rate" value="${initNightRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                            </div>
+                            <span class="badge bg-success-subtle text-success fw-bold preview-labour-badge" style="font-size: 0.75rem;">
+                                Rs. ${initialTotalLabour}
+                            </span>
+                            <div class="night-rate-wrap ${isDoubleMode ? '' : 'd-none'} text-muted mt-1" style="font-size: 0.63rem;">
+                                ☀️ <span class="preview-day-labour">Rs. ${initDayLabour.toFixed(2)}</span> | 🌙 <span class="preview-night-labour">Rs. ${initNightLabour.toFixed(2)}</span>
+                            </div>
+                        `}
                     </td>
                     <td class="text-center">
-                        ${isCompleted ? `
-                            <span class="badge bg-success text-white py-1 px-2"><i class="bi bi-check-circle-fill me-1"></i> Complete</span>
-                        ` : (isBlocked ? `
-                            <button type="button" class="btn btn-secondary btn-sm fw-semibold px-2 py-1 btn-waiting-lock" disabled title="Waiting for previous stage (${escapeHtml(op.predecessor_op_name || '')}) to produce pieces">
-                                <i class="bi bi-lock-fill me-1"></i> Waiting
-                            </button>
-                        ` : `
-                            <button type="button" class="btn btn-success btn-sm fw-bold px-2 py-1 btn-save-fast-row shadow-sm">
-                                <i class="bi bi-check2-circle me-1"></i> Save
-                            </button>
-                        `)}
+                        <div class="d-flex flex-column align-items-center gap-1">
+                            ${isCompleted ? `
+                                <span class="badge bg-success text-white py-1 px-2 w-100"><i class="bi bi-check-circle-fill me-1"></i> Complete</span>
+                            ` : (isBlocked ? `
+                                <button type="button" class="btn btn-secondary btn-sm fw-semibold px-2 py-1 btn-waiting-lock w-100" disabled title="Waiting for previous stage (${escapeHtml(op.predecessor_op_name || '')}) to produce pieces">
+                                    <i class="bi bi-lock-fill me-1"></i> Waiting
+                                </button>
+                            ` : `
+                                <button type="button" class="btn btn-success btn-sm fw-bold px-2 py-1 btn-save-fast-row shadow-sm w-100">
+                                    <i class="bi bi-check2-circle me-1"></i> Save
+                                </button>
+                            `)}
+                            ${hasSavedEntries ? `
+                                <button type="button" class="btn btn-outline-primary btn-xs fw-semibold px-2 py-0 btn-edit-fast-row w-100" style="font-size: 0.72rem;" data-lot-id="${lot.lot_id}" data-op-id="${op.operation_id}" title="Edit saved entries for this operation">
+                                    <i class="bi bi-pencil-square me-1"></i> Edit${opEntries.length > 0 ? ` (${opEntries.length})` : ''}
+                                </button>
+                            ` : ''}
+                        </div>
                     </td>
                 </tr>
                 `;
 
-                // Elements Sub-Row (Interactive Element-Wise Breakdown Entry)
-                if (op.is_operator_or_cutting && op.elements && op.elements.length > 0) {
-                    const totalSuggestedElPcs = op.elements.reduce((acc, el) => acc + (parseInt(el.suggested_today, 10) || 0), 0);
+                // Elements Sub-Row (Interactive Element-Wise Breakdown Entry - Operator & Palay Press Only)
+                if (op.show_element_breakdown && op.elements && op.elements.length > 0) {
+                    let totalSuggestedDayElPcs = 0;
+                    let totalSuggestedNightElPcs = 0;
                     let initialDrawerLabour = 0.00;
+                    const buildElWorkerOpts = (selId) => {
+                        let opts = `<option value="">-- Select Worker --</option>`;
+                        const selInt = parseInt(selId, 10) || 0;
+                        const hasSelInRow = rowWorkers.some(w => parseInt(w.id, 10) === selInt);
+                        const pool = (!hasSelInRow && selInt > 0)
+                            ? allWorkers.filter(w => parseInt(w.id, 10) === selInt).concat(rowWorkers)
+                            : rowWorkers;
+                        pool.forEach(w => {
+                            const wIdNum = parseInt(w.id, 10);
+                            opts += `<option value="${w.id}" data-rate="${w.default_rate}" ${wIdNum === selInt ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.code)})</option>`;
+                        });
+                        return opts;
+                    };
+
                     op.elements.forEach(el => {
-                        const elRate = parseFloat(el.element_rate || op.default_rate) || 0.00;
                         const ppp = parseFloat(el.pieces_per_palla) || 1.0;
                         const rpp = parseFloat(el.rate_per_palla) || 0.00;
-                        const sPcs = parseInt(el.suggested_today, 10) || 0;
-                        initialDrawerLabour += (rpp > 0 && ppp > 0) ? ((sPcs / ppp) * rpp) : (sPcs * elRate);
+                        const sTotal = parseInt(el.suggested_today, 10) || 0;
+                        const sDay = isDoubleMode ? (sTotal > 1 ? Math.ceil(sTotal / 2) : sTotal) : sTotal;
+                        const sNight = isDoubleMode ? (sTotal > 1 ? Math.floor(sTotal / 2) : 0) : 0;
+                        totalSuggestedDayElPcs += sDay;
+                        totalSuggestedNightElPcs += sNight;
+                        initialDrawerLabour += (rpp > 0 && ppp > 0) ? (((sDay + sNight) / ppp) * rpp) : ((sDay * initDayRate) + (sNight * initNightRate));
                     });
+                    const elCanSave = ((!isCompleted && !isBlocked) || !!op.has_pending_elements);
 
                     html += `
                     <tr class="table-light elements-drawer-row d-none" id="elem-drawer-${lot.lot_id}-${op.operation_id}" data-lot-id="${lot.lot_id}" data-op-id="${op.operation_id}">
                         <td colspan="11" class="p-3 bg-light border-top border-bottom">
                             <div class="card border-primary border-opacity-25 shadow-sm rounded-3">
-                                <div class="card-header bg-primary bg-opacity-10 py-2 px-3 d-flex flex-wrap justify-content-between align-items-center">
+                                <div class="card-header bg-primary bg-opacity-10 py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
                                     <div class="d-flex align-items-center gap-2">
                                         <span class="badge bg-primary fs-7"><i class="bi bi-puzzle-fill me-1"></i> Element Breakdown Entry &mdash; ${escapeHtml(op.op_name)}</span>
-                                        <span class="small text-muted">Enter completed pieces for each part separately below</span>
+                                        <span class="badge bg-info text-dark el-night-col ${isDoubleMode ? '' : 'd-none'}">☀️ Day + 🌙 Night Combined</span>
+                                        <span class="small text-muted">Assign or change worker per part/element and enter completed pieces</span>
                                     </div>
                                     <div class="d-flex align-items-center gap-2">
-                                        <button type="button" class="btn btn-xs btn-outline-primary fw-semibold sync-el-from-main-btn" data-lot="${lot.lot_id}" data-op="${op.operation_id}" title="Reset all element fields to match main pieces">
-                                            <i class="bi bi-arrow-repeat me-1"></i> Set all from Main Pcs (${suggestedQty})
+                                        <button type="button" class="btn btn-xs btn-outline-primary fw-semibold sync-el-from-main-btn" data-lot="${lot.lot_id}" data-op="${op.operation_id}" title="Reset all element fields to match main Day/Night pieces">
+                                            <i class="bi bi-arrow-repeat me-1"></i> Sync from Main Pcs
                                         </button>
                                         <button type="button" class="btn btn-xs btn-outline-secondary close-elem-drawer-btn" data-target="elem-drawer-${lot.lot_id}-${op.operation_id}">
                                             <i class="bi bi-x-lg"></i> Close
@@ -2900,16 +3102,18 @@ document.addEventListener('DOMContentLoaded', function() {
                                         <table class="table table-sm table-hover table-bordered align-middle mb-0 text-center" style="font-size: 0.82rem;">
                                             <thead class="table-light">
                                                 <tr class="text-muted small">
-                                                    <th style="width: 38px;">#</th>
-                                                    <th class="text-start" style="min-width: 170px;">Part / Element Name</th>
-                                                    <th style="width: 85px;">Ratio / Palla</th>
-                                                    <th style="width: 80px;">Total Required</th>
-                                                    <th style="width: 80px;">Previous Good</th>
-                                                    <th style="width: 80px;">Pending</th>
-                                                    <th style="min-width: 145px;" class="bg-primary bg-opacity-10 text-primary fw-bold">Today Pieces</th>
-                                                    <th style="width: 105px;">Pallas Qty</th>
-                                                    <th style="width: 100px;">Rate</th>
-                                                    <th class="text-end" style="min-width: 110px;">Labour</th>
+                                                    <th style="width: 34px;">#</th>
+                                                    <th class="text-start" style="min-width: 155px;">Part / Element Name</th>
+                                                    <th style="width: 78px;">Ratio / Palla</th>
+                                                    <th style="width: 70px;">Required</th>
+                                                    <th style="width: 95px;">Previous Good</th>
+                                                    <th style="width: 68px;">Pending</th>
+                                                    <th style="min-width: 190px;">Operator / Worker</th>
+                                                    <th style="min-width: 120px;" class="bg-warning bg-opacity-10 text-dark fw-bold el-day-col-hdr">${isDoubleMode ? '☀️ Day Pcs' : 'Today Pieces'}</th>
+                                                    <th style="min-width: 120px;" class="bg-primary bg-opacity-10 text-primary fw-bold el-night-col ${isDoubleMode ? '' : 'd-none'}">🌙 Night Pcs</th>
+                                                    <th style="width: 90px;">Pallas Qty</th>
+                                                    <th style="width: 92px;">Rate</th>
+                                                    <th class="text-end" style="min-width: 100px;">Labour</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -2917,15 +3121,24 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     const elRate = parseFloat(el.element_rate || op.default_rate) || 0.00;
                                                     const ppp = parseFloat(el.pieces_per_palla) || 1.0;
                                                     const rpp = parseFloat(el.rate_per_palla) || 0.00;
-                                                    const suggPcs = parseInt(el.suggested_today, 10) || 0;
-                                                    const suggPallas = (ppp > 1) ? (suggPcs / ppp).toFixed(1) : '-';
-                                                    const elLabour = (rpp > 0 && ppp > 0) ? ((suggPcs / ppp) * rpp).toFixed(2) : (suggPcs * elRate).toFixed(2);
+                                                    const sTotal = parseInt(el.suggested_today, 10) || 0;
+                                                    const suggDayPcs = isDoubleMode ? (sTotal > 1 ? Math.ceil(sTotal / 2) : sTotal) : sTotal;
+                                                    const suggNightPcs = isDoubleMode ? (sTotal > 1 ? Math.floor(sTotal / 2) : 0) : 0;
+                                                    const combinedSugg = suggDayPcs + suggNightPcs;
+                                                    const suggPallas = (ppp > 1) ? (combinedSugg / ppp).toFixed(1) : '-';
+                                                    const elLabour = (rpp > 0 && ppp > 0) ? ((combinedSugg / ppp) * rpp).toFixed(2) : ((suggDayPcs * initDayRate) + (suggNightPcs * initNightRate)).toFixed(2);
+                                                    const op1Pcs = parseInt(el.op1_pieces, 10) || 0;
+                                                    const op2Pcs = parseInt(el.op2_pieces, 10) || 0;
+                                                    const elPendVal = parseInt(el.pending_pieces, 10) || 0;
+                                                    const elDoneVal = parseInt(el.done_pieces, 10) || 0;
+                                                    const elDayDefaultId = el.op1_id ? parseInt(el.op1_id, 10) : dayDefaultWorkerId;
+                                                    const elNightDefaultId = el.op2_id ? parseInt(el.op2_id, 10) : nightDefaultWorkerId;
 
                                                     return `
                                                     <tr class="el-entry-row" 
                                                         data-el-id="${el.id}" 
                                                         data-mult="${el.multiplier}" 
-                                                        data-pending="${el.pending_pieces}" 
+                                                        data-pending="${elPendVal}" 
                                                         data-req="${el.required_pieces}" 
                                                         data-rate="${elRate}" 
                                                         data-ppp="${ppp}" 
@@ -2939,25 +3152,85 @@ document.addEventListener('DOMContentLoaded', function() {
                                                             ${ppp > 1 ? `<span class="badge bg-info-subtle text-info-emphasis border small" style="font-size: 0.70rem;">${ppp} pcs/Palla</span>` : `<span class="text-muted small">1:1</span>`}
                                                         </td>
                                                         <td class="fw-bold text-secondary">${el.required_pieces}</td>
-                                                        <td class="fw-semibold text-success">${el.done_pieces}</td>
-                                                        <td class="fw-bold text-warning-emphasis el-pending-cell">${el.pending_pieces}</td>
-                                                        <td class="bg-primary bg-opacity-10">
-                                                            <div class="input-group input-group-sm mx-auto" style="max-width: 115px;">
-                                                                <input type="number" 
-                                                                       class="form-control form-control-sm text-center fw-bold el-fast-input text-primary fs-7" 
-                                                                       data-el-id="${el.id}" 
-                                                                       data-mult="${el.multiplier}" 
-                                                                       data-pending="${el.pending_pieces}" 
+                                                        <td>
+                                                            <span class="fw-semibold text-success">${elDoneVal}</span>
+                                                            ${(op.is_operator_op && (op1Pcs > 0 || op2Pcs > 0)) ? `<div class="text-muted" style="font-size: 0.62rem;">☀️${op1Pcs}${el.op1_name ? ' ' + escapeHtml(el.op1_name.split(' ')[0]) : ''} | 🌙${op2Pcs}${el.op2_name ? ' ' + escapeHtml(el.op2_name.split(' ')[0]) : ''}</div>` : ''}
+                                                        </td>
+                                                        <td class="fw-bold text-warning-emphasis el-pending-cell">${elPendVal}</td>
+                                                        <td class="text-start">
+                                                            ${elPendVal > 0 ? `
+                                                                <div class="d-flex align-items-center gap-1">
+                                                                    <select class="form-select form-select-sm el-day-worker-select fw-semibold" style="font-size: 0.74rem;" data-manual="${el.op1_id ? '1' : '0'}" ${isBlocked ? 'disabled' : ''}>
+                                                                        ${buildElWorkerOpts(elDayDefaultId)}
+                                                                    </select>
+                                                                    <button type="button" class="btn btn-xs btn-outline-secondary px-1 py-0 btn-cascade-el-worker" data-slot="day" title="Apply this worker to all elements below">↓</button>
+                                                                </div>
+                                                                <div class="el-night-col mt-1 ${isDoubleMode ? '' : 'd-none'}">
+                                                                    <div class="d-flex align-items-center gap-1">
+                                                                        <select class="form-select form-select-sm el-night-worker-select fw-semibold" style="font-size: 0.74rem;" data-manual="${el.op2_id ? '1' : '0'}" ${isBlocked ? 'disabled' : ''}>
+                                                                            ${buildElWorkerOpts(elNightDefaultId)}
+                                                                        </select>
+                                                                        <button type="button" class="btn btn-xs btn-outline-secondary px-1 py-0 btn-cascade-el-worker" data-slot="night" title="Apply night worker to all elements below">↓</button>
+                                                                    </div>
+                                                                </div>
+                                                            ` : `
+                                                                ${(op1Pcs > 0 || !op.is_operator_op) ? `
+                                                                    <div class="d-flex align-items-center gap-1 mb-1">
+                                                                        <span class="badge bg-light text-dark border px-1" style="font-size: 0.64rem;">${op.is_operator_op ? '☀️' : '👤'}</span>
+                                                                        <select class="form-select form-select-sm el-reassign-select fw-semibold" style="font-size: 0.74rem;"
+                                                                                data-lot-id="${lot.lot_id}" data-op-id="${op.operation_id}" data-el-id="${el.id}" data-slot="op1" data-orig="${el.op1_id || ''}">
+                                                                            ${buildElWorkerOpts(el.op1_id || dayDefaultWorkerId)}
+                                                                        </select>
+                                                                        <button type="button" class="btn btn-xs btn-primary px-1 py-0 btn-reassign-el-worker d-none" title="Transfer wage & reassign worker in real time">Apply</button>
+                                                                    </div>
+                                                                ` : ''}
+                                                                ${op2Pcs > 0 ? `
+                                                                    <div class="d-flex align-items-center gap-1">
+                                                                        <span class="badge bg-primary-subtle text-primary border px-1" style="font-size: 0.64rem;">🌙</span>
+                                                                        <select class="form-select form-select-sm el-reassign-select fw-semibold" style="font-size: 0.74rem;"
+                                                                                data-lot-id="${lot.lot_id}" data-op-id="${op.operation_id}" data-el-id="${el.id}" data-slot="op2" data-orig="${el.op2_id || ''}">
+                                                                            ${buildElWorkerOpts(el.op2_id || nightDefaultWorkerId)}
+                                                                        </select>
+                                                                        <button type="button" class="btn btn-xs btn-primary px-1 py-0 btn-reassign-el-worker d-none" title="Transfer wage & reassign night worker in real time">Apply</button>
+                                                                    </div>
+                                                                ` : ''}
+                                                            `}
+                                                        </td>
+                                                        <td class="bg-warning bg-opacity-10">
+                                                            <div class="input-group input-group-sm mx-auto" style="max-width: 105px;">
+                                                                <input type="number"
+                                                                       class="form-control form-control-sm text-center fw-bold el-fast-input el-day-input text-primary fs-7"
+                                                                       data-el-id="${el.id}"
+                                                                       data-mult="${el.multiplier}"
+                                                                       data-pending="${elPendVal}"
                                                                        data-ppp="${ppp}"
                                                                        data-rpp="${rpp}"
                                                                        data-rate="${elRate}"
-                                                                       value="${suggPcs}" 
-                                                                       min="0" 
-                                                                       max="${el.pending_pieces}" 
+                                                                       value="${elPendVal > 0 ? suggDayPcs : 0}"
+                                                                       min="0"
+                                                                       max="${elPendVal}"
                                                                        step="1"
-                                                                       ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                                                       ${(elPendVal <= 0 || isBlocked) ? 'disabled' : ''}>
                                                             </div>
-                                                            <span class="text-muted d-block el-hint-text" style="font-size: 0.65rem;">(Max Remaining: <span class="el-max-text">${el.pending_pieces}</span>)</span>
+                                                            <span class="text-muted d-block el-hint-text" style="font-size: 0.65rem;">(Max: <span class="el-max-text">${elPendVal}</span>)</span>
+                                                        </td>
+                                                        <td class="bg-primary bg-opacity-10 el-night-col ${isDoubleMode ? '' : 'd-none'}">
+                                                            <div class="input-group input-group-sm mx-auto" style="max-width: 105px;">
+                                                                <input type="number"
+                                                                       class="form-control form-control-sm text-center fw-bold el-night-input text-primary fs-7"
+                                                                       data-el-id="${el.id}"
+                                                                       data-mult="${el.multiplier}"
+                                                                       data-pending="${elPendVal}"
+                                                                       data-ppp="${ppp}"
+                                                                       data-rpp="${rpp}"
+                                                                       data-rate="${elRate}"
+                                                                       value="${elPendVal > 0 ? suggNightPcs : 0}"
+                                                                       min="0"
+                                                                       max="${elPendVal}"
+                                                                       step="1"
+                                                                       ${(elPendVal <= 0 || isBlocked) ? 'disabled' : ''}>
+                                                            </div>
+                                                            <span class="text-muted d-block el-comb-hint" style="font-size: 0.64rem;">Total: ${elPendVal > 0 ? combinedSugg : 0}/${elPendVal}</span>
                                                         </td>
                                                         <td class="small text-muted el-palla-calc-cell">
                                                             ${ppp > 1 ? `<span class="fw-semibold text-dark el-pallas-val">${suggPallas}</span> Pallas` : `<span class="text-muted">-</span>`}
@@ -2974,11 +3247,14 @@ document.addEventListener('DOMContentLoaded', function() {
                                             </tbody>
                                             <tfoot class="table-light fw-bold" style="font-size: 0.8rem;">
                                                 <tr>
-                                                    <td colspan="6" class="text-start px-3 text-muted">
+                                                    <td colspan="7" class="text-start px-3 text-muted">
                                                         <i class="bi bi-calculator me-1"></i> Total Elements Sum:
                                                     </td>
                                                     <td class="text-center text-primary el-total-pcs-sum">
-                                                        ${totalSuggestedElPcs} pcs
+                                                        ${totalSuggestedDayElPcs} pcs
+                                                    </td>
+                                                    <td class="text-center text-primary el-night-col el-total-night-pcs-sum ${isDoubleMode ? '' : 'd-none'}">
+                                                        ${totalSuggestedNightElPcs} pcs
                                                     </td>
                                                     <td colspan="2" class="text-end text-muted">Total Labour:</td>
                                                     <td class="text-end text-success fs-7 el-total-labour-sum">
@@ -2988,6 +3264,13 @@ document.addEventListener('DOMContentLoaded', function() {
                                             </tfoot>
                                         </table>
                                     </div>
+                                    ${elCanSave ? `
+                                        <div class="p-2 px-3 bg-light border-top d-flex justify-content-end">
+                                            <button type="button" class="btn btn-success btn-sm fw-bold px-3 ${isCompleted ? 'btn-save-elements-only' : 'btn-save-from-drawer'}">
+                                                <i class="bi bi-check2-circle me-1"></i> ${isCompleted ? 'Save Pending Elements' : 'Save Entry (Including Breakdown)'}
+                                            </button>
+                                        </div>
+                                    ` : ''}
                                 </div>
                             </div>
                         </td>
@@ -3040,80 +3323,119 @@ document.addEventListener('DOMContentLoaded', function() {
             });
         });
 
-        // 2. Row Calculations & Validation (Good Qty, Rate, Defects)
+        // 2. Row Calculations & Validation (Single & Double Shift, Rate, Defects, Element Breakdown)
         fastDeskSheet.querySelectorAll('.op-row').forEach(row => {
             const lotId = row.getAttribute('data-lot-id');
             const opId = row.getAttribute('data-op-id');
             const inpGood = row.querySelector('.input-good-qty');
+            const inpNightGood = row.querySelector('.input-night-good-qty');
             const inpRate = row.querySelector('.input-rate');
+            const inpNightRate = row.querySelector('.input-night-rate');
             const previewLabour = row.querySelector('.preview-labour-badge');
+            const previewDayLabour = row.querySelector('.preview-day-labour');
+            const previewNightLabour = row.querySelector('.preview-night-labour');
             const validationHint = row.querySelector('.validation-hint');
             const saveBtn = row.querySelector('.btn-save-fast-row');
             const workerSelect = row.querySelector('.row-worker-select');
+            const nightWorkerSelect = row.querySelector('.row-night-worker-select');
+            const shiftSelect = row.querySelector('.row-shift-select');
             const drawerRow = document.getElementById(`elem-drawer-${lotId}-${opId}`);
+            const drawerSaveBtn = drawerRow ? drawerRow.querySelector('.btn-save-from-drawer') : null;
+
+            const isDoubleShiftRow = () => !!(shiftSelect && shiftSelect.value === 'Double Shift');
+
+            function updateSaveDisabledState(hasCapacityError) {
+                let hasElementError = false;
+                if (drawerRow) {
+                    hasElementError = !!drawerRow.querySelector('.el-day-input.is-invalid, .el-night-input.is-invalid');
+                }
+                const disabled = !!(hasCapacityError || hasElementError);
+                if (saveBtn) saveBtn.disabled = disabled;
+                if (drawerSaveBtn) drawerSaveBtn.disabled = disabled;
+            }
 
             // Bind element inputs inside drawer
             if (drawerRow) {
                 function recalcDrawerTotals() {
-                    let drawerLabourSum = 0;
-                    let drawerPcsSum = 0;
-                    drawerRow.querySelectorAll('.el-fast-input').forEach(inp => {
-                        const ppp = parseFloat(inp.getAttribute('data-ppp')) || 1.0;
-                        const rpp = parseFloat(inp.getAttribute('data-rpp')) || 0.00;
-                        const elRate = parseFloat(inp.getAttribute('data-rate')) || (parseFloat(inpRate ? inpRate.value : 0) || 0);
-                        const val = parseInt(inp.value, 10) || 0;
+                    const isDouble = isDoubleShiftRow();
+                    const dayRateVal = parseFloat(inpRate ? inpRate.value : 0) || 0;
+                    const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : dayRateVal) || 0;
 
-                        drawerPcsSum += val;
-                        const elLabour = (rpp > 0 && ppp > 0) ? ((val / ppp) * rpp) : (val * elRate);
-                        drawerLabourSum += elLabour;
+                    let drawerDayLabourSum = 0;
+                    let drawerNightLabourSum = 0;
+                    let drawerDayPcsSum = 0;
+                    let drawerNightPcsSum = 0;
+
+                    drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                        const dayInp = elTr.querySelector('.el-day-input');
+                        const nightInp = elTr.querySelector('.el-night-input');
+                        const elPend = parseInt(elTr.getAttribute('data-pending'), 10) || 0;
+                        const ppp = parseFloat(elTr.getAttribute('data-ppp')) || 1.0;
+                        const rpp = parseFloat(elTr.getAttribute('data-rpp')) || 0.00;
+                        const elFallbackRate = parseFloat(elTr.getAttribute('data-rate')) || dayRateVal;
+
+                        let dVal = parseInt(dayInp ? dayInp.value : 0, 10);
+                        if (isNaN(dVal) || dVal < 0) dVal = 0;
+                        let nVal = isDouble ? parseInt(nightInp ? nightInp.value : 0, 10) : 0;
+                        if (isNaN(nVal) || nVal < 0) nVal = 0;
+
+                        const combVal = dVal + nVal;
+                        const hintText = elTr.querySelector('.el-hint-text');
+                        const combHint = elTr.querySelector('.el-comb-hint');
+
+                        if (combVal > elPend) {
+                            if (dayInp) dayInp.classList.add('is-invalid');
+                            if (nightInp && isDouble) nightInp.classList.add('is-invalid');
+                            if (hintText) hintText.innerHTML = `<span class="text-danger fw-bold">⚠️ Exceeds ${elPend}!</span>`;
+                            if (combHint) combHint.innerHTML = `<span class="text-danger fw-bold">Total: ${combVal}/${elPend}</span>`;
+                        } else {
+                            if (dayInp) dayInp.classList.remove('is-invalid');
+                            if (nightInp) nightInp.classList.remove('is-invalid');
+                            if (hintText) hintText.innerHTML = `(Max: <span class="el-max-text">${elPend}</span>)`;
+                            if (combHint) combHint.textContent = `Total: ${combVal}/${elPend}`;
+                        }
+
+                        if (ppp > 1) {
+                            const pVal = elTr.querySelector('.el-pallas-val');
+                            if (pVal) pVal.textContent = (combVal / ppp).toFixed(1);
+                        }
+
+                        const dLab = (rpp > 0 && ppp > 0) ? ((dVal / ppp) * rpp) : (dVal * (dayRateVal > 0 ? dayRateVal : elFallbackRate));
+                        const nLab = (rpp > 0 && ppp > 0) ? ((nVal / ppp) * rpp) : (nVal * (nightRateVal > 0 ? nightRateVal : elFallbackRate));
+                        const elLab = dLab + nLab;
+
+                        const labCell = elTr.querySelector('.el-row-labour');
+                        if (labCell) labCell.textContent = `Rs. ${elLab.toFixed(2)}`;
+
+                        drawerDayPcsSum += dVal;
+                        drawerNightPcsSum += nVal;
+                        drawerDayLabourSum += dLab;
+                        drawerNightLabourSum += nLab;
                     });
 
+                    const totalDrawerLabour = drawerDayLabourSum + drawerNightLabourSum;
                     const totPcsCell = drawerRow.querySelector('.el-total-pcs-sum');
+                    const totNightPcsCell = drawerRow.querySelector('.el-total-night-pcs-sum');
                     const totLabCell = drawerRow.querySelector('.el-total-labour-sum');
-                    if (totPcsCell) totPcsCell.textContent = `${drawerPcsSum} pcs`;
-                    if (totLabCell) totLabCell.textContent = `Rs. ${drawerLabourSum.toFixed(2)}`;
 
-                    if (previewLabour && drawerLabourSum > 0) {
-                        previewLabour.textContent = `Rs. ${drawerLabourSum.toFixed(2)}`;
+                    if (totPcsCell) totPcsCell.textContent = `${drawerDayPcsSum} pcs`;
+                    if (totNightPcsCell) totNightPcsCell.textContent = `${drawerNightPcsSum} pcs`;
+                    if (totLabCell) totLabCell.textContent = `Rs. ${totalDrawerLabour.toFixed(2)}`;
+
+                    if (previewLabour && totalDrawerLabour > 0) {
+                        previewLabour.textContent = `Rs. ${totalDrawerLabour.toFixed(2)}`;
                     }
+                    if (isDouble && totalDrawerLabour > 0) {
+                        if (previewDayLabour) previewDayLabour.textContent = `Rs. ${drawerDayLabourSum.toFixed(2)}`;
+                        if (previewNightLabour) previewNightLabour.textContent = `Rs. ${drawerNightLabourSum.toFixed(2)}`;
+                    }
+
+                    const hasCapErr = !!(inpGood && inpGood.classList.contains('is-invalid'));
+                    updateSaveDisabledState(hasCapErr);
                 }
 
-                drawerRow.querySelectorAll('.el-fast-input').forEach(elInp => {
-                    elInp.addEventListener('input', function() {
-                        const elPend = parseInt(this.getAttribute('data-pending'), 10) || 0;
-                        const ppp = parseFloat(this.getAttribute('data-ppp')) || 1.0;
-                        const rpp = parseFloat(this.getAttribute('data-rpp')) || 0.00;
-                        const elRate = parseFloat(this.getAttribute('data-rate')) || (parseFloat(inpRate ? inpRate.value : 0) || 0);
-
-                        let elVal = parseInt(this.value, 10);
-                        if (isNaN(elVal) || elVal < 0) elVal = 0;
-
-                        const elTr = this.closest('tr');
-                        const hintText = elTr ? elTr.querySelector('.el-hint-text') : null;
-
-                        if (elVal > elPend) {
-                            this.classList.add('is-invalid');
-                            if (hintText) hintText.innerHTML = `<span class="text-danger fw-bold">⚠️ Remaining only ${elPend}!</span>`;
-                        } else {
-                            this.classList.remove('is-invalid');
-                            if (hintText) hintText.innerHTML = `(Max Remaining: <span class="el-max-text">${elPend}</span>)`;
-                        }
-
-                        // Update pallas
-                        if (elTr && ppp > 1) {
-                            const pVal = elTr.querySelector('.el-pallas-val');
-                            if (pVal) pVal.textContent = (elVal / ppp).toFixed(1);
-                        }
-
-                        // Update this element's labour
-                        const elLabour = (rpp > 0 && ppp > 0) ? ((elVal / ppp) * rpp) : (elVal * elRate);
-                        if (elTr) {
-                            const labCell = elTr.querySelector('.el-row-labour');
-                            if (labCell) labCell.textContent = `Rs. ${elLabour.toFixed(2)}`;
-                        }
-
-                        recalcDrawerTotals();
-                    });
+                drawerRow.querySelectorAll('.el-day-input, .el-night-input').forEach(elInp => {
+                    elInp.addEventListener('input', recalcDrawerTotals);
                 });
 
                 // Sync button inside drawer
@@ -3121,100 +3443,307 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (syncBtn) {
                     syncBtn.addEventListener('click', function(e) {
                         e.preventDefault();
-                        const goodVal = parseInt(inpGood ? inpGood.value : 0, 10) || 0;
-                        drawerRow.querySelectorAll('.el-fast-input').forEach(inp => {
-                            const mult = parseFloat(inp.getAttribute('data-mult')) || 1.0;
-                            const elPend = parseInt(inp.getAttribute('data-pending'), 10) || 0;
-                            inp.value = Math.min(elPend, Math.ceil(goodVal * mult));
-                            inp.dispatchEvent(new Event('input'));
+                        const isDouble = isDoubleShiftRow();
+                        const dGood = Math.max(0, parseInt(inpGood ? inpGood.value : 0, 10) || 0);
+                        const nGood = isDouble ? Math.max(0, parseInt(inpNightGood ? inpNightGood.value : 0, 10) || 0) : 0;
+
+                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                            const dInp = elTr.querySelector('.el-day-input');
+                            const nInp = elTr.querySelector('.el-night-input');
+                            const mult = parseFloat(elTr.getAttribute('data-mult')) || 1.0;
+                            const elPend = parseInt(elTr.getAttribute('data-pending'), 10) || 0;
+
+                            const dCalc = Math.min(elPend, Math.ceil(dGood * mult));
+                            const nCalc = isDouble ? Math.min(Math.max(0, elPend - dCalc), Math.ceil(nGood * mult)) : 0;
+                            if (dInp) dInp.value = dCalc;
+                            if (nInp) nInp.value = nCalc;
                         });
+                        recalcDrawerTotals();
+                    });
+                }
+
+                if (drawerSaveBtn) {
+                    drawerSaveBtn.addEventListener('click', function(e) {
+                        e.preventDefault();
+                        if (saveBtn) saveBtn.click();
+                    });
+                }
+
+                // Track manual element worker selection & cascade down button
+                drawerRow.querySelectorAll('.el-day-worker-select, .el-night-worker-select').forEach(sel => {
+                    sel.addEventListener('change', function() {
+                        this.setAttribute('data-manual', '1');
+                    });
+                });
+
+                drawerRow.querySelectorAll('.btn-cascade-el-worker').forEach(cBtn => {
+                    cBtn.addEventListener('click', function(e) {
+                        e.preventDefault();
+                        const slot = this.getAttribute('data-slot') || 'day';
+                        const cls = (slot === 'night') ? '.el-night-worker-select' : '.el-day-worker-select';
+                        const curTr = this.closest('.el-entry-row');
+                        const curSel = curTr ? curTr.querySelector(cls) : null;
+                        if (!curTr || !curSel) return;
+                        const targetVal = curSel.value;
+                        curSel.setAttribute('data-manual', '1');
+                        let reached = false;
+                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                            if (elTr === curTr) {
+                                reached = true;
+                                return;
+                            }
+                            if (reached) {
+                                const nxtSel = elTr.querySelector(cls);
+                                if (nxtSel && !nxtSel.disabled) {
+                                    nxtSel.value = targetVal;
+                                    nxtSel.setAttribute('data-manual', '1');
+                                }
+                            }
+                        });
+                    });
+                });
+
+                // Real-time reassignment on already-saved element entries
+                drawerRow.querySelectorAll('.el-reassign-select').forEach(rSel => {
+                    const applyBtn = rSel.parentElement ? rSel.parentElement.querySelector('.btn-reassign-el-worker') : null;
+                    rSel.addEventListener('change', function() {
+                        const origVal = String(this.getAttribute('data-orig') || '');
+                        if (applyBtn) {
+                            applyBtn.classList.toggle('d-none', String(this.value) === origVal || !this.value);
+                        }
+                    });
+                    if (applyBtn) {
+                        applyBtn.addEventListener('click', async function(e) {
+                            e.preventDefault();
+                            const newWId = rSel.value;
+                            if (!newWId) return;
+                            const origHtml = applyBtn.innerHTML;
+                            applyBtn.disabled = true;
+                            applyBtn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
+                            try {
+                                const fd = new FormData();
+                                fd.append('action', 'reassign_element_worker');
+                                fd.append('lot_id', rSel.getAttribute('data-lot-id'));
+                                fd.append('operation_id', rSel.getAttribute('data-op-id'));
+                                fd.append('element_id', rSel.getAttribute('data-el-id'));
+                                fd.append('slot', rSel.getAttribute('data-slot') || 'op1');
+                                fd.append('new_worker_id', newWId);
+                                const resp = await fetch(`${BASE_URL}modules/production/ajax.php`, { method: 'POST', body: fd });
+                                const res = await resp.json();
+                                if (res.status === 'success') {
+                                    showDeskToast('success', res.message, res.transferred_amount > 0 ? `Wage transferred: <strong>${res.transferred_formatted}</strong>` : '');
+                                    await loadFastDeskSheet(true);
+                                } else {
+                                    showDeskToast('danger', 'Reassignment failed', res.message || 'Could not change worker');
+                                    applyBtn.disabled = false;
+                                    applyBtn.innerHTML = origHtml;
+                                }
+                            } catch (err) {
+                                showDeskToast('danger', 'Connection Error', err.message);
+                                applyBtn.disabled = false;
+                                applyBtn.innerHTML = origHtml;
+                            }
+                        });
+                    }
+                });
+
+                // Save pending elements directly when parent stage pieces are already complete
+                const saveElsOnlyBtn = drawerRow.querySelector('.btn-save-elements-only');
+                if (saveElsOnlyBtn) {
+                    saveElsOnlyBtn.addEventListener('click', async function(e) {
+                        e.preventDefault();
+                        if (drawerRow.querySelector('.el-day-input.is-invalid, .el-night-input.is-invalid')) {
+                            alert('One or more Element Breakdown quantities exceed pending balance. Please fix before saving.');
+                            return;
+                        }
+                        const isDouble = isDoubleShiftRow();
+                        const dEls = {};
+                        const nEls = {};
+                        const dWorkers = {};
+                        const nWorkers = {};
+                        let hasPositive = false;
+                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                            const elId = elTr.getAttribute('data-el-id');
+                            const dInp = elTr.querySelector('.el-day-input');
+                            const nInp = elTr.querySelector('.el-night-input');
+                            const dWSel = elTr.querySelector('.el-day-worker-select');
+                            const nWSel = elTr.querySelector('.el-night-worker-select');
+                            if (elId && dInp && !dInp.disabled) {
+                                const dv = Math.max(0, parseInt(dInp.value, 10) || 0);
+                                const nv = (isDouble && nInp && !nInp.disabled) ? Math.max(0, parseInt(nInp.value, 10) || 0) : 0;
+                                if (dv > 0) {
+                                    dEls[elId] = dv;
+                                    hasPositive = true;
+                                    if (dWSel && dWSel.value) dWorkers[elId] = parseInt(dWSel.value, 10);
+                                }
+                                if (nv > 0) {
+                                    nEls[elId] = nv;
+                                    hasPositive = true;
+                                    if (nWSel && nWSel.value) nWorkers[elId] = parseInt(nWSel.value, 10);
+                                }
+                            }
+                        });
+                        if (!hasPositive) {
+                            alert('Please enter at least 1 pending element piece to save.');
+                            return;
+                        }
+                        const origTxt = saveElsOnlyBtn.innerHTML;
+                        saveElsOnlyBtn.disabled = true;
+                        saveElsOnlyBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> Saving...`;
+                        try {
+                            const fd = new FormData();
+                            fd.append('action', 'save_fast_row_entry');
+                            fd.append('lot_id', lotId);
+                            fd.append('operation_id', opId);
+                            fd.append('shift', shiftSelect ? shiftSelect.value : 'General');
+                            fd.append('good_qty', 0);
+                            fd.append('rate', inpRate ? inpRate.value : 0);
+                            fd.append('entry_date', deskEntryDate ? deskEntryDate.value : '');
+                            fd.append('elements', JSON.stringify(dEls));
+                            fd.append('element_workers', JSON.stringify(dWorkers));
+                            if (isDouble) {
+                                fd.append('night_good_qty', 0);
+                                fd.append('night_elements', JSON.stringify(nEls));
+                                fd.append('night_element_workers', JSON.stringify(nWorkers));
+                            }
+                            const resp = await fetch(`${BASE_URL}modules/production/ajax.php`, { method: 'POST', body: fd });
+                            const res = await resp.json();
+                            if (res.status === 'success') {
+                                showDeskToast('success', res.message, `Labour: <strong>${res.labour_formatted}</strong> | Entry #: <code>${res.entry_number}</code>`);
+                                await loadFastDeskSheet(true);
+                            } else {
+                                showDeskToast('danger', 'Element save failed', res.message || 'Error');
+                                saveElsOnlyBtn.disabled = false;
+                                saveElsOnlyBtn.innerHTML = origTxt;
+                            }
+                        } catch (err) {
+                            showDeskToast('danger', 'Connection Error', err.message);
+                            saveElsOnlyBtn.disabled = false;
+                            saveElsOnlyBtn.innerHTML = origTxt;
+                        }
                     });
                 }
             }
 
             function updateRowCalculations() {
                 if (!inpGood || !inpRate) return;
+                const isDouble = isDoubleShiftRow();
                 const maxAvail = parseInt(row.getAttribute('data-max-avail'), 10);
                 const pendingBal = parseInt(row.getAttribute('data-pending'), 10) || 0;
                 const effectiveMax = isNaN(maxAvail) ? pendingBal : maxAvail;
-                const prevName = row.getAttribute('data-prev-name') || 'previous stage';
-                let goodVal = parseInt(inpGood.value, 10);
-                if (isNaN(goodVal)) goodVal = 0;
 
-                const rateVal = parseFloat(inpRate.value) || 0.00;
+                let dayVal = parseInt(inpGood.value, 10);
+                if (isNaN(dayVal) || dayVal < 0) dayVal = 0;
 
-                // Capacity check: Cannot exceed available ready pieces from predecessor
-                if (goodVal > effectiveMax) {
-                    inpGood.classList.add('is-invalid');
-                    inpGood.classList.add('border-danger');
+                let nightVal = isDouble ? parseInt(inpNightGood ? inpNightGood.value : 0, 10) : 0;
+                if (isNaN(nightVal) || nightVal < 0) nightVal = 0;
+
+                const combinedVal = dayVal + nightVal;
+                const dayRateVal = parseFloat(inpRate.value) || 0.00;
+                const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : dayRateVal) || 0.00;
+
+                // Capacity check: Combined Day + Night cannot exceed available ready pieces from predecessor
+                const hasCapErr = (combinedVal > effectiveMax);
+                if (hasCapErr) {
+                    inpGood.classList.add('is-invalid', 'border-danger');
+                    if (inpNightGood && isDouble) inpNightGood.classList.add('is-invalid', 'border-danger');
                     if (validationHint) {
-                        validationHint.innerHTML = `<span class="text-danger fw-bold">⚠️ Available from previous stage is only ${effectiveMax}!</span>`;
+                        validationHint.innerHTML = isDouble
+                            ? `<span class="text-danger fw-bold">⚠️ Day+Night (${combinedVal}) exceeds max ${effectiveMax}!</span>`
+                            : `<span class="text-danger fw-bold">⚠️ Available from previous stage is only ${effectiveMax}!</span>`;
                     }
-                    if (saveBtn) saveBtn.disabled = true;
                 } else {
-                    inpGood.classList.remove('is-invalid');
-                    inpGood.classList.remove('border-danger');
+                    inpGood.classList.remove('is-invalid', 'border-danger');
+                    if (inpNightGood) inpNightGood.classList.remove('is-invalid', 'border-danger');
                     if (validationHint) {
-                        if (effectiveMax < pendingBal) {
+                        if (isDouble) {
+                            validationHint.innerHTML = `<span class="text-primary fw-semibold">Total: ${combinedVal} (Max: <span class="max-bal-text">${effectiveMax}</span>)</span>`;
+                        } else if (effectiveMax < pendingBal) {
                             validationHint.innerHTML = `<span class="text-primary fw-semibold">(Max Available: <span class="max-bal-text">${effectiveMax}</span> / Total Remaining: ${pendingBal})</span>`;
                         } else {
                             validationHint.innerHTML = `(Max: <span class="max-bal-text">${effectiveMax}</span>)`;
                         }
                     }
-                    if (saveBtn) saveBtn.disabled = false;
                 }
 
-                // Update labour preview
+                // Update labour preview from main fields
+                const dLabMain = dayVal * dayRateVal;
+                const nLabMain = nightVal * nightRateVal;
                 if (previewLabour) {
-                    const totalLabour = (Math.max(0, goodVal) * rateVal).toFixed(2);
-                    previewLabour.textContent = `Rs. ${totalLabour}`;
+                    previewLabour.textContent = `Rs. ${(dLabMain + nLabMain).toFixed(2)}`;
                 }
+                if (previewDayLabour) previewDayLabour.textContent = `Rs. ${dLabMain.toFixed(2)}`;
+                if (previewNightLabour) previewNightLabour.textContent = `Rs. ${nLabMain.toFixed(2)}`;
 
                 // Sync element drawer values when main Good Pcs is typed
                 if (drawerRow) {
-                    let drawerLabourSum = 0;
-                    let drawerPcsSum = 0;
-                    drawerRow.querySelectorAll('.el-fast-input').forEach(elInp => {
-                        const mult = parseFloat(elInp.getAttribute('data-mult')) || 1.0;
-                        const elPend = parseInt(elInp.getAttribute('data-pending'), 10) || 0;
-                        const ppp = parseFloat(elInp.getAttribute('data-ppp')) || 1.0;
-                        const rpp = parseFloat(elInp.getAttribute('data-rpp')) || 0.00;
-                        const elRate = parseFloat(elInp.getAttribute('data-rate')) || rateVal;
+                    drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                        const dInp = elTr.querySelector('.el-day-input');
+                        const nInp = elTr.querySelector('.el-night-input');
+                        const mult = parseFloat(elTr.getAttribute('data-mult')) || 1.0;
+                        const elPend = parseInt(elTr.getAttribute('data-pending'), 10) || 0;
 
-                        const calcPcs = Math.min(elPend, Math.ceil(Math.max(0, goodVal) * mult));
-                        elInp.value = calcPcs;
-
-                        const elTr = elInp.closest('tr');
-                        if (elTr) {
-                            if (ppp > 1) {
-                                const pVal = elTr.querySelector('.el-pallas-val');
-                                if (pVal) pVal.textContent = (calcPcs / ppp).toFixed(1);
-                            }
-                            const elLabour = (rpp > 0 && ppp > 0) ? ((calcPcs / ppp) * rpp) : (calcPcs * elRate);
-                            const labCell = elTr.querySelector('.el-row-labour');
-                            if (labCell) labCell.textContent = `Rs. ${elLabour.toFixed(2)}`;
-                            drawerLabourSum += elLabour;
-                            drawerPcsSum += calcPcs;
-                        }
+                        const dCalc = Math.min(elPend, Math.ceil(dayVal * mult));
+                        const nCalc = isDouble ? Math.min(Math.max(0, elPend - dCalc), Math.ceil(nightVal * mult)) : 0;
+                        if (dInp) dInp.value = dCalc;
+                        if (nInp) nInp.value = nCalc;
                     });
-                    const totPcsCell = drawerRow.querySelector('.el-total-pcs-sum');
-                    const totLabCell = drawerRow.querySelector('.el-total-labour-sum');
-                    if (totPcsCell) totPcsCell.textContent = `${drawerPcsSum} pcs`;
-                    if (totLabCell) totLabCell.textContent = `Rs. ${drawerLabourSum.toFixed(2)}`;
-                    if (drawerLabourSum > 0 && previewLabour) {
-                        previewLabour.textContent = `Rs. ${drawerLabourSum.toFixed(2)}`;
-                    }
+                    // Recalc drawer UI & palla labour totals cleanly
+                    const anyElInp = drawerRow.querySelector('.el-day-input');
+                    if (anyElInp) anyElInp.dispatchEvent(new Event('input'));
                 }
+
+                updateSaveDisabledState(hasCapErr);
             }
 
-            if (inpGood) {
-                inpGood.addEventListener('input', updateRowCalculations);
-            }
-            if (inpRate) {
-                inpRate.addEventListener('input', updateRowCalculations);
+            if (inpGood) inpGood.addEventListener('input', updateRowCalculations);
+            if (inpNightGood) inpNightGood.addEventListener('input', updateRowCalculations);
+            if (inpRate) inpRate.addEventListener('input', updateRowCalculations);
+            if (inpNightRate) inpNightRate.addEventListener('input', updateRowCalculations);
+
+            // Row Shift Mode Change (Single vs Day + Night Combined)
+            if (shiftSelect) {
+                shiftSelect.addEventListener('change', function() {
+                    const isDouble = (this.value === 'Double Shift');
+                    const maxAvail = parseInt(row.getAttribute('data-max-avail'), 10);
+                    const pendingBal = parseInt(row.getAttribute('data-pending'), 10) || 0;
+                    const effectiveMax = isNaN(maxAvail) ? pendingBal : maxAvail;
+
+                    row.querySelectorAll('.day-shift-tag').forEach(el => el.classList.toggle('d-none', !isDouble));
+                    row.querySelectorAll('.night-worker-wrap, .night-qty-wrap, .night-rate-wrap').forEach(el => el.classList.toggle('d-none', !isDouble));
+
+                    if (drawerRow) {
+                        drawerRow.querySelectorAll('.el-night-col').forEach(el => el.classList.toggle('d-none', !isDouble));
+                        const dayHdr = drawerRow.querySelector('.el-day-col-hdr');
+                        if (dayHdr) dayHdr.textContent = isDouble ? '☀️ Day Pcs' : 'Today Pieces';
+                    }
+
+                    // Adjust default qty smartly when toggling between Single & Double Shift
+                    if (inpGood && inpNightGood) {
+                        const dCur = parseInt(inpGood.value, 10) || 0;
+                        const nCur = parseInt(inpNightGood.value, 10) || 0;
+                        if (isDouble) {
+                            if (nCur === 0 && dCur > 1) {
+                                if (dCur >= effectiveMax) {
+                                    inpGood.value = Math.ceil(effectiveMax / 2);
+                                    inpNightGood.value = Math.floor(effectiveMax / 2);
+                                } else {
+                                    inpNightGood.value = Math.max(0, effectiveMax - dCur);
+                                }
+                            }
+                        } else {
+                            if (nCur > 0) {
+                                inpGood.value = Math.min(effectiveMax, dCur + nCur);
+                                inpNightGood.value = 0;
+                            }
+                        }
+                    }
+
+                    updateRowCalculations();
+                });
             }
 
-            // Worker change in row
+            // Worker changes in row (sync non-overridden element worker dropdowns too)
             if (workerSelect) {
                 workerSelect.addEventListener('change', function() {
                     const opt = this.options[this.selectedIndex];
@@ -3225,6 +3754,28 @@ document.addEventListener('DOMContentLoaded', function() {
                             updateRowCalculations();
                         }
                     }
+                    if (drawerRow) {
+                        drawerRow.querySelectorAll('.el-day-worker-select[data-manual="0"]').forEach(elSel => {
+                            elSel.value = this.value;
+                        });
+                    }
+                });
+            }
+            if (nightWorkerSelect) {
+                nightWorkerSelect.addEventListener('change', function() {
+                    const opt = this.options[this.selectedIndex];
+                    if (opt) {
+                        const optRate = parseFloat(opt.getAttribute('data-rate')) || 0;
+                        if (optRate > 0 && inpNightRate) {
+                            inpNightRate.value = optRate.toFixed(2);
+                            updateRowCalculations();
+                        }
+                    }
+                    if (drawerRow) {
+                        drawerRow.querySelectorAll('.el-night-worker-select[data-manual="0"]').forEach(elSel => {
+                            elSel.value = this.value;
+                        });
+                    }
                 });
             }
 
@@ -3232,47 +3783,94 @@ document.addEventListener('DOMContentLoaded', function() {
             if (saveBtn) {
                 saveBtn.addEventListener('click', async function(e) {
                     e.preventDefault();
+                    const isDouble = isDoubleShiftRow();
                     const workerId = workerSelect ? parseInt(workerSelect.value, 10) : 0;
-                    if (!workerId) {
-                        alert('Please select a worker');
-                        if (workerSelect) workerSelect.focus();
-                        return;
-                    }
+                    const nightWorkerId = nightWorkerSelect ? parseInt(nightWorkerSelect.value, 10) : 0;
 
                     const maxAvail = parseInt(row.getAttribute('data-max-avail'), 10);
                     const pendingBal = parseInt(row.getAttribute('data-pending'), 10) || 0;
                     const effectiveMax = isNaN(maxAvail) ? pendingBal : maxAvail;
                     const prevName = row.getAttribute('data-prev-name') || 'previous stage';
-                    const goodVal = parseInt(inpGood ? inpGood.value : 0, 10) || 0;
+                    const dayGoodVal = Math.max(0, parseInt(inpGood ? inpGood.value : 0, 10) || 0);
+                    const nightGoodVal = isDouble ? Math.max(0, parseInt(inpNightGood ? inpNightGood.value : 0, 10) || 0) : 0;
+                    const totalGoodVal = dayGoodVal + nightGoodVal;
+
                     const rejInp = row.querySelector('.input-rej');
                     const rewInp = row.querySelector('.input-rew');
                     const rejVal = parseInt(rejInp ? rejInp.value : 0, 10) || 0;
                     const rewVal = parseInt(rewInp ? rewInp.value : 0, 10) || 0;
                     const rateVal = parseFloat(inpRate ? inpRate.value : 0) || 0.00;
-                    const shiftVal = row.querySelector('.row-shift-select') ? row.querySelector('.row-shift-select').value : 'Day Shift';
+                    const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : rateVal) || rateVal;
+                    const shiftVal = shiftSelect ? shiftSelect.value : 'Day Shift';
                     const entryDateVal = deskEntryDate ? deskEntryDate.value : '';
 
-                    if (goodVal > effectiveMax) {
-                        alert(`Quantity cannot exceed pieces ready from previous stage (${prevName}) (${effectiveMax})!`);
+                    if (!isDouble && !workerId) {
+                        alert('Please select a worker');
+                        if (workerSelect) workerSelect.focus();
+                        return;
+                    }
+
+                    if (isDouble) {
+                        if (dayGoodVal > 0 && !workerId) {
+                            alert('Please select Day Shift worker');
+                            if (workerSelect) workerSelect.focus();
+                            return;
+                        }
+                        if (nightGoodVal > 0 && !nightWorkerId) {
+                            alert('Please select Night Shift worker');
+                            if (nightWorkerSelect) nightWorkerSelect.focus();
+                            return;
+                        }
+                        if (!workerId && !nightWorkerId) {
+                            alert('Please select at least one worker (Day or Night)');
+                            if (workerSelect) workerSelect.focus();
+                            return;
+                        }
+                    }
+
+                    if (totalGoodVal > effectiveMax) {
+                        alert(`Quantity (${totalGoodVal}) cannot exceed pieces ready from previous stage (${prevName}) (${effectiveMax})!`);
                         if (inpGood) inpGood.focus();
                         return;
                     }
 
-                    if (goodVal <= 0 && rejVal <= 0 && rewVal <= 0) {
+                    if (totalGoodVal <= 0 && rejVal <= 0 && rewVal <= 0) {
                         alert('Please enter at least 1 piece');
                         if (inpGood) inpGood.focus();
                         return;
                     }
 
-                    // Collect custom element pieces if drawer exists
-                    const elemObj = {};
+                    // Collect custom element pieces & per-element workers if drawer exists
+                    const dayElemObj = {};
+                    const nightElemObj = {};
+                    const dayElWorkerObj = {};
+                    const nightElWorkerObj = {};
                     let hasCustomElements = false;
                     if (drawerRow) {
-                        drawerRow.querySelectorAll('.el-fast-input').forEach(inp => {
-                            const elId = inp.getAttribute('data-el-id');
-                            const eVal = parseInt(inp.value, 10);
+                        if (drawerRow.querySelector('.el-day-input.is-invalid, .el-night-input.is-invalid')) {
+                            alert('One or more Element Breakdown quantities exceed the pending balance. Please fix before saving.');
+                            drawerRow.classList.remove('d-none');
+                            return;
+                        }
+                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                            const elId = elTr.getAttribute('data-el-id');
+                            const dInp = elTr.querySelector('.el-day-input');
+                            const nInp = elTr.querySelector('.el-night-input');
+                            const dWSel = elTr.querySelector('.el-day-worker-select');
+                            const nWSel = elTr.querySelector('.el-night-worker-select');
                             if (elId) {
-                                elemObj[elId] = isNaN(eVal) ? 0 : eVal;
+                                const dVal = parseInt(dInp ? dInp.value : 0, 10);
+                                dayElemObj[elId] = isNaN(dVal) ? 0 : dVal;
+                                if (dWSel && dWSel.value) {
+                                    dayElWorkerObj[elId] = parseInt(dWSel.value, 10);
+                                }
+                                if (isDouble && nInp) {
+                                    const nVal = parseInt(nInp.value, 10);
+                                    nightElemObj[elId] = isNaN(nVal) ? 0 : nVal;
+                                    if (nWSel && nWSel.value) {
+                                        nightElWorkerObj[elId] = parseInt(nWSel.value, 10);
+                                    }
+                                }
                                 hasCustomElements = true;
                             }
                         });
@@ -3282,6 +3880,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     const originalBtnContent = saveBtn.innerHTML;
                     saveBtn.disabled = true;
                     saveBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status"></span> Saving...`;
+                    if (drawerSaveBtn) drawerSaveBtn.disabled = true;
 
                     try {
                         const formData = new FormData();
@@ -3290,13 +3889,24 @@ document.addEventListener('DOMContentLoaded', function() {
                         formData.append('operation_id', opId);
                         formData.append('worker_id', workerId);
                         formData.append('shift', shiftVal);
-                        formData.append('good_qty', goodVal);
+                        formData.append('good_qty', dayGoodVal);
                         formData.append('rejected_qty', rejVal);
                         formData.append('rework_qty', rewVal);
                         formData.append('rate', rateVal);
                         formData.append('entry_date', entryDateVal);
+
+                        if (isDouble) {
+                            formData.append('night_worker_id', nightWorkerId);
+                            formData.append('night_good_qty', nightGoodVal);
+                            formData.append('night_rate', nightRateVal);
+                        }
                         if (hasCustomElements) {
-                            formData.append('elements', JSON.stringify(elemObj));
+                            formData.append('elements', JSON.stringify(dayElemObj));
+                            formData.append('element_workers', JSON.stringify(dayElWorkerObj));
+                            if (isDouble) {
+                                formData.append('night_elements', JSON.stringify(nightElemObj));
+                                formData.append('night_element_workers', JSON.stringify(nightElWorkerObj));
+                            }
                         }
 
                         const response = await fetch(`${BASE_URL}modules/production/ajax.php`, {
@@ -3333,53 +3943,384 @@ document.addEventListener('DOMContentLoaded', function() {
                             if (res.new_pending === 0) {
                                 row.classList.add('table-success', 'bg-opacity-25');
                                 if (inpGood) inpGood.disabled = true;
+                                if (inpNightGood) inpNightGood.disabled = true;
                                 if (rejInp) rejInp.disabled = true;
                                 if (rewInp) rewInp.disabled = true;
                                 if (inpRate) inpRate.disabled = true;
+                                if (inpNightRate) inpNightRate.disabled = true;
                                 if (workerSelect) workerSelect.disabled = true;
+                                if (nightWorkerSelect) nightWorkerSelect.disabled = true;
+                                if (shiftSelect) shiftSelect.disabled = true;
 
-                                saveBtn.outerHTML = `<span class="badge bg-success text-white py-1 px-2"><i class="bi bi-check-circle-fill me-1"></i> Complete</span>`;
+                                saveBtn.outerHTML = `<span class="badge bg-success text-white py-1 px-2 w-100"><i class="bi bi-check-circle-fill me-1"></i> Complete</span>`;
+                                if (drawerSaveBtn) drawerSaveBtn.remove();
                             } else {
                                 if (inpGood) {
-                                    inpGood.value = res.new_pending;
+                                    inpGood.value = isDouble ? Math.ceil(res.new_pending / 2) : res.new_pending;
                                     inpGood.setAttribute('max', res.new_pending);
+                                }
+                                if (inpNightGood) {
+                                    inpNightGood.value = isDouble ? Math.floor(res.new_pending / 2) : 0;
+                                    inpNightGood.setAttribute('max', res.new_pending);
                                 }
                                 if (rejInp) rejInp.value = 0;
                                 if (rewInp) rewInp.value = 0;
                                 updateRowCalculations();
 
                                 saveBtn.disabled = false;
-                                saveBtn.className = 'btn btn-outline-success btn-sm fw-bold px-2 py-1 btn-save-fast-row shadow-sm';
-                                saveBtn.innerHTML = `<i class="bi bi-check-all me-1"></i> Saved! Record Next`;
-                                setTimeout(() => {
-                                    saveBtn.className = 'btn btn-success btn-sm fw-bold px-2 py-1 btn-save-fast-row shadow-sm';
-                                    saveBtn.innerHTML = `<i class="bi bi-check2-circle me-1"></i> Save`;
-                                }, 3000);
+                                if (drawerSaveBtn) drawerSaveBtn.disabled = false;
+                                saveBtn.className = 'btn btn-outline-success btn-sm fw-bold px-2 py-1 btn-save-fast-row shadow-sm w-100';
+                                saveBtn.innerHTML = `<i class="bi bi-check-all me-1"></i> Saved!`;
                             }
 
                             showDeskToast('success', res.message, `Labour: <strong>${res.labour_formatted}</strong> | Entry #: <code>${res.entry_number}</code>`);
 
-                            // Refresh fast desk sheet so downstream sequential stages unlock newly available pieces!
-                            setTimeout(async () => {
-                                try {
-                                    await loadFastDeskSheet();
-                                } catch (refreshErr) {
-                                    console.error('Error refreshing fast desk:', refreshErr);
-                                }
-                            }, 500);
+                            // Silently refresh fast desk sheet so row stays visible with Edit button and downstream stages unlock
+                            try {
+                                await loadFastDeskSheet(true);
+                            } catch (refreshErr) {
+                                console.error('Error refreshing fast desk:', refreshErr);
+                            }
+
+                            if (res.is_packing_op && res.is_packing_complete && typeof openPackingReadyWarehouseModal === 'function') {
+                                openPackingReadyWarehouseModal(res);
+                            }
                         } else {
                             saveBtn.disabled = false;
+                            if (drawerSaveBtn) drawerSaveBtn.disabled = false;
                             saveBtn.innerHTML = originalBtnContent;
                             showDeskToast('danger', 'Entry could not be saved', res.message || 'Error occurred');
                         }
                     } catch (err) {
                         saveBtn.disabled = false;
+                        if (drawerSaveBtn) drawerSaveBtn.disabled = false;
                         saveBtn.innerHTML = originalBtnContent;
                         showDeskToast('danger', 'Connection Error', err.message);
                     }
                 });
             }
         });
+
+        // 2b. Edit Saved Entries Modal Trigger
+        fastDeskSheet.querySelectorAll('.btn-edit-fast-row').forEach(btn => {
+            btn.addEventListener('click', function(e) {
+                e.preventDefault();
+                const lotId = parseInt(this.getAttribute('data-lot-id'), 10);
+                const opId = parseInt(this.getAttribute('data-op-id'), 10);
+                openFastEditEntriesModal(lotId, opId);
+            });
+        });
+    }
+
+    function openPackingReadyWarehouseModal(res) {
+        const modalEl = document.getElementById('packingReadyWarehouseModal');
+        const subEl = document.getElementById('packModalLotSubtitle');
+        const alertEl = document.getElementById('packModalSummaryAlert');
+        const lotIdInp = document.getElementById('packModalLotId');
+        const whSel = document.getElementById('packModalWarehouseSelect');
+        const stSel = document.getElementById('packModalStatusSelect');
+        if (!modalEl || !whSel || !lotIdInp) return;
+
+        lotIdInp.value = res.lot_id || '';
+        if (subEl) subEl.textContent = `LOT #${res.lot_number || res.lot_id} — ${res.total_packed || 0} / ${res.total_pieces || 0} pcs Packed`;
+        if (alertEl) {
+            alertEl.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> All <strong>${res.total_packed || 0} pcs</strong> recorded into Finished Goods Stock (currently in <strong>${escapeHtml(res.warehouse_name || 'Default Warehouse')}</strong>).`;
+        }
+
+        const whList = res.warehouses || [];
+        const curWhId = parseInt(res.warehouse_id || 0, 10);
+        whSel.innerHTML = whList.map(w =>
+            `<option value="${w.id}" ${parseInt(w.id, 10) === curWhId ? 'selected' : ''}>${escapeHtml(w.name)}${w.location ? ` (${escapeHtml(w.location)})` : ''}</option>`
+        ).join('');
+        if (stSel) stSel.value = 'Ready Stock';
+
+        const bsModal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        bsModal.show();
+    }
+
+    const btnConfirmPackWh = document.getElementById('btnConfirmPackWarehouseShift');
+    if (btnConfirmPackWh) {
+        btnConfirmPackWh.addEventListener('click', async function() {
+            const modalEl = document.getElementById('packingReadyWarehouseModal');
+            const lotId = document.getElementById('packModalLotId')?.value || '';
+            const whId = document.getElementById('packModalWarehouseSelect')?.value || '';
+            const statusVal = document.getElementById('packModalStatusSelect')?.value || 'Ready Stock';
+            if (!lotId || !whId) return;
+
+            const orig = btnConfirmPackWh.innerHTML;
+            btnConfirmPackWh.disabled = true;
+            btnConfirmPackWh.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> Confirming...`;
+            try {
+                const fd = new FormData();
+                fd.append('action', 'confirm_packing_ready_warehouse');
+                fd.append('lot_id', lotId);
+                fd.append('target_warehouse_id', whId);
+                fd.append('set_status', statusVal);
+                const resp = await fetch(`${BASE_URL}modules/production/ajax.php`, { method: 'POST', body: fd });
+                const data = await resp.json();
+                if (data.status === 'success') {
+                    if (modalEl) bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+                    showDeskToast('success', data.message, `Lot Status: <strong>${escapeHtml(data.lot_status)}</strong>`);
+                    await loadFastDeskSheet(true);
+                } else {
+                    showDeskToast('danger', 'Update failed', data.message || 'Could not update warehouse');
+                }
+            } catch (err) {
+                showDeskToast('danger', 'Connection Error', err.message);
+            } finally {
+                btnConfirmPackWh.disabled = false;
+                btnConfirmPackWh.innerHTML = orig;
+            }
+        });
+    }
+
+    function openFastEditEntriesModal(lotId, opId) {
+        const modalEl = document.getElementById('fastEditEntriesModal');
+        const titleEl = document.getElementById('fastEditModalTitle');
+        const subEl = document.getElementById('fastEditModalSubtitle');
+        const bodyEl = document.getElementById('fastEditModalBody');
+        const saveAllBtn = document.getElementById('btnSaveAllFastEdits');
+        if (!modalEl || !bodyEl || !fastSheetCachedData) return;
+
+        const lot = (fastSheetCachedData.sheet || []).find(l => parseInt(l.lot_id, 10) === lotId);
+        const op = lot ? (lot.operations || []).find(o => parseInt(o.operation_id, 10) === opId) : null;
+        if (!lot || !op) return;
+
+        const entries = op.entries || [];
+        const allWorkers = fastSheetCachedData.all_workers || [];
+
+        if (titleEl) {
+            titleEl.innerHTML = `<i class="bi bi-pencil-square me-2"></i> Edit Entries — LOT #${escapeHtml(lot.lot_number)} | ${escapeHtml(op.op_name)}`;
+        }
+        if (subEl) {
+            subEl.innerHTML = `Total Lot: <strong>${lot.total_pieces} pcs</strong> &nbsp;|&nbsp; Saved Good: <strong>${op.good_done} pcs</strong> &nbsp;|&nbsp; Pending: <strong>${op.pending_balance} pcs</strong>` +
+                (op.predecessor_op_name ? ` &nbsp;|&nbsp; Prev Stage (${escapeHtml(op.predecessor_op_name)}): <strong>${op.predecessor_good_done} done</strong>` : '');
+        }
+
+        if (entries.length === 0) {
+            bodyEl.innerHTML = `<div class="alert alert-info mb-0">No saved entries found for this operation.</div>`;
+            if (saveAllBtn) saveAllBtn.classList.add('d-none');
+        } else {
+            let rowsHtml = entries.map(ent => {
+                const modalAllowedSet = (op.allowed_worker_ids && op.allowed_worker_ids.length > 0)
+                    ? new Set(op.allowed_worker_ids.map(id => parseInt(id, 10)))
+                    : null;
+                const modalWorkers = modalAllowedSet
+                    ? allWorkers.filter(w => modalAllowedSet.has(parseInt(w.id, 10)) || parseInt(w.id, 10) === parseInt(ent.worker_id, 10))
+                    : allWorkers;
+                const wOptions = modalWorkers.map(w =>
+                    `<option value="${w.id}" data-rate="${w.default_rate}" ${parseInt(w.id, 10) === parseInt(ent.worker_id, 10) ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.code)})</option>`
+                ).join('');
+
+                return `
+                <tr class="edit-entry-tr" data-entry-id="${ent.id}">
+                    <td class="font-monospace fw-bold text-primary small">${escapeHtml(ent.entry_number)}</td>
+                    <td>
+                        <input type="date" class="form-control form-control-sm edit-ent-date" value="${escapeHtml(ent.entry_date)}" style="min-width: 130px;">
+                    </td>
+                    <td>
+                        <select class="form-select form-select-sm edit-ent-shift" style="min-width: 110px;">
+                            <option value="Day Shift" ${ent.shift === 'Day Shift' ? 'selected' : ''}>Day Shift</option>
+                            <option value="Night Shift" ${ent.shift === 'Night Shift' ? 'selected' : ''}>Night Shift</option>
+                            <option value="General" ${ent.shift === 'General' ? 'selected' : ''}>General</option>
+                        </select>
+                    </td>
+                    <td>
+                        <select class="form-select form-select-sm fw-semibold edit-ent-worker" style="min-width: 175px;">
+                            ${wOptions}
+                        </select>
+                    </td>
+                    <td>
+                        <input type="number" class="form-control form-control-sm text-center fw-bold text-primary edit-ent-good" value="${ent.good_qty}" min="0" step="1" style="width: 85px;">
+                    </td>
+                    <td>
+                        <input type="number" class="form-control form-control-sm text-center text-danger edit-ent-rej" value="${ent.rejected_qty}" min="0" step="1" style="width: 65px;">
+                    </td>
+                    <td>
+                        <input type="number" class="form-control form-control-sm text-center text-warning-emphasis edit-ent-rew" value="${ent.rework_qty}" min="0" step="1" style="width: 65px;">
+                    </td>
+                    <td>
+                        <input type="number" step="0.25" class="form-control form-control-sm text-end fw-semibold edit-ent-rate" value="${parseFloat(ent.rate).toFixed(2)}" min="0" style="width: 82px;">
+                    </td>
+                    <td class="text-end fw-bold text-success edit-ent-labour-cell">
+                        Rs. ${parseFloat(ent.labour_amount).toFixed(2)}
+                    </td>
+                    <td class="text-center">
+                        <div class="d-flex gap-1 justify-content-center">
+                            <button type="button" class="btn btn-primary btn-sm px-2 py-1 fw-semibold btn-update-single-entry" title="Save changes for this entry">
+                                <i class="bi bi-check-lg me-1"></i> Save
+                            </button>
+                            <button type="button" class="btn btn-outline-danger btn-sm px-2 py-1 btn-delete-single-entry" title="Delete / reverse this entry">
+                                <i class="bi bi-trash"></i>
+                            </button>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('');
+
+            bodyEl.innerHTML = `
+                <div id="fastEditModalAlert"></div>
+                <div class="table-responsive">
+                    <table class="table table-bordered table-hover align-middle mb-0" style="font-size: 0.84rem;">
+                        <thead class="table-light">
+                            <tr class="small text-muted text-uppercase">
+                                <th>Entry #</th>
+                                <th>Date</th>
+                                <th>Shift</th>
+                                <th>Worker</th>
+                                <th class="text-center">Good Qty</th>
+                                <th class="text-center">Rejected</th>
+                                <th class="text-center">Rework</th>
+                                <th class="text-end">Rate (Rs.)</th>
+                                <th class="text-end">Labour</th>
+                                <th class="text-center">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rowsHtml}</tbody>
+                    </table>
+                </div>
+            `;
+
+            if (saveAllBtn) {
+                saveAllBtn.classList.toggle('d-none', entries.length <= 1);
+            }
+
+            const modalAlert = document.getElementById('fastEditModalAlert');
+            const bsModal = bootstrap.Modal.getOrCreateInstance(modalEl);
+
+            function showModalError(msg) {
+                if (modalAlert) {
+                    modalAlert.innerHTML = `<div class="alert alert-danger py-2 small mb-2"><i class="bi bi-exclamation-triangle-fill me-1"></i> ${escapeHtml(msg)}</div>`;
+                }
+            }
+
+            async function submitEntryUpdate(tr) {
+                const entryId = parseInt(tr.getAttribute('data-entry-id'), 10);
+                const fd = new FormData();
+                fd.append('action', 'update_fast_entry');
+                fd.append('entry_id', entryId);
+                fd.append('entry_date', tr.querySelector('.edit-ent-date').value);
+                fd.append('shift', tr.querySelector('.edit-ent-shift').value);
+                fd.append('worker_id', tr.querySelector('.edit-ent-worker').value);
+                fd.append('good_qty', tr.querySelector('.edit-ent-good').value);
+                fd.append('rejected_qty', tr.querySelector('.edit-ent-rej').value);
+                fd.append('rework_qty', tr.querySelector('.edit-ent-rew').value);
+                fd.append('rate', tr.querySelector('.edit-ent-rate').value);
+
+                const resp = await fetch(`${BASE_URL}modules/production/ajax.php`, { method: 'POST', body: fd });
+                const raw = await resp.text();
+                let res;
+                try { res = JSON.parse(raw); } catch (e) { throw new Error(raw.substring(0, 150) || 'Invalid server response'); }
+                if (res.status !== 'success') throw new Error(res.message || 'Update failed');
+                return res;
+            }
+
+            bodyEl.querySelectorAll('.edit-entry-tr').forEach(tr => {
+                const gInp = tr.querySelector('.edit-ent-good');
+                const rInp = tr.querySelector('.edit-ent-rate');
+                const wSel = tr.querySelector('.edit-ent-worker');
+                const labCell = tr.querySelector('.edit-ent-labour-cell');
+
+                function recalcEditRow() {
+                    const g = Math.max(0, parseInt(gInp.value, 10) || 0);
+                    const r = Math.max(0, parseFloat(rInp.value) || 0);
+                    if (labCell) labCell.textContent = `Rs. ${(g * r).toFixed(2)}`;
+                }
+
+                if (gInp) gInp.addEventListener('input', recalcEditRow);
+                if (rInp) rInp.addEventListener('input', recalcEditRow);
+                if (wSel) {
+                    wSel.addEventListener('change', function() {
+                        const opt = this.options[this.selectedIndex];
+                        const wRate = opt ? (parseFloat(opt.getAttribute('data-rate')) || 0) : 0;
+                        if (wRate > 0 && rInp) {
+                            rInp.value = wRate.toFixed(2);
+                            recalcEditRow();
+                        }
+                    });
+                }
+
+                const btnUpd = tr.querySelector('.btn-update-single-entry');
+                if (btnUpd) {
+                    btnUpd.addEventListener('click', async function() {
+                        if (modalAlert) modalAlert.innerHTML = '';
+                        const orig = btnUpd.innerHTML;
+                        btnUpd.disabled = true;
+                        btnUpd.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
+                        try {
+                            const res = await submitEntryUpdate(tr);
+                            await loadFastDeskSheet(true);
+                            showDeskToast('success', res.message, `Updated Labour: <strong>${res.labour_formatted}</strong>`);
+                            if (entries.length === 1) {
+                                bsModal.hide();
+                            } else {
+                                openFastEditEntriesModal(lotId, opId);
+                            }
+                        } catch (err) {
+                            btnUpd.disabled = false;
+                            btnUpd.innerHTML = orig;
+                            showModalError(err.message);
+                        }
+                    });
+                }
+
+                const btnDel = tr.querySelector('.btn-delete-single-entry');
+                if (btnDel) {
+                    btnDel.addEventListener('click', async function() {
+                        const entryId = parseInt(tr.getAttribute('data-entry-id'), 10);
+                        if (!confirm('Are you sure you want to delete/reverse this entry? Its pieces will return to Pending and worker ledger will be adjusted.')) return;
+                        if (modalAlert) modalAlert.innerHTML = '';
+                        btnDel.disabled = true;
+                        try {
+                            const fd = new FormData();
+                            fd.append('action', 'delete_fast_entry');
+                            fd.append('entry_id', entryId);
+                            const resp = await fetch(`${BASE_URL}modules/production/ajax.php`, { method: 'POST', body: fd });
+                            const res = await resp.json();
+                            if (res.status !== 'success') throw new Error(res.message || 'Delete failed');
+                            await loadFastDeskSheet(true);
+                            showDeskToast('success', res.message, '');
+                            const updatedLot = (fastSheetCachedData.sheet || []).find(l => parseInt(l.lot_id, 10) === lotId);
+                            const updatedOp = updatedLot ? (updatedLot.operations || []).find(o => parseInt(o.operation_id, 10) === opId) : null;
+                            if (!updatedOp || !(updatedOp.entries || []).length) {
+                                bsModal.hide();
+                            } else {
+                                openFastEditEntriesModal(lotId, opId);
+                            }
+                        } catch (err) {
+                            btnDel.disabled = false;
+                            showModalError(err.message);
+                        }
+                    });
+                }
+            });
+
+            if (saveAllBtn) {
+                saveAllBtn.onclick = async function() {
+                    if (modalAlert) modalAlert.innerHTML = '';
+                    const orig = saveAllBtn.innerHTML;
+                    saveAllBtn.disabled = true;
+                    saveAllBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> Saving All...`;
+                    try {
+                        const trs = bodyEl.querySelectorAll('.edit-entry-tr');
+                        for (const tr of trs) {
+                            await submitEntryUpdate(tr);
+                        }
+                        await loadFastDeskSheet(true);
+                        bsModal.hide();
+                        showDeskToast('success', `All ${trs.length} entries for ${op.op_name} updated successfully!`, '');
+                    } catch (err) {
+                        showModalError(err.message);
+                        await loadFastDeskSheet(true);
+                    } finally {
+                        saveAllBtn.disabled = false;
+                        saveAllBtn.innerHTML = orig;
+                    }
+                };
+            }
+        }
+
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
     }
 
     // 3. Quick Search Filter
@@ -3440,7 +4381,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const newShift = this.value;
             if (fastDeskSheet) {
                 fastDeskSheet.querySelectorAll('.row-shift-select').forEach(sel => {
-                    sel.value = newShift;
+                    const row = sel.closest('.op-row');
+                    const lotDef = row ? (row.getAttribute('data-lot-default-shift') || 'Day Shift') : 'Day Shift';
+                    sel.value = (newShift === 'Auto') ? lotDef : newShift;
+                    sel.dispatchEvent(new Event('change'));
                 });
             }
         });
@@ -5082,7 +6026,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const grpPackingWh = document.getElementById('grpPackingWarehouse');
         const grpWorkerCol = document.getElementById('grpDownstreamWorkerCol');
         const grpSchemeCol = document.getElementById('grpDownstreamRateSchemeCol');
-        if (selectedText.includes('pack')) {
+        const isPackingOpt = selectedText.includes('pack') || selectedText.includes('op-p');
+        if (isPackingOpt) {
             if (grpPackingWh) grpPackingWh.classList.remove('d-none');
             if (grpWorkerCol) grpWorkerCol.className = 'col-12 col-md-6';
             if (grpSchemeCol) grpSchemeCol.className = 'col-12';
@@ -5292,7 +6237,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const opSelect = document.getElementById('pe_operation_id');
         const selectedOpText = opSelect ? (opSelect.options[opSelect.selectedIndex]?.text || '') : '';
-        const isPacking = selectedOpText.toLowerCase().includes('pack');
+        const isPacking = selectedOpText.toLowerCase().includes('pack') || selectedOpText.toLowerCase().includes('op-p');
         const btnPackSets = document.getElementById('btnPackSets');
         if (btnPackSets) {
             if (isPacking && !isStageFullyComplete) {

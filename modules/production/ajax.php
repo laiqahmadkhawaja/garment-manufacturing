@@ -7,6 +7,239 @@ require_once __DIR__ . '/../../config/auth.php';
 
 require_login();
 
+// =============================================================================
+// SHARED HELPERS FOR FAST DESK RECONCILIATION, UPDATE & DELETE
+// =============================================================================
+if (!function_exists('recompute_fast_worker_balance')) {
+    function recompute_fast_worker_balance(PDO $db, int $workerId): void {
+        if ($workerId <= 0) return;
+        $stmt = $db->prepare("SELECT opening_balance FROM workers WHERE id = ?");
+        $stmt->execute([$workerId]);
+        $balance = (float)$stmt->fetchColumn();
+
+        $entriesStmt = $db->prepare("SELECT id, debit, credit FROM worker_ledger WHERE worker_id = ? ORDER BY transaction_date ASC, id ASC");
+        $entriesStmt->execute([$workerId]);
+        $rows = $entriesStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $upStmt = $db->prepare("UPDATE worker_ledger SET running_balance = ? WHERE id = ?");
+        foreach ($rows as $r) {
+            $balance += ((float)$r['credit'] - (float)$r['debit']);
+            $upStmt->execute([round($balance, 2), $r['id']]);
+        }
+    }
+}
+
+if (!function_exists('reconcile_downstream_stages')) {
+    /**
+     * When an upstream stage saves or updates defects/finalizes fewer good pieces than
+     * a downstream stage had already submitted out-of-order, automatically trim the excess
+     * pieces and wage from downstream entries & ledgers, and log the adjustment reason.
+     */
+    function reconcile_downstream_stages(PDO $db, int $lotId, int $sourceOpId, int $sourceEntryId, string $sourceEntryNum): array {
+        $lotTotal = (int)$db->query("SELECT total_pieces FROM lots WHERE id = " . (int)$lotId)->fetchColumn();
+        if ($lotTotal <= 0) return [];
+
+        $stepsStmt = $db->prepare("SELECT lws.operation_id, lws.sequence, o.name AS op_name, o.code AS op_code, o.description AS op_desc, dep.name AS dept_name
+                                   FROM lot_workflow_steps lws
+                                   JOIN operations o ON lws.operation_id = o.id
+                                   LEFT JOIN departments dep ON o.department_id = dep.id
+                                   WHERE lws.lot_id = ?
+                                   ORDER BY lws.sequence ASC, lws.id ASC");
+        $stepsStmt->execute([$lotId]);
+        $steps = $stepsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($steps)) return [];
+
+        $statsStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) AS g, COALESCE(SUM(rejected_qty), 0) AS r FROM production_entries WHERE lot_id = ? AND operation_id = ?");
+
+        $runningCap = $lotTotal;
+        $sourceFound = false;
+        $sourceOpName = '';
+        $sourceGood = 0;
+        $sourceRej = 0;
+        $downstreamSteps = [];
+
+        foreach ($steps as $st) {
+            $stOpId = (int)$st['operation_id'];
+            $statsStmt->execute([$lotId, $stOpId]);
+            $sr = $statsStmt->fetch(PDO::FETCH_ASSOC);
+            $sGood = (int)($sr['g'] ?? 0);
+            $sRej = (int)($sr['r'] ?? 0);
+
+            if (!$sourceFound) {
+                if ($sGood + $sRej >= $runningCap && ($sGood > 0 || $sRej > 0)) {
+                    $runningCap = min($runningCap, $sGood);
+                } elseif ($sRej > 0) {
+                    $runningCap = min($runningCap, max(0, $runningCap - $sRej));
+                }
+                if ($stOpId === $sourceOpId) {
+                    $sourceFound = true;
+                    $sourceOpName = $st['op_name'];
+                    $sourceGood = $sGood;
+                    $sourceRej = $sRej;
+                }
+            } else {
+                $downstreamSteps[] = $st;
+            }
+        }
+
+        if (!$sourceFound || empty($downstreamSteps)) return [];
+
+        $adjustments = [];
+        $updPe = $db->prepare("UPDATE production_entries SET good_qty = ?, qty_received = ?, total_minutes = ?, labour_amount = ?, notes = ? WHERE id = ?");
+        $updWl = $db->prepare("UPDATE worker_ledger SET credit = ?, description = ? WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?");
+        $insAdj = $db->prepare("INSERT INTO production_adjustments
+            (lot_id, source_entry_id, source_operation_id, target_entry_id, target_operation_id, worker_id,
+             original_qty, adjusted_qty, qty_diff, original_labour, adjusted_labour, labour_diff, reason, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+
+        foreach ($downstreamSteps as $ds) {
+            $dsOpId = (int)$ds['operation_id'];
+            $statsStmt->execute([$lotId, $dsOpId]);
+            $dsStats = $statsStmt->fetch(PDO::FETCH_ASSOC);
+            $dsGood = (int)($dsStats['g'] ?? 0);
+            $dsRej = (int)($dsStats['r'] ?? 0);
+
+            if ($dsGood > $runningCap) {
+                $excess = $dsGood - $runningCap;
+                $entStmt = $db->prepare("SELECT pe.*, w.worker_type FROM production_entries pe JOIN workers w ON pe.worker_id = w.id WHERE pe.lot_id = ? AND pe.operation_id = ? AND pe.good_qty > 0 ORDER BY pe.id DESC");
+                $entStmt->execute([$lotId, $dsOpId]);
+                $dsEntries = $entStmt->fetchAll(PDO::FETCH_ASSOC);
+
+                $isDsCutting = (stripos($ds['op_code'] ?? '', 'KATAI') !== false || stripos($ds['op_name'], 'Cut') !== false || stripos($ds['op_name'], 'Katai') !== false || stripos($ds['dept_name'] ?? '', 'Cut') !== false || stripos($ds['op_desc'] ?? '', 'Cut') !== false);
+                $isDsOperator = (!$isDsCutting && (stripos($ds['op_code'] ?? '', 'OPERATOR') !== false || stripos($ds['op_name'], 'Operator') !== false || stripos($ds['op_name'], 'Knitt') !== false));
+                $isDsPalayPress = (!$isDsCutting && !$isDsOperator && (stripos($ds['op_code'] ?? '', 'PPRESS') !== false || stripos($ds['op_name'], 'Palay') !== false || stripos($ds['dept_name'] ?? '', 'Palay') !== false));
+
+                $affectedWorkers = [];
+                $totalCutInStage = 0;
+
+                foreach ($dsEntries as $tEnt) {
+                    if ($excess <= 0) break;
+                    $oldQty = (int)$tEnt['good_qty'];
+                    $cut = min($excess, $oldQty);
+                    if ($cut <= 0) continue;
+
+                    $newQty = $oldQty - $cut;
+                    $oldLabour = (float)$tEnt['labour_amount'];
+                    $wType = (string)($tEnt['worker_type'] ?? 'Piece Rate');
+                    $isDaily = (stripos($wType, 'daily') !== false || stripos($wType, 'یومیہ') !== false);
+                    $isMonthly = (stripos($wType, 'month') !== false || stripos($wType, 'ماہانہ') !== false || stripos($wType, 'salary') !== false);
+
+                    if ($isDaily || $isMonthly) {
+                        $newLabour = $newQty > 0 ? $oldLabour : 0.00;
+                    } else {
+                        $newLabour = $oldQty > 0 ? round(($oldLabour / $oldQty) * $newQty, 2) : 0.00;
+                    }
+                    $labourDiff = round($newLabour - $oldLabour, 2);
+
+                    $reasonText = "Preceding stage ({$sourceOpName}) recorded {$sourceGood} good" . ($sourceRej > 0 ? " / {$sourceRej} defective" : "") . " pcs ({$sourceEntryNum}); {$ds['op_name']} auto-adjusted from {$oldQty} to {$newQty} pcs (-{$cut} pc).";
+                    $newNote = trim(($tEnt['notes'] ?? '') . " [Adjusted -{$cut} pc: {$sourceOpName}]");
+                    $newQtyRec = $newQty + (int)$tEnt['rejected_qty'] + (int)$tEnt['rework_qty'];
+                    $newMins = round($newQty * (float)$tEnt['minutes_per_piece'], 2);
+
+                    $updPe->execute([$newQty, $newQtyRec, $newMins, $newLabour, $newNote, (int)$tEnt['id']]);
+
+                    // Sync worker ledger
+                    $wlCheck = $db->prepare("SELECT id, description FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?");
+                    $wlCheck->execute([(int)$tEnt['id']]);
+                    if ($wlRow = $wlCheck->fetch(PDO::FETCH_ASSOC)) {
+                        $newWlDesc = trim($wlRow['description'] . " [Auto-adjusted -{$cut} pc due to {$sourceOpName}]");
+                        $updWl->execute([$newLabour, $newWlDesc, (int)$tEnt['id']]);
+                        $affectedWorkers[(int)$tEnt['worker_id']] = true;
+                    }
+
+                    // Sync element table if Cutting / Palay Press / Operator
+                    if ($isDsCutting || $isDsOperator || $isDsPalayPress) {
+                        $loeRows = $db->prepare("SELECT loe.*, pe.quantity, pe.multiplier FROM lot_operator_element_entries loe JOIN product_elements pe ON loe.element_id = pe.id WHERE loe.lot_id = ?");
+                        $loeRows->execute([$lotId]);
+                        foreach ($loeRows->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                            $mult = (float)($lr['quantity'] ?: $lr['multiplier'] ?: 1.0);
+                            $elSub = (int)round($cut * $mult);
+                            if ($isDsCutting) {
+                                $newCut = max(0, (int)$lr['cut_pieces'] - $elSub);
+                                $db->prepare("UPDATE lot_operator_element_entries SET cut_pieces = ? WHERE id = ?")->execute([$newCut, $lr['id']]);
+                            } elseif ($isDsPalayPress) {
+                                $newPP = max(0, (int)$lr['palay_press_pieces'] - $elSub);
+                                $db->prepare("UPDATE lot_operator_element_entries SET palay_press_pieces = ? WHERE id = ?")->execute([$newPP, $lr['id']]);
+                            } else {
+                                $p1 = (int)$lr['operator1_pieces'];
+                                $p2 = (int)$lr['operator2_pieces'];
+                                if ($tEnt['shift'] === 'Night Shift') {
+                                    $p2 = max(0, $p2 - $elSub);
+                                } else {
+                                    $p1 = max(0, $p1 - $elSub);
+                                }
+                                $newTot = min((int)$lr['required_pieces'], $p1 + $p2);
+                                $db->prepare("UPDATE lot_operator_element_entries SET operator1_pieces = ?, operator2_pieces = ?, total_pieces = ? WHERE id = ?")->execute([$p1, $p2, $newTot, $lr['id']]);
+                            }
+                        }
+                    }
+
+                    $insAdj->execute([
+                        $lotId, $sourceEntryId ?: null, $sourceOpId, (int)$tEnt['id'], $dsOpId, (int)$tEnt['worker_id'],
+                        $oldQty, $newQty, -$cut, $oldLabour, $newLabour, $labourDiff, $reasonText, $_SESSION['user_id'] ?? null
+                    ]);
+
+                    $adjustments[] = [
+                        'target_op_name' => $ds['op_name'],
+                        'original_qty' => $oldQty,
+                        'adjusted_qty' => $newQty,
+                        'qty_diff' => -$cut,
+                        'labour_diff' => $labourDiff,
+                        'reason' => $reasonText,
+                    ];
+
+                    $excess -= $cut;
+                    $totalCutInStage += $cut;
+                }
+
+                foreach (array_keys($affectedWorkers) as $awId) {
+                    recompute_fast_worker_balance($db, (int)$awId);
+                }
+
+                $dsGood = max(0, $dsGood - $totalCutInStage);
+                $newDsStatus = ($dsGood >= $lotTotal) ? 'Completed' : ($dsGood > 0 ? 'In Progress' : 'Pending');
+                $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
+                   ->execute([$newDsStatus, $lotId, $dsOpId]);
+
+                if (is_packing_operation($ds)) {
+                    sync_lot_packing_inventory($db, $lotId, null, true, true);
+                }
+            }
+
+            if ($dsGood + $dsRej >= $runningCap && ($dsGood > 0 || $dsRej > 0)) {
+                $runningCap = min($runningCap, $dsGood);
+            } elseif ($dsRej > 0) {
+                $runningCap = min($runningCap, max(0, $runningCap - $dsRej));
+            }
+        }
+
+        return $adjustments;
+    }
+}
+
+if (!function_exists('get_downstream_stage_conflict')) {
+    function get_downstream_stage_conflict(PDO $db, int $lotId, int $opId, int $proposedTotal): ?array {
+        $seqStmt = $db->prepare("SELECT sequence FROM lot_workflow_steps WHERE lot_id = ? AND operation_id = ?");
+        $seqStmt->execute([$lotId, $opId]);
+        $currSeq = $seqStmt->fetchColumn();
+        if ($currSeq === false) return null;
+
+        $nextStmt = $db->prepare("SELECT lws.operation_id, o.name AS op_name, lws.sequence,
+                                         (SELECT COALESCE(SUM(pe.good_qty), 0) FROM production_entries pe WHERE pe.lot_id = ? AND pe.operation_id = lws.operation_id) AS good_done
+                                  FROM lot_workflow_steps lws
+                                  JOIN operations o ON lws.operation_id = o.id
+                                  WHERE lws.lot_id = ? AND lws.sequence > ?
+                                  ORDER BY lws.sequence ASC");
+        $nextStmt->execute([$lotId, $lotId, (float)$currSeq]);
+        foreach ($nextStmt->fetchAll(PDO::FETCH_ASSOC) as $nx) {
+            if ((int)$nx['good_done'] > $proposedTotal) {
+                return ['op_name' => $nx['op_name'], 'good_done' => (int)$nx['good_done']];
+            }
+        }
+        return null;
+    }
+}
+
 $action = $_GET['action'] ?? $_POST['action'] ?? '';
 $db = get_db();
 
@@ -471,11 +704,25 @@ if ($action === 'get_lot_recent_entries') {
 // =============================================================================
 // FAST PRODUCTION DESK - GET WORKER ACTIVE LOTS & OPERATIONS
 // =============================================================================
+if (!function_exists('ensure_palay_press_column')) {
+    function ensure_palay_press_column(PDO $db): void {
+        static $checked = false;
+        if ($checked) return;
+        $checked = true;
+        $chk = $db->query("SHOW COLUMNS FROM lot_operator_element_entries LIKE 'palay_press_pieces'")->fetch();
+        if (!$chk) {
+            $db->exec("ALTER TABLE lot_operator_element_entries ADD COLUMN palay_press_pieces INT NOT NULL DEFAULT 0 AFTER cut_pieces");
+        }
+    }
+}
+
 if ($action === 'get_fast_sheet_data') {
+    ensure_palay_press_column($db);
     $workerId = (int)($_GET['worker_id'] ?? 0);
     $operationFilter = (int)($_GET['operation_id'] ?? 0);
     $lotFilter = (int)($_GET['lot_id'] ?? 0);
-    $includeCompleted = !empty($_GET['include_completed']);
+    // Keep completed operations visible by default unless explicitly hidden via include_completed=0
+    $includeCompleted = (!isset($_GET['include_completed']) || $_GET['include_completed'] !== '0');
 
     // 1. Worker Profile & Assigned Operations
     $worker = null;
@@ -504,22 +751,37 @@ if ($action === 'get_fast_sheet_data') {
         }
     }
 
-    // 2. Fetch all active workers for row worker changer
+    // 2. Fetch all active workers for row worker changer + lookup by department / operation
     $allWorkers = $db->query("SELECT w.id, w.name, w.code, w.worker_type, w.department_id, dep.name AS department_name, w.default_rate, w.rate_per_minute 
                              FROM workers w 
                              LEFT JOIN departments dep ON w.department_id = dep.id 
                              WHERE w.is_active = 1 
                              ORDER BY w.name ASC")->fetchAll();
 
+    $workersByDept = [];
+    foreach ($allWorkers as $w) {
+        if (!empty($w['department_id'])) {
+            $workersByDept[(int)$w['department_id']][] = (int)$w['id'];
+        }
+    }
+
+    $workerOpMap = [];
+    foreach ($db->query("SELECT worker_id, operation_id FROM worker_operations")->fetchAll(PDO::FETCH_ASSOC) as $woRow) {
+        $workerOpMap[(int)$woRow['operation_id']][] = (int)$woRow['worker_id'];
+    }
+
     // 3. Fetch active operations for filter dropdown
-    $allOps = $db->query("SELECT o.id, o.name, o.code, o.default_rate, o.estimated_minutes, o.department_id, dep.name AS dept_name 
+    $allOps = $db->query("SELECT o.id, o.name, o.code, o.default_rate, o.estimated_minutes, o.department_id, o.parent_id,
+                                 p_op.department_id AS parent_department_id, dep.name AS dept_name 
                          FROM operations o 
-                         LEFT JOIN departments dep ON o.department_id = dep.id 
+                         LEFT JOIN operations p_op ON o.parent_id = p_op.id
+                         LEFT JOIN departments dep ON COALESCE(o.department_id, p_op.department_id) = dep.id 
                          WHERE o.is_active = 1 
                          ORDER BY o.sequence ASC, o.id ASC")->fetchAll();
 
     // 4. Query active lots with workflow steps
     $lotSql = "SELECT l.id AS lot_id, l.lot_number, l.lot_date, l.total_pieces, l.status AS lot_status,
+                      l.shift_type, l.operator_id, l.night_operator_id,
                       l.product_id, p.name AS product_name, d.design_number, sz.name AS single_size_name
                FROM lots l
                JOIN products p ON l.product_id = p.id
@@ -541,10 +803,12 @@ if ($action === 'get_fast_sheet_data') {
 
         // Get operations for this lot
         $stepSql = "SELECT lws.sequence, o.id AS operation_id, o.name AS op_name, o.code AS op_code,
-                           o.default_rate, o.estimated_minutes, dep.name AS dept_name, lws.status AS step_status
+                           o.default_rate, o.estimated_minutes, o.department_id, o.parent_id,
+                           p_op.department_id AS parent_department_id, dep.name AS dept_name, lws.status AS step_status
                     FROM lot_workflow_steps lws
                     JOIN operations o ON lws.operation_id = o.id
-                    LEFT JOIN departments dep ON o.department_id = dep.id
+                    LEFT JOIN operations p_op ON o.parent_id = p_op.id
+                    LEFT JOIN departments dep ON COALESCE(o.department_id, p_op.department_id) = dep.id
                     WHERE lws.lot_id = ?
                     ORDER BY lws.sequence ASC, o.id ASC";
         $stepStmt = $db->prepare($stepSql);
@@ -554,6 +818,34 @@ if ($action === 'get_fast_sheet_data') {
         // If no workflow steps snapshot, fetch all operations
         if (empty($steps)) {
             $steps = $allOps;
+        }
+
+        // Pre-fetch all saved entries for this lot grouped by operation_id (for inline Edit support)
+        $entriesByOp = [];
+        $entStmt = $db->prepare("SELECT pe.id, pe.entry_number, pe.entry_date, pe.operation_id, pe.worker_id,
+                                        w.name AS worker_name, w.code AS worker_code, pe.shift,
+                                        pe.good_qty, pe.rejected_qty, pe.rework_qty, pe.rate, pe.labour_amount, pe.notes
+                                 FROM production_entries pe
+                                 JOIN workers w ON pe.worker_id = w.id
+                                 WHERE pe.lot_id = ?
+                                 ORDER BY pe.id ASC");
+        $entStmt->execute([$lotId]);
+        foreach ($entStmt->fetchAll(PDO::FETCH_ASSOC) as $erow) {
+            $entriesByOp[(int)$erow['operation_id']][] = [
+                'id' => (int)$erow['id'],
+                'entry_number' => $erow['entry_number'],
+                'entry_date' => $erow['entry_date'],
+                'worker_id' => (int)$erow['worker_id'],
+                'worker_name' => $erow['worker_name'],
+                'worker_code' => $erow['worker_code'],
+                'shift' => $erow['shift'],
+                'good_qty' => (int)$erow['good_qty'],
+                'rejected_qty' => (int)$erow['rejected_qty'],
+                'rework_qty' => (int)$erow['rework_qty'],
+                'rate' => (float)$erow['rate'],
+                'labour_amount' => (float)$erow['labour_amount'],
+                'notes' => $erow['notes'] ?? '',
+            ];
         }
 
         $lotOpRows = [];
@@ -575,6 +867,8 @@ if ($action === 'get_fast_sheet_data') {
             // Get progress
             $progStmt = $db->prepare("SELECT 
                 COALESCE(SUM(good_qty), 0) AS good_done,
+                COALESCE(SUM(CASE WHEN shift = 'Day Shift' THEN good_qty ELSE 0 END), 0) AS day_good_done,
+                COALESCE(SUM(CASE WHEN shift = 'Night Shift' THEN good_qty ELSE 0 END), 0) AS night_good_done,
                 COALESCE(SUM(rejected_qty), 0) AS rej_done,
                 COALESCE(SUM(rework_qty), 0) AS rew_done
                 FROM production_entries 
@@ -583,6 +877,8 @@ if ($action === 'get_fast_sheet_data') {
             $prog = $progStmt->fetch();
 
             $goodDone = (int)$prog['good_done'];
+            $dayGoodDone = (int)$prog['day_good_done'];
+            $nightGoodDone = (int)$prog['night_good_done'];
             $rejDone = (int)$prog['rej_done'];
             $rewDone = (int)$prog['rew_done'];
             $pendingBal = max(0, $totPcs - $goodDone);
@@ -611,22 +907,38 @@ if ($action === 'get_fast_sheet_data') {
                 $effRate = (float)($st['default_rate'] ?? 0.00);
             }
 
-            // Check if Operator / Cutting elements are present
-            $seqAllowance = get_lot_stage_sequence_allowance($lotId, $opId);
+            // Compute Fast Desk capacity: allow out-of-order entries unless predecessor defects/finalization cap output
+            $seqAllowance = get_fast_desk_stage_cap($lotId, $opId);
             $maxAvailable = $seqAllowance['max_available'];
             $isBlocked = $seqAllowance['is_blocked'];
             $suggestedQty = $seqAllowance['suggested_qty'];
             $pred = $seqAllowance['predecessor'];
 
-            $isCuttingOp = (stripos($opName, 'Cut') !== false || stripos($opName, 'Katai') !== false || stripos($deptName, 'Cut') !== false || stripos($deptName, 'Katai') !== false);
-            $isOpOrCut = ($isCuttingOp || stripos($opName, 'Operator') !== false || stripos($deptName, 'Operator') !== false);
+            $opCode = $st['op_code'] ?? '';
+            $isCuttingOp = (stripos($opCode, 'KATAI') !== false || stripos($opName, 'Cut') !== false || stripos($opName, 'Katai') !== false || stripos($deptName, 'Cut') !== false || stripos($deptName, 'Katai') !== false);
+            $isOperatorOp = (!$isCuttingOp && (stripos($opCode, 'OPERATOR') !== false || stripos($opName, 'Operator') !== false || stripos($deptName, 'Operator') !== false || stripos($opName, 'Knitt') !== false));
+            $isPalayPressOp = (!$isCuttingOp && !$isOperatorOp && (stripos($opCode, 'PPRESS') !== false || stripos($opName, 'Palay') !== false || stripos($deptName, 'Palay') !== false));
+            // Show Element Breakdown ONLY for Operator Knitting and Palay Press (not Cutting or downstream stages)
+            $showElementBreakdown = ($isOperatorOp || $isPalayPressOp);
             $elements = [];
-            if ($isOpOrCut) {
+            $hasPendingElements = false;
+            if ($showElementBreakdown) {
                 $elemStmt = $db->prepare("SELECT pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla,
-                                                 loe.total_pieces AS op_pieces, loe.cut_pieces
+                                                 MAX(loe.operator1_id) AS op1_id,
+                                                 MAX(w1.name) AS op1_name,
+                                                 MAX(loe.operator2_id) AS op2_id,
+                                                 MAX(w2.name) AS op2_name,
+                                                 COALESCE(SUM(loe.operator1_pieces), 0) AS op1_pieces,
+                                                 COALESCE(SUM(loe.operator2_pieces), 0) AS op2_pieces,
+                                                 COALESCE(SUM(loe.total_pieces), 0) AS op_pieces,
+                                                 COALESCE(SUM(loe.cut_pieces), 0) AS cut_pieces,
+                                                 COALESCE(SUM(loe.palay_press_pieces), 0) AS palay_press_pieces
                                           FROM product_elements pe
                                           LEFT JOIN lot_operator_element_entries loe ON loe.element_id = pe.id AND loe.lot_id = ?
+                                          LEFT JOIN workers w1 ON loe.operator1_id = w1.id
+                                          LEFT JOIN workers w2 ON loe.operator2_id = w2.id
                                           WHERE pe.product_id = ?
+                                          GROUP BY pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.sort_order
                                           ORDER BY pe.sort_order ASC, pe.id ASC");
                 $elemStmt->execute([$lotId, $l['product_id']]);
                 $elemRows = $elemStmt->fetchAll();
@@ -634,8 +946,9 @@ if ($action === 'get_fast_sheet_data') {
                 foreach ($elemRows as $er) {
                     $m = (float)($er['quantity'] ?: $er['multiplier'] ?: 1.0);
                     $reqPcs = (int)ceil($m * $totPcs);
-                    $donePcs = $isCuttingOp ? (int)$er['cut_pieces'] : (int)$er['op_pieces'];
+                    $donePcs = $isPalayPressOp ? (int)$er['palay_press_pieces'] : (int)$er['op_pieces'];
                     $elPending = max(0, $reqPcs - $donePcs);
+                    if ($elPending > 0) $hasPendingElements = true;
                     $ppp = (float)$er['pieces_per_palla'] > 0 ? (float)$er['pieces_per_palla'] : 1.0;
                     $rpp = (float)$er['rate_per_palla'];
                     $elRate = ($rpp > 0 && $ppp > 0) ? round($rpp / $ppp, 2) : $effRate;
@@ -650,11 +963,30 @@ if ($action === 'get_fast_sheet_data') {
                         'element_rate' => $elRate,
                         'required_pieces' => $reqPcs,
                         'done_pieces' => $donePcs,
+                        'op1_id' => !empty($er['op1_id']) ? (int)$er['op1_id'] : null,
+                        'op1_name' => $er['op1_name'] ?? null,
+                        'op2_id' => !empty($er['op2_id']) ? (int)$er['op2_id'] : null,
+                        'op2_name' => $er['op2_name'] ?? null,
+                        'op1_pieces' => $isOperatorOp ? (int)$er['op1_pieces'] : 0,
+                        'op2_pieces' => $isOperatorOp ? (int)$er['op2_pieces'] : 0,
                         'pending_pieces' => $elPending,
                         'suggested_today' => min($elPending, (int)ceil($maxAvailable * $m))
                     ];
                 }
             }
+
+            $parentOpId = (int)($st['parent_id'] ?? 0);
+            $effDeptId = (int)(($st['department_id'] ?? 0) ?: ($st['parent_department_id'] ?? 0));
+            $allowedWorkerIds = array_merge(
+                $workerOpMap[$opId] ?? [],
+                $parentOpId > 0 ? ($workerOpMap[$parentOpId] ?? []) : [],
+                $effDeptId > 0 ? ($workersByDept[$effDeptId] ?? []) : []
+            );
+            if ($isOperatorOp) {
+                if (!empty($l['operator_id'])) $allowedWorkerIds[] = (int)$l['operator_id'];
+                if (!empty($l['night_operator_id'])) $allowedWorkerIds[] = (int)$l['night_operator_id'];
+            }
+            $allowedWorkerIds = array_values(array_unique(array_map('intval', $allowedWorkerIds)));
 
             $lotOpRows[] = [
                 'operation_id' => $opId,
@@ -664,6 +996,8 @@ if ($action === 'get_fast_sheet_data') {
                 'dept_name' => $deptName,
                 'required_qty' => $totPcs,
                 'good_done' => $goodDone,
+                'day_good_done' => $dayGoodDone,
+                'night_good_done' => $nightGoodDone,
                 'rejected_done' => $rejDone,
                 'rework_done' => $rewDone,
                 'pending_balance' => $pendingBal,
@@ -675,8 +1009,16 @@ if ($action === 'get_fast_sheet_data') {
                 'predecessor_sequence' => $pred ? (float)$pred['sequence'] : null,
                 'predecessor_good_done' => $pred ? (int)$pred['good_done'] : $totPcs,
                 'default_rate' => $effRate,
-                'is_operator_or_cutting' => $isOpOrCut,
-                'elements' => $elements
+                'is_operator_op' => $isOperatorOp,
+                'is_palay_press_op' => $isPalayPressOp,
+                'is_cutting_op' => $isCuttingOp,
+                'show_element_breakdown' => $showElementBreakdown,
+                'has_pending_elements' => $hasPendingElements,
+                'is_packing_op' => is_packing_operation($st),
+                'is_operator_or_cutting' => $showElementBreakdown,
+                'allowed_worker_ids' => $allowedWorkerIds,
+                'elements' => $elements,
+                'entries' => $entriesByOp[$opId] ?? []
             ];
         }
 
@@ -687,6 +1029,9 @@ if ($action === 'get_fast_sheet_data') {
                 'lot_date' => $l['lot_date'],
                 'total_pieces' => $totPcs,
                 'lot_status' => $l['lot_status'],
+                'shift_type' => $l['shift_type'] ?: 'Single Shift',
+                'operator_id' => $l['operator_id'] ? (int)$l['operator_id'] : null,
+                'night_operator_id' => $l['night_operator_id'] ? (int)$l['night_operator_id'] : null,
                 'product_id' => (int)$l['product_id'],
                 'product_name' => $l['product_name'],
                 'design_number' => $l['design_number'],
@@ -708,7 +1053,7 @@ if ($action === 'get_fast_sheet_data') {
 }
 
 // =============================================================================
-// FAST PRODUCTION DESK - ROW-WISE REAL-TIME ENTRY SAVE
+// FAST PRODUCTION DESK - ROW-WISE REAL-TIME ENTRY SAVE (SINGLE & DOUBLE SHIFT)
 // =============================================================================
 if ($action === 'save_fast_row_entry') {
     // Read POST or JSON body
@@ -722,33 +1067,102 @@ if ($action === 'save_fast_row_entry') {
 
     $lotId = (int)($input['lot_id'] ?? 0);
     $operationId = (int)($input['operation_id'] ?? 0);
-    $workerId = (int)($input['worker_id'] ?? 0);
     $entryDate = trim($input['entry_date'] ?? date('Y-m-d'));
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $entryDate)) {
         $entryDate = date('Y-m-d');
     }
-    $shift = trim($input['shift'] ?? 'Day Shift');
-    if (!in_array($shift, ['Day Shift', 'Night Shift', 'Single Shift'])) {
-        $shift = 'Day Shift';
+
+    $rawShift = trim($input['shift'] ?? 'Day Shift');
+    if (in_array($rawShift, ['Double Shift', 'Both', 'Day + Night', 'Day & Night'], true)) {
+        $isCombinedDouble = true;
+    } else {
+        $isCombinedDouble = false;
+        if ($rawShift === 'Single Shift') {
+            $rawShift = 'General';
+        } elseif (!in_array($rawShift, ['Day Shift', 'Night Shift', 'General'], true)) {
+            $rawShift = 'Day Shift';
+        }
     }
 
-    $goodQty = (int)($input['good_qty'] ?? 0);
+    $dayWorkerId = (int)($input['worker_id'] ?? 0);
+    $nightWorkerId = (int)($input['night_worker_id'] ?? 0);
+    $dayGoodQty = max(0, (int)($input['good_qty'] ?? 0));
+    $nightGoodQty = $isCombinedDouble ? max(0, (int)($input['night_good_qty'] ?? 0)) : 0;
     $rejectedQty = max(0, (int)($input['rejected_qty'] ?? 0));
     $reworkQty = max(0, (int)($input['rework_qty'] ?? 0));
-    $rate = (float)($input['rate'] ?? 0.00);
+    $dayRate = (float)($input['rate'] ?? 0.00);
+    $nightRate = isset($input['night_rate']) ? (float)$input['night_rate'] : $dayRate;
     $notes = trim($input['notes'] ?? 'Fast Desk Production Entry');
-    $elements = $input['elements'] ?? [];
-    if (is_string($elements)) {
-        $elements = json_decode($elements, true) ?: [];
+
+    $dayElements = $input['elements'] ?? [];
+    if (is_string($dayElements)) {
+        $dayElements = json_decode($dayElements, true) ?: [];
     }
+    $nightElements = $input['night_elements'] ?? [];
+    if (is_string($nightElements)) {
+        $nightElements = json_decode($nightElements, true) ?: [];
+    }
+    $dayElementWorkers = $input['element_workers'] ?? [];
+    if (is_string($dayElementWorkers)) {
+        $dayElementWorkers = json_decode($dayElementWorkers, true) ?: [];
+    }
+    $nightElementWorkers = $input['night_element_workers'] ?? [];
+    if (is_string($nightElementWorkers)) {
+        $nightElementWorkers = json_decode($nightElementWorkers, true) ?: [];
+    }
+
+    $hasAnyElemQty = false;
+    foreach ($dayElements as $elQtyCheck) {
+        if ((int)$elQtyCheck > 0) { $hasAnyElemQty = true; break; }
+    }
+    if (!$hasAnyElemQty) {
+        foreach ($nightElements as $elQtyCheck) {
+            if ((int)$elQtyCheck > 0) { $hasAnyElemQty = true; break; }
+        }
+    }
+
+    if ($dayWorkerId <= 0 && $hasAnyElemQty && is_array($dayElementWorkers)) {
+        foreach ($dayElements as $elIdChk => $elQChk) {
+            if ((int)$elQChk > 0 && !empty($dayElementWorkers[$elIdChk])) {
+                $dayWorkerId = (int)$dayElementWorkers[$elIdChk];
+                break;
+            }
+        }
+    }
+    if ($isCombinedDouble && $nightWorkerId <= 0 && $hasAnyElemQty && is_array($nightElementWorkers)) {
+        foreach ($nightElements as $elIdChk => $elQChk) {
+            if ((int)$elQChk > 0 && !empty($nightElementWorkers[$elIdChk])) {
+                $nightWorkerId = (int)$nightElementWorkers[$elIdChk];
+                break;
+            }
+        }
+    }
+
+    $totalGoodQty = $dayGoodQty + $nightGoodQty;
 
     // Basic Validations
-    if ($lotId <= 0 || $operationId <= 0 || $workerId <= 0) {
-        json_response(['status' => 'error', 'message' => 'Please select lot, operation, and worker (Missing required fields)'], 400);
+    if ($lotId <= 0 || $operationId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select lot and operation (Missing required fields)'], 400);
     }
 
-    if ($goodQty <= 0 && $rejectedQty <= 0 && $reworkQty <= 0) {
+    if ($totalGoodQty <= 0 && $rejectedQty <= 0 && $reworkQty <= 0 && !$hasAnyElemQty) {
         json_response(['status' => 'error', 'message' => 'Please enter at least 1 piece'], 400);
+    }
+
+    if (!$isCombinedDouble && $dayWorkerId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select a worker (Missing required field)'], 400);
+    }
+
+    if ($isCombinedDouble) {
+        if ($dayGoodQty > 0 && $dayWorkerId <= 0) {
+            json_response(['status' => 'error', 'message' => 'Please select a Day Shift worker'], 400);
+        }
+        if ($nightGoodQty > 0 && $nightWorkerId <= 0) {
+            json_response(['status' => 'error', 'message' => 'Please select a Night Shift worker'], 400);
+        }
+        if ($dayWorkerId <= 0 && $nightWorkerId <= 0) {
+            json_response(['status' => 'error', 'message' => 'Please select at least one worker (Day or Night)'], 400);
+        }
     }
 
     // Verify Lot
@@ -771,170 +1185,431 @@ if ($action === 'save_fast_row_entry') {
         json_response(['status' => 'error', 'message' => 'Selected operation was not found'], 404);
     }
 
-    // Verify Worker
-    $wStmt = $db->prepare("SELECT * FROM workers WHERE id = ?");
-    $wStmt->execute([$workerId]);
-    $worker = $wStmt->fetch();
-    if (!$worker) {
-        json_response(['status' => 'error', 'message' => 'Selected worker was not found'], 404);
+    // Verify Workers
+    $fetchWorker = function (int $wId) use ($db) {
+        if ($wId <= 0) return null;
+        $s = $db->prepare("SELECT * FROM workers WHERE id = ?");
+        $s->execute([$wId]);
+        return $s->fetch() ?: null;
+    };
+
+    $dayWorker = $fetchWorker($dayWorkerId);
+    if ($dayWorkerId > 0 && !$dayWorker) {
+        json_response(['status' => 'error', 'message' => 'Selected Day worker was not found'], 404);
+    }
+    $nightWorker = $isCombinedDouble ? $fetchWorker($nightWorkerId) : null;
+    if ($isCombinedDouble && $nightWorkerId > 0 && !$nightWorker) {
+        json_response(['status' => 'error', 'message' => 'Selected Night worker was not found'], 404);
     }
 
-    // Validate Sequential Workflow Stage Allowance & Capacity
-    $seqAllowance = get_lot_stage_sequence_allowance($lotId, $operationId);
+    // Validate Fast Desk Stage Capacity (allows out-of-order entry, enforces finalized/defect caps)
+    $seqAllowance = get_fast_desk_stage_cap($lotId, $operationId);
     $currentGood = (int)$seqAllowance['current_good'];
     $pendingBalance = (int)$seqAllowance['pending_balance'];
     $maxAvailable = (int)$seqAllowance['max_available'];
 
-    if ($goodQty > $maxAvailable) {
+    if ($totalGoodQty > $maxAvailable) {
         $pred = $seqAllowance['predecessor'];
-        if ($pred) {
+        $effCap = (int)($seqAllowance['effective_cap'] ?? $lot['total_pieces']);
+        if ($pred && $effCap < (int)$lot['total_pieces']) {
             $prevOpName = $pred['op_name'];
-            $prevDone = (int)$pred['good_done'];
-            if ($maxAvailable === 0) {
-                json_response([
-                    'status' => 'error',
-                    'message' => "Preceding stage ($prevOpName) is still in progress (only $prevDone pcs completed). Work on ({$op['name']}) is restricted until preceding stage produces more pieces."
-                ], 400);
-            } else {
-                json_response([
-                    'status' => 'error',
-                    'message' => "Preceding stage ($prevOpName) only has $prevDone pcs completed ($currentGood already done in this stage)! You can enter at most $maxAvailable pcs right now."
-                ], 400);
-            }
+            json_response([
+                'status' => 'error',
+                'message' => "Preceding stage ($prevOpName / defects) capped usable pieces at $effCap ($currentGood already done in {$op['name']}). Max allowed now: $maxAvailable pcs."
+            ], 400);
         } else {
             json_response([
                 'status' => 'error',
-                'message' => "Quantity cannot exceed remaining pending balance ($pendingBalance)! You entered $goodQty."
+                'message' => "Quantity cannot exceed remaining pending balance ($pendingBalance)! You entered $totalGoodQty."
             ], 400);
         }
     }
 
+    // Build shift work runs cleanly so single & double shift share one atomic code path
+    $shiftRuns = [];
+    $hasDayElemOnly = false;
+    foreach ($dayElements as $qChk) { if ((int)$qChk > 0) { $hasDayElemOnly = true; break; } }
+    $hasNightElemOnly = false;
+    foreach ($nightElements as $qChk) { if ((int)$qChk > 0) { $hasNightElemOnly = true; break; } }
+
+    if ($isCombinedDouble) {
+        $assignDefectsToDay = ($dayWorkerId > 0 && ($dayGoodQty > 0 || $nightGoodQty === 0));
+        if ($dayGoodQty > 0 || $hasDayElemOnly || ($assignDefectsToDay && ($rejectedQty > 0 || $reworkQty > 0))) {
+            $shiftRuns[] = [
+                'shift' => 'Day Shift',
+                'worker_id' => $dayWorkerId,
+                'worker' => $dayWorker,
+                'good_qty' => $dayGoodQty,
+                'rejected_qty' => $assignDefectsToDay ? $rejectedQty : 0,
+                'rework_qty' => $assignDefectsToDay ? $reworkQty : 0,
+                'rate' => $dayRate,
+                'elements' => $dayElements,
+                'element_workers' => is_array($dayElementWorkers) ? $dayElementWorkers : [],
+            ];
+        }
+        if ($nightGoodQty > 0 || $hasNightElemOnly || (!$assignDefectsToDay && ($rejectedQty > 0 || $reworkQty > 0))) {
+            $shiftRuns[] = [
+                'shift' => 'Night Shift',
+                'worker_id' => $nightWorkerId,
+                'worker' => $nightWorker,
+                'good_qty' => $nightGoodQty,
+                'rejected_qty' => !$assignDefectsToDay ? $rejectedQty : 0,
+                'rework_qty' => !$assignDefectsToDay ? $reworkQty : 0,
+                'rate' => $nightRate,
+                'elements' => $nightElements,
+                'element_workers' => is_array($nightElementWorkers) ? $nightElementWorkers : [],
+            ];
+        }
+    } else {
+        $shiftRuns[] = [
+            'shift' => $rawShift,
+            'worker_id' => $dayWorkerId,
+            'worker' => $dayWorker,
+            'good_qty' => $dayGoodQty,
+            'rejected_qty' => $rejectedQty,
+            'rework_qty' => $reworkQty,
+            'rate' => $dayRate,
+            'elements' => $dayElements,
+            'element_workers' => is_array($dayElementWorkers) ? $dayElementWorkers : [],
+        ];
+    }
+
     try {
+        ensure_palay_press_column($db);
+        ensure_production_adjustments_schema($db);
         $db->beginTransaction();
 
-        // 1. Calculate Labour
-        $workerType = (string)($worker['worker_type'] ?? 'Piece Rate');
-        $isDaily = (stripos($workerType, 'daily') !== false || stripos($workerType, 'یومیہ') !== false);
-        $isMonthly = (stripos($workerType, 'month') !== false || stripos($workerType, 'ماہانہ') !== false || stripos($workerType, 'salary') !== false);
-        $labourAmount = 0.00;
+        // Cache product elements once for Palla rate computation & element sync
+        $pElemsStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ?");
+        $pElemsStmt->execute([$lot['product_id']]);
+        $prodElements = $pElemsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        if ($isDaily) {
-            $dwCheck = $db->prepare("SELECT id FROM worker_ledger WHERE worker_id = ? AND transaction_date = ? AND description LIKE '%Daily Wage%'");
-            $dwCheck->execute([$workerId, $entryDate]);
-            if (!$dwCheck->fetchColumn()) {
-                $labourAmount = ($rate > 0) ? $rate : (float)($worker['default_rate'] ?? 0.00);
-            }
-        } elseif ($isMonthly) {
-            $labourAmount = 0.00;
-        } else {
-            $labourAmount = round($goodQty * $rate, 2);
-            // If custom element quantities are provided with palla rates:
-            if (!empty($elements) && is_array($elements)) {
-                $pElems = $db->prepare("SELECT id, multiplier, pieces_per_palla, rate_per_palla FROM product_elements WHERE product_id = ?");
-                $pElems->execute([$lot['product_id']]);
-                $peRows = $pElems->fetchAll(PDO::FETCH_ASSOC);
-                $hasPallaRates = false;
-                $elemLabourSum = 0.00;
-                foreach ($peRows as $pel) {
-                    $elId = (int)$pel['id'];
-                    $rpp = (float)$pel['rate_per_palla'];
-                    $ppp = (float)$pel['pieces_per_palla'];
-                    if ($rpp > 0 && $ppp > 0) {
-                        $hasPallaRates = true;
-                        $elQty = isset($elements[$elId]) ? (int)$elements[$elId] : (int)ceil($goodQty * (float)($pel['multiplier'] ?: 1.0));
-                        $elemLabourSum += round(($elQty / $ppp) * $rpp, 2);
-                    }
-                }
-                if ($hasPallaRates && $elemLabourSum > 0) {
-                    $labourAmount = $elemLabourSum;
-                }
-            }
-        }
-
-        // 2. Insert Production Entry
-        $baseDocNum = generate_doc_number('PE-', 'production_entries', 'entry_number');
-        $entryNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', $baseDocNum);
         $estMins = (float)($op['estimated_minutes'] ?? 0.00);
-        $minRate = (float)($worker['rate_per_minute'] ?? 2.50);
-        $totalMins = round($goodQty * $estMins, 2);
-        $qtyReceived = $goodQty + $rejectedQty + $reworkQty;
+        $isCutting = (stripos($op['code'] ?? '', 'KATAI') !== false || stripos($op['name'], 'Cut') !== false || stripos($op['name'], 'Katai') !== false || stripos($op['dept_name'] ?? '', 'Cut') !== false || stripos($op['description'] ?? '', 'Cut') !== false);
+        $isOperator = (!$isCutting && (stripos($op['code'] ?? '', 'OPERATOR') !== false || stripos($op['name'], 'Operator') !== false || stripos($op['name'], 'Knitt') !== false));
+        $isPalayPress = (!$isCutting && !$isOperator && (stripos($op['code'] ?? '', 'PPRESS') !== false || stripos($op['name'], 'Palay') !== false || stripos($op['dept_name'] ?? '', 'Palay') !== false));
+
+        $entryNumbers = [];
+        $lastInsertedEntryId = 0;
+        $totalLabourAmount = 0.00;
+        $shiftLabourMap = ['Day Shift' => 0.00, 'Night Shift' => 0.00];
 
         $insPe = $db->prepare("INSERT INTO production_entries 
             (entry_number, entry_date, lot_id, operation_id, worker_id, shift, color_id, size_id, 
              qty_received, good_qty, rejected_qty, rework_qty, rate, minutes_per_piece, worker_minute_rate, 
              total_minutes, labour_amount, notes, created_by)
             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        $insPe->execute([
-            $entryNum, $entryDate, $lotId, $operationId, $workerId, $shift,
-            $lot['single_size_id'] ?: null,
-            $qtyReceived, $goodQty, $rejectedQty, $reworkQty,
-            $rate, $estMins, $minRate, $totalMins, $labourAmount,
-            $notes, $_SESSION['user_id'] ?? null
-        ]);
-        $entryId = (int)$db->lastInsertId();
 
-        // 3. Insert Rejections
-        if ($rejectedQty > 0) {
-            $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, quantity, reason) 
-                          VALUES (?, ?, ?, ?, ?)")
-               ->execute([$entryId, $lotId, $operationId, $rejectedQty, 'Defective during fast production run']);
+        $workerCacheById = [];
+        $getCachedWorker = function (int $wId) use ($db, &$workerCacheById): ?array {
+            if ($wId <= 0) return null;
+            if (!array_key_exists($wId, $workerCacheById)) {
+                $s = $db->prepare("SELECT * FROM workers WHERE id = ?");
+                $s->execute([$wId]);
+                $workerCacheById[$wId] = $s->fetch() ?: null;
+            }
+            return $workerCacheById[$wId];
+        };
+
+        $ledgerBalStmt = $db->prepare("SELECT COALESCE(
+            (SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1), 
+            (SELECT opening_balance FROM workers WHERE id = ?)
+        )");
+        $insLedgerStmt = $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
+                                       VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, ?, ?, ?)");
+
+        foreach ($shiftRuns as $run) {
+            $rWorker = $run['worker'];
+            $rWorkerId = (int)$run['worker_id'];
+            $rShift = $run['shift'];
+            $rGood = (int)$run['good_qty'];
+            $rRej = (int)$run['rejected_qty'];
+            $rRew = (int)$run['rework_qty'];
+            $rRate = (float)$run['rate'];
+            $rElems = $run['elements'];
+            $rElWorkers = $run['element_workers'] ?? [];
+
+            if ($rWorkerId > 0 && $rWorker) {
+                $workerCacheById[$rWorkerId] = $rWorker;
+            }
+
+            // Detect whether different elements in this run are assigned to different workers (or element-only save)
+            $hasSplitElemWorkers = false;
+            $hasRunElemQty = false;
+            if (!$isCutting && !empty($rElems) && is_array($rElems) && !empty($prodElements)) {
+                foreach ($prodElements as $pelCheck) {
+                    $elIdChk = (int)$pelCheck['id'];
+                    $elQtyChk = isset($rElems[$elIdChk])
+                        ? max(0, (int)$rElems[$elIdChk])
+                        : ($rGood > 0 ? (int)ceil($rGood * (float)($pelCheck['quantity'] ?: $pelCheck['multiplier'] ?: 1.0)) : 0);
+                    if ($elQtyChk > 0) {
+                        $hasRunElemQty = true;
+                        $assignedElWId = !empty($rElWorkers[$elIdChk]) ? (int)$rElWorkers[$elIdChk] : $rWorkerId;
+                        if ($assignedElWId > 0 && $rWorkerId > 0 && $assignedElWId !== $rWorkerId) {
+                            $hasSplitElemWorkers = true;
+                        }
+                    }
+                }
+            }
+
+            // Build worker wage buckets (single bucket when same worker handles all; multi-bucket when elements split)
+            $workerBuckets = [];
+            if ($hasSplitElemWorkers || ($rGood === 0 && $hasRunElemQty)) {
+                $elemCount = max(1, count($prodElements));
+                $anyPallaConfigured = false;
+                foreach ($prodElements as $pelTmp) {
+                    if ((float)$pelTmp['rate_per_palla'] > 0 && (float)$pelTmp['pieces_per_palla'] > 0) {
+                        $anyPallaConfigured = true;
+                        break;
+                    }
+                }
+
+                foreach ($prodElements as $pel) {
+                    $elId = (int)$pel['id'];
+                    $mult = (float)($pel['quantity'] ?: $pel['multiplier'] ?: 1.0);
+                    $elQty = isset($rElems[$elId])
+                        ? max(0, (int)$rElems[$elId])
+                        : ($rGood > 0 ? (int)ceil($rGood * $mult) : 0);
+                    if ($elQty <= 0) continue;
+
+                    $bWId = (!empty($rElWorkers[$elId]) && (int)$rElWorkers[$elId] > 0) ? (int)$rElWorkers[$elId] : $rWorkerId;
+                    $bWorker = $getCachedWorker($bWId);
+                    if (!$bWorker) {
+                        $bWId = $rWorkerId;
+                        $bWorker = $rWorker;
+                    }
+                    if ($bWId <= 0 || !$bWorker) continue;
+
+                    $wTypeB = (string)($bWorker['worker_type'] ?? 'Piece Rate');
+                    $isDailyB = (stripos($wTypeB, 'daily') !== false || stripos($wTypeB, 'یومیہ') !== false);
+                    $isMonthlyB = (stripos($wTypeB, 'month') !== false || stripos($wTypeB, 'ماہانہ') !== false || stripos($wTypeB, 'salary') !== false);
+
+                    $rpp = (float)$pel['rate_per_palla'];
+                    $ppp = (float)$pel['pieces_per_palla'];
+                    $elLab = 0.00;
+                    if (!$isDailyB && !$isMonthlyB) {
+                        if ($rpp > 0 && $ppp > 0) {
+                            $elLab = round(($elQty / $ppp) * $rpp, 2);
+                        } else {
+                            $bStageRate = ($bWId === $rWorkerId && $rRate > 0)
+                                ? $rRate
+                                : (((float)($bWorker['default_rate'] ?? 0) > 0) ? (float)$bWorker['default_rate'] : $rRate);
+                            $elLab = round(($elQty / max(1.0, $mult)) * ($bStageRate / $elemCount), 2);
+                        }
+                    }
+
+                    if (!isset($workerBuckets[$bWId])) {
+                        $workerBuckets[$bWId] = [
+                            'worker' => $bWorker,
+                            'labour' => 0.00,
+                            'labels' => [],
+                            'is_daily' => $isDailyB,
+                            'is_monthly' => $isMonthlyB,
+                            'good_qty' => ($bWId === $rWorkerId) ? $rGood : 0,
+                            'rejected_qty' => ($bWId === $rWorkerId) ? $rRej : 0,
+                            'rework_qty' => ($bWId === $rWorkerId) ? $rRew : 0,
+                            'rate' => ($bWId === $rWorkerId) ? $rRate : (((float)($bWorker['default_rate'] ?? 0) > 0) ? (float)$bWorker['default_rate'] : $rRate),
+                        ];
+                    }
+                    $workerBuckets[$bWId]['labour'] += $elLab;
+                    $workerBuckets[$bWId]['labels'][] = "{$pel['element_name']} ({$elQty})";
+                }
+
+                // Ensure primary worker bucket exists if main qty or defects were recorded
+                if ($rWorkerId > 0 && ($rGood > 0 || $rRej > 0 || $rRew > 0) && !isset($workerBuckets[$rWorkerId])) {
+                    $wTypeP = (string)($rWorker['worker_type'] ?? 'Piece Rate');
+                    $workerBuckets[$rWorkerId] = [
+                        'worker' => $rWorker,
+                        'labour' => $anyPallaConfigured ? 0.00 : round($rGood * $rRate, 2),
+                        'labels' => [],
+                        'is_daily' => (stripos($wTypeP, 'daily') !== false || stripos($wTypeP, 'یومیہ') !== false),
+                        'is_monthly' => (stripos($wTypeP, 'month') !== false || stripos($wTypeP, 'ماہانہ') !== false || stripos($wTypeP, 'salary') !== false),
+                        'good_qty' => $rGood,
+                        'rejected_qty' => $rRej,
+                        'rework_qty' => $rRew,
+                        'rate' => $rRate,
+                    ];
+                }
+
+                // Apply daily wage rule for daily buckets
+                foreach ($workerBuckets as $bWId => &$bRef) {
+                    if ($bRef['is_daily']) {
+                        $dwCheck = $db->prepare("SELECT id FROM worker_ledger WHERE worker_id = ? AND transaction_date = ? AND description LIKE '%Daily Wage%'");
+                        $dwCheck->execute([$bWId, $entryDate]);
+                        $bRef['labour'] = !$dwCheck->fetchColumn()
+                            ? (($bRef['rate'] > 0) ? $bRef['rate'] : (float)($bRef['worker']['default_rate'] ?? 0.00))
+                            : 0.00;
+                    } elseif ($bRef['is_monthly']) {
+                        $bRef['labour'] = 0.00;
+                    } else {
+                        $bRef['labour'] = round($bRef['labour'], 2);
+                    }
+                }
+                unset($bRef);
+            } else {
+                // Standard single-worker run path (preserves exact existing calculation)
+                $workerType = (string)($rWorker['worker_type'] ?? 'Piece Rate');
+                $isDaily = (stripos($workerType, 'daily') !== false || stripos($workerType, 'یومیہ') !== false);
+                $isMonthly = (stripos($workerType, 'month') !== false || stripos($workerType, 'ماہانہ') !== false || stripos($workerType, 'salary') !== false);
+                $labourAmount = 0.00;
+
+                if ($isDaily) {
+                    $dwCheck = $db->prepare("SELECT id FROM worker_ledger WHERE worker_id = ? AND transaction_date = ? AND description LIKE '%Daily Wage%'");
+                    $dwCheck->execute([$rWorkerId, $entryDate]);
+                    if (!$dwCheck->fetchColumn()) {
+                        $labourAmount = ($rRate > 0) ? $rRate : (float)($rWorker['default_rate'] ?? 0.00);
+                    }
+                } elseif ($isMonthly) {
+                    $labourAmount = 0.00;
+                } elseif ($rGood > 0) {
+                    $labourAmount = round($rGood * $rRate, 2);
+                    if (!$isCutting && !empty($rElems) && is_array($rElems) && !empty($prodElements)) {
+                        $hasPallaRates = false;
+                        $elemLabourSum = 0.00;
+                        foreach ($prodElements as $pel) {
+                            $elId = (int)$pel['id'];
+                            $rpp = (float)$pel['rate_per_palla'];
+                            $ppp = (float)$pel['pieces_per_palla'];
+                            if ($rpp > 0 && $ppp > 0) {
+                                $hasPallaRates = true;
+                                $elQty = isset($rElems[$elId]) ? (int)$rElems[$elId] : (int)ceil($rGood * (float)($pel['multiplier'] ?: 1.0));
+                                $elemLabourSum += round(($elQty / $ppp) * $rpp, 2);
+                            }
+                        }
+                        if ($hasPallaRates && $elemLabourSum > 0) {
+                            $labourAmount = round($elemLabourSum, 2);
+                        }
+                    }
+                }
+
+                $workerBuckets[$rWorkerId] = [
+                    'worker' => $rWorker,
+                    'labour' => $labourAmount,
+                    'labels' => [],
+                    'is_daily' => $isDaily,
+                    'is_monthly' => $isMonthly,
+                    'good_qty' => $rGood,
+                    'rejected_qty' => $rRej,
+                    'rework_qty' => $rRew,
+                    'rate' => $rRate,
+                ];
+            }
+
+            foreach ($workerBuckets as $bWorkerId => $bData) {
+                $bWorker = $bData['worker'];
+                $bGood = (int)$bData['good_qty'];
+                $bRej = (int)$bData['rejected_qty'];
+                $bRew = (int)$bData['rework_qty'];
+                $bRate = (float)$bData['rate'];
+                $bLabour = (float)$bData['labour'];
+                $bIsDaily = (bool)$bData['is_daily'];
+                $bNotes = !empty($bData['labels'])
+                    ? trim($notes . ' | Elements: ' . implode(', ', $bData['labels']))
+                    : $notes;
+
+                // 2. Insert Production Entry
+                $baseDocNum = generate_doc_number('PE-', 'production_entries', 'entry_number');
+                $entryNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', $baseDocNum);
+                $minRate = (float)($bWorker['rate_per_minute'] ?? 2.50);
+                $totalMins = round($bGood * $estMins, 2);
+                $qtyReceived = $bGood + $bRej + $bRew;
+
+                $insPe->execute([
+                    $entryNum, $entryDate, $lotId, $operationId, $bWorkerId, $rShift,
+                    $lot['single_size_id'] ?: null,
+                    $qtyReceived, $bGood, $bRej, $bRew,
+                    $bRate, $estMins, $minRate, $totalMins, $bLabour,
+                    $bNotes, $_SESSION['user_id'] ?? null
+                ]);
+                $entryId = (int)$db->lastInsertId();
+                $lastInsertedEntryId = $entryId;
+                $entryNumbers[] = $entryNum;
+
+                // 3. Insert Rejections & Rework
+                if ($bRej > 0) {
+                    $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, quantity, reason) 
+                                  VALUES (?, ?, ?, ?, ?)")
+                       ->execute([$entryId, $lotId, $operationId, $bRej, 'Defective during fast production run']);
+                }
+                if ($bRew > 0) {
+                    $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, quantity, notes, status) 
+                                  VALUES (?, ?, ?, ?, ?, 'Pending')")
+                       ->execute([$entryId, $lotId, $operationId, $bRew, 'Requires rework during fast production run']);
+                }
+
+                // 4. Worker Ledger Credit
+                if ($bLabour > 0) {
+                    $ledgerBalStmt->execute([$bWorkerId, $bWorkerId]);
+                    $lastBal = (float)$ledgerBalStmt->fetchColumn();
+                    $newBal = $lastBal + $bLabour;
+
+                    if (!empty($bData['labels'])) {
+                        $elDescText = implode(', ', $bData['labels']);
+                        $ledgerDesc = "Work on Lot #{$lot['lot_number']} - {$op['name']} ($rShift Elements: $elDescText)";
+                    } elseif ($bIsDaily) {
+                        $ledgerDesc = "Daily shift on Lot #{$lot['lot_number']} - {$op['name']} ($bGood pcs @ Rs. " . number_format($bRate, 2) . "/day Daily Wage)";
+                    } else {
+                        $ledgerDesc = "Work on Lot #{$lot['lot_number']} - {$op['name']} ($rShift: $bGood pcs @ Rs. " . number_format($bRate, 2) . ")";
+                    }
+
+                    $insLedgerStmt->execute([
+                        $bWorkerId, $entryDate, $entryId, $lotId, $operationId,
+                        $bLabour, $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null
+                    ]);
+                }
+
+                $totalLabourAmount += $bLabour;
+                if (isset($shiftLabourMap[$rShift])) {
+                    $shiftLabourMap[$rShift] += $bLabour;
+                }
+            }
         }
 
-        // 4. Insert Rework
-        if ($reworkQty > 0) {
-            $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, quantity, notes, status) 
-                          VALUES (?, ?, ?, ?, ?, 'Pending')")
-               ->execute([$entryId, $lotId, $operationId, $reworkQty, 'Requires rework during fast production run']);
-        }
-
-        // 5. Worker Ledger Credit
-        if ($labourAmount > 0) {
-            $balStmt = $db->prepare("SELECT COALESCE(
-                (SELECT running_balance FROM worker_ledger WHERE worker_id = ? ORDER BY id DESC LIMIT 1), 
-                (SELECT opening_balance FROM workers WHERE id = ?)
-            )");
-            $balStmt->execute([$workerId, $workerId]);
-            $lastBal = (float)$balStmt->fetchColumn();
-            $newBal = $lastBal + $labourAmount;
-
-            $ledgerDesc = $isDaily
-                ? "Daily shift on Lot #{$lot['lot_number']} - {$op['name']} ($goodQty pcs @ Rs. " . number_format($rate, 2) . "/day Daily Wage)"
-                : "Work on Lot #{$lot['lot_number']} - {$op['name']} ($goodQty pcs @ Rs. " . number_format($rate, 2) . ")";
-
-            $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
-                          VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, ?, ?, ?)")
-               ->execute([$workerId, $entryDate, $entryId, $lotId, $operationId, $labourAmount, $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null]);
-        }
-
-        // 6. Update Workflow Step Status
-        $newGoodTotal = $currentGood + $goodQty;
+        // 5. Update Workflow Step Status
+        $newGoodTotal = $currentGood + $totalGoodQty;
         $stepStatus = ($newGoodTotal >= (int)$lot['total_pieces']) ? 'Completed' : 'In Progress';
         $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
            ->execute([$stepStatus, $lotId, $operationId]);
 
-        // 7. Update Lot Status if in Draft
+        // 6. Update Lot Status if in Draft
         if ($lot['status'] === 'Draft') {
             $db->prepare("UPDATE lots SET status = 'In Production' WHERE id = ?")->execute([$lotId]);
             $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, 'Draft', 'In Production', 'Fast production entry submitted', ?)")
                ->execute([$lotId, $_SESSION['user_id'] ?? null]);
         }
 
-        // 8. Elements Sync (for Cutting or Operator stages)
-        $isCutting = (stripos($op['name'], 'Cut') !== false || stripos($op['name'], 'Katai') !== false || stripos($op['dept_name'] ?? '', 'Cut') !== false || stripos($op['description'] ?? '', 'Cut') !== false);
-        $isOperator = (stripos($op['name'], 'Operator') !== false);
-
-        if ($isCutting || $isOperator) {
-            $peRows = $db->prepare("SELECT * FROM product_elements WHERE product_id = ?");
-            $peRows->execute([$lot['product_id']]);
-            $prodElements = $peRows->fetchAll();
-
+        // 7. Elements Sync (Operator, Palay Press, or Cutting background tally — preserving per-element worker attribution)
+        if ($isCutting || $isOperator || $isPalayPress) {
+            ensure_palay_press_column($db);
             foreach ($prodElements as $pEl) {
                 $elId = (int)$pEl['id'];
                 $mult = (float)($pEl['quantity'] ?: $pEl['multiplier'] ?: 1.0);
-                $elPcs = isset($elements[$elId]) ? (int)$elements[$elId] : (int)ceil($goodQty * $mult);
-                if ($elPcs <= 0) continue;
-
                 $reqPcs = (int)ceil($mult * (int)$lot['total_pieces']);
+
+                if ($isCombinedDouble) {
+                    $dayElPcs = ($dayGoodQty > 0 || isset($dayElements[$elId]))
+                        ? (isset($dayElements[$elId]) ? max(0, (int)$dayElements[$elId]) : (int)ceil($dayGoodQty * $mult))
+                        : 0;
+                    $nightElPcs = ($nightGoodQty > 0 || isset($nightElements[$elId]))
+                        ? (isset($nightElements[$elId]) ? max(0, (int)$nightElements[$elId]) : (int)ceil($nightGoodQty * $mult))
+                        : 0;
+                    $combinedElPcs = $dayElPcs + $nightElPcs;
+                } else {
+                    $singleElPcs = isset($dayElements[$elId]) ? max(0, (int)$dayElements[$elId]) : (int)ceil($dayGoodQty * $mult);
+                    $dayElPcs = ($rawShift === 'Night Shift') ? 0 : $singleElPcs;
+                    $nightElPcs = ($rawShift === 'Night Shift') ? $singleElPcs : 0;
+                    $combinedElPcs = $singleElPcs;
+                }
+
+                if ($combinedElPcs <= 0) continue;
+
+                $elDayWorkerId = (!empty($dayElementWorkers[$elId]) && (int)$dayElementWorkers[$elId] > 0)
+                    ? (int)$dayElementWorkers[$elId]
+                    : $dayWorkerId;
+                $elNightFallback = $isCombinedDouble ? $nightWorkerId : $dayWorkerId;
+                $elNightWorkerId = (!empty($nightElementWorkers[$elId]) && (int)$nightElementWorkers[$elId] > 0)
+                    ? (int)$nightElementWorkers[$elId]
+                    : ($rawShift === 'Night Shift' ? $elDayWorkerId : $elNightFallback);
 
                 $chkEl = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ?");
                 $chkEl->execute([$lotId, $elId]);
@@ -942,58 +1617,95 @@ if ($action === 'save_fast_row_entry') {
 
                 if ($existing) {
                     if ($isCutting) {
-                        $newCut = min($reqPcs, (int)$existing['cut_pieces'] + $elPcs);
+                        $newCut = min($reqPcs, (int)$existing['cut_pieces'] + $combinedElPcs);
                         $db->prepare("UPDATE lot_operator_element_entries SET cut_pieces = ?, entry_date = ? WHERE id = ?")
                            ->execute([$newCut, $entryDate, $existing['id']]);
+                    } elseif ($isPalayPress) {
+                        $newPalayPress = min($reqPcs, (int)$existing['palay_press_pieces'] + $combinedElPcs);
+                        $op1Id = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : $existing['operator1_id'];
+                        $db->prepare("UPDATE lot_operator_element_entries SET palay_press_pieces = ?, operator1_id = COALESCE(operator1_id, ?), entry_date = ? WHERE id = ?")
+                           ->execute([$newPalayPress, $op1Id, $entryDate, $existing['id']]);
                     } else {
-                        $p1 = (int)$existing['operator1_pieces'];
-                        $p2 = (int)$existing['operator2_pieces'];
-                        if ($shift === 'Night Shift') {
-                            $p2 += $elPcs;
-                            $op2Id = $workerId;
-                            $op1Id = $existing['operator1_id'];
-                        } else {
-                            $p1 += $elPcs;
-                            $op1Id = $workerId;
-                            $op2Id = $existing['operator2_id'];
-                        }
+                        $p1 = (int)$existing['operator1_pieces'] + $dayElPcs;
+                        $p2 = (int)$existing['operator2_pieces'] + $nightElPcs;
+                        $op1Id = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : $existing['operator1_id'];
+                        $op2Id = ($nightElPcs > 0 && $elNightWorkerId > 0) ? $elNightWorkerId : $existing['operator2_id'];
                         $newTot = min($reqPcs, $p1 + $p2);
                         $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?, total_pieces = ?, entry_date = ? WHERE id = ?")
                            ->execute([$op1Id, $p1, $op2Id, $p2, $newTot, $entryDate, $existing['id']]);
                     }
                 } else {
                     if ($isCutting) {
+                        $newCut = min($reqPcs, $combinedElPcs);
                         $db->prepare("INSERT INTO lot_operator_element_entries (lot_id, element_id, entry_date, required_pieces, cut_pieces, total_pieces, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
-                           ->execute([$lotId, $elId, $entryDate, $reqPcs, $elPcs, $elPcs, $_SESSION['user_id'] ?? null]);
+                           ->execute([$lotId, $elId, $entryDate, $reqPcs, $newCut, $newCut, $_SESSION['user_id'] ?? null]);
+                    } elseif ($isPalayPress) {
+                        $newPalayPress = min($reqPcs, $combinedElPcs);
+                        $op1 = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : null;
+                        $db->prepare("INSERT INTO lot_operator_element_entries (lot_id, element_id, entry_date, operator1_id, required_pieces, palay_press_pieces, total_pieces, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+                           ->execute([$lotId, $elId, $entryDate, $op1, $reqPcs, $newPalayPress, 0, $_SESSION['user_id'] ?? null]);
                     } else {
-                        $p1 = ($shift === 'Night Shift') ? 0 : $elPcs;
-                        $p2 = ($shift === 'Night Shift') ? $elPcs : 0;
-                        $op1 = ($shift === 'Night Shift') ? null : $workerId;
-                        $op2 = ($shift === 'Night Shift') ? $workerId : null;
+                        $op1 = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : null;
+                        $op2 = ($nightElPcs > 0 && $elNightWorkerId > 0) ? $elNightWorkerId : null;
+                        $newTot = min($reqPcs, $dayElPcs + $nightElPcs);
                         $db->prepare("INSERT INTO lot_operator_element_entries (lot_id, element_id, entry_date, operator1_id, operator1_pieces, operator2_id, operator2_pieces, total_pieces, required_pieces, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                           ->execute([$lotId, $elId, $entryDate, $op1, $p1, $op2, $p2, ($p1 + $p2), $reqPcs, $_SESSION['user_id'] ?? null]);
+                           ->execute([$lotId, $elId, $entryDate, $op1, $dayElPcs, $op2, $nightElPcs, $newTot, $reqPcs, $_SESSION['user_id'] ?? null]);
                     }
                 }
             }
         }
 
+        // 8. Auto-reconcile any downstream stages that already recorded more pcs than this stage's finalized/defect cap
+        $entryNumSummary = implode(' & ', $entryNumbers);
+        $adjustmentsMade = reconcile_downstream_stages($db, $lotId, $operationId, $lastInsertedEntryId, $entryNumSummary);
+
+        // 9. Sync Unified Workflow Packing -> finished_goods_stock & Ready Stock transition
+        $isPackingOp = is_packing_operation($op);
+        $packSync = null;
+        $activeWarehouses = [];
+        if ($isPackingOp) {
+            $reqWhId = !empty($input['warehouse_id']) ? (int)$input['warehouse_id'] : null;
+            $packSync = sync_lot_packing_inventory($db, $lotId, $reqWhId, true, false, $entryDate);
+            $activeWarehouses = $db->query("SELECT id, code, name, location FROM warehouses WHERE is_active = 1 ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+        }
+
         $db->commit();
 
         $newPending = max(0, (int)$lot['total_pieces'] - $newGoodTotal);
+        $summaryMsg = $isCombinedDouble
+            ? "Lot #{$lot['lot_number']} for {$op['name']} (Day: {$dayGoodQty} + Night: {$nightGoodQty} = {$totalGoodQty} pcs) saved!"
+            : "Lot #{$lot['lot_number']} for {$op['name']} saved successfully! ($totalGoodQty pcs)";
+
+        if ($isPackingOp && $packSync) {
+            $summaryMsg .= " Stock moved to {$packSync['warehouse_name']} (Status: {$packSync['new_status']}).";
+        }
 
         json_response([
             'status' => 'success',
-            'message' => "Lot #{$lot['lot_number']} for {$op['name']} saved successfully! ($goodQty pcs)",
+            'message' => $summaryMsg,
             'lot_id' => $lotId,
+            'lot_number' => $lot['lot_number'],
             'operation_id' => $operationId,
-            'entry_number' => $entryNum,
-            'good_entered' => $goodQty,
+            'entry_number' => $entryNumSummary,
+            'good_entered' => $totalGoodQty,
+            'day_good' => $dayGoodQty,
+            'night_good' => $nightGoodQty,
             'new_good_done' => $newGoodTotal,
             'new_pending' => $newPending,
             'total_pieces' => (int)$lot['total_pieces'],
-            'labour_amount' => $labourAmount,
-            'labour_formatted' => format_currency($labourAmount),
-            'step_status' => $stepStatus
+            'labour_amount' => round($totalLabourAmount, 2),
+            'day_labour' => round($shiftLabourMap['Day Shift'], 2),
+            'night_labour' => round($shiftLabourMap['Night Shift'], 2),
+            'labour_formatted' => format_currency($totalLabourAmount),
+            'step_status' => $stepStatus,
+            'adjustments_count' => count($adjustmentsMade),
+            'is_packing_op' => $isPackingOp,
+            'is_packing_complete' => ($isPackingOp && $packSync && $packSync['total_packed'] >= (int)$lot['total_pieces']),
+            'total_packed' => $packSync ? $packSync['total_packed'] : 0,
+            'lot_status' => $packSync ? $packSync['new_status'] : $lot['status'],
+            'warehouse_id' => $packSync ? $packSync['warehouse_id'] : 0,
+            'warehouse_name' => $packSync ? $packSync['warehouse_name'] : '',
+            'warehouses' => $activeWarehouses,
         ]);
 
     } catch (Throwable $e) {
@@ -1001,6 +1713,796 @@ if ($action === 'save_fast_row_entry') {
             $db->rollBack();
         }
         json_response(['status' => 'error', 'message' => 'Error saving entry: ' . $e->getMessage()], 500);
+    }
+}
+
+// Helper functions recompute_fast_worker_balance, reconcile_downstream_stages,
+// and get_downstream_stage_conflict are defined at the top of this file.
+
+// =============================================================================
+// FAST PRODUCTION DESK - UPDATE SAVED ENTRY
+// =============================================================================
+if ($action === 'update_fast_entry') {
+    $input = $_POST;
+    if (empty($input)) {
+        $raw = file_get_contents('php://input');
+        if (!empty($raw)) {
+            $input = json_decode($raw, true) ?: [];
+        }
+    }
+
+    $entryId = (int)($input['entry_id'] ?? 0);
+    if ($entryId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Invalid production entry ID'], 400);
+    }
+
+    $eStmt = $db->prepare("SELECT pe.*, l.lot_number, l.status AS lot_status, l.total_pieces AS lot_total_pieces, l.product_id,
+                                  o.code AS op_code, o.name AS op_name, o.estimated_minutes, dep.name AS dept_name, o.description AS op_desc
+                           FROM production_entries pe
+                           JOIN lots l ON pe.lot_id = l.id
+                           JOIN operations o ON pe.operation_id = o.id
+                           LEFT JOIN departments dep ON o.department_id = dep.id
+                           WHERE pe.id = ?");
+    $eStmt->execute([$entryId]);
+    $entry = $eStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$entry) {
+        json_response(['status' => 'error', 'message' => 'Saved production entry not found'], 404);
+    }
+
+    if (in_array($entry['lot_status'], ['Closed', 'Cancelled', 'Delivered'], true)) {
+        json_response(['status' => 'error', 'message' => "Lot #{$entry['lot_number']} is {$entry['lot_status']} and cannot be edited."], 400);
+    }
+
+    $lotId = (int)$entry['lot_id'];
+    $opId = (int)$entry['operation_id'];
+    $oldWorkerId = (int)$entry['worker_id'];
+    $oldGoodQty = (int)$entry['good_qty'];
+    $oldShift = (string)$entry['shift'];
+    $lotTotalPcs = (int)$entry['lot_total_pieces'];
+
+    $newWorkerId = (int)($input['worker_id'] ?? $oldWorkerId);
+    $newDate = trim($input['entry_date'] ?? $entry['entry_date']);
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $newDate)) {
+        $newDate = $entry['entry_date'];
+    }
+    $newShift = trim($input['shift'] ?? $oldShift);
+    if ($newShift === 'Single Shift') $newShift = 'General';
+    if (!in_array($newShift, ['Day Shift', 'Night Shift', 'General'], true)) {
+        $newShift = $oldShift;
+    }
+
+    $newGoodQty = max(0, (int)($input['good_qty'] ?? $oldGoodQty));
+    $newRejQty = max(0, (int)($input['rejected_qty'] ?? 0));
+    $newRewQty = max(0, (int)($input['rework_qty'] ?? 0));
+    $newRate = max(0.00, (float)($input['rate'] ?? $entry['rate']));
+
+    $isElemOnlyEntry = ($oldGoodQty === 0 && (float)$entry['labour_amount'] > 0);
+    if ($newWorkerId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select a valid worker'], 400);
+    }
+    if (!$isElemOnlyEntry && $newGoodQty <= 0 && $newRejQty <= 0 && $newRewQty <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please enter at least 1 piece'], 400);
+    }
+
+    $wStmt = $db->prepare("SELECT * FROM workers WHERE id = ?");
+    $wStmt->execute([$newWorkerId]);
+    $worker = $wStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$worker) {
+        json_response(['status' => 'error', 'message' => 'Selected worker not found'], 404);
+    }
+
+    // Fast Desk capacity check (allows out-of-order entry unless upstream finalized/defects cap output)
+    $otherGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
+    $otherGoodStmt->execute([$lotId, $opId, $entryId]);
+    $otherGood = (int)$otherGoodStmt->fetchColumn();
+    $proposedStageTotal = $otherGood + $newGoodQty;
+
+    $seqAllowance = get_fast_desk_stage_cap($lotId, $opId);
+    $pred = $seqAllowance['predecessor'];
+    $maxStageAllowed = (int)($seqAllowance['effective_cap'] ?? $lotTotalPcs);
+
+    if ($proposedStageTotal > $maxStageAllowed) {
+        $maxEntryAllowed = max(0, $maxStageAllowed - $otherGood);
+        $msg = ($pred && $maxStageAllowed < $lotTotalPcs)
+            ? "Total for {$entry['op_name']} ({$proposedStageTotal} pcs) cannot exceed preceding stage cap ({$pred['op_name']}: {$maxStageAllowed} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs."
+            : "Total for {$entry['op_name']} ({$proposedStageTotal} pcs) cannot exceed Lot total ({$lotTotalPcs} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs.";
+        json_response(['status' => 'error', 'message' => $msg], 400);
+    }
+
+    if ($newRejQty === 0) {
+        $conflict = get_downstream_stage_conflict($db, $lotId, $opId, $proposedStageTotal);
+        if ($conflict) {
+            json_response([
+                'status' => 'error',
+                'message' => "Downstream stage ({$conflict['op_name']}) already has {$conflict['good_done']} pcs completed. Cannot reduce {$entry['op_name']} below {$conflict['good_done']} pcs."
+            ], 400);
+        }
+    }
+
+    // Calculate new labour
+    $workerType = (string)($worker['worker_type'] ?? 'Piece Rate');
+    $isDaily = (stripos($workerType, 'daily') !== false || stripos($workerType, 'یومیہ') !== false);
+    $isMonthly = (stripos($workerType, 'month') !== false || stripos($workerType, 'ماہانہ') !== false || stripos($workerType, 'salary') !== false);
+
+    if ($isDaily) {
+        $newLabour = ($newRate > 0) ? $newRate : (float)($worker['default_rate'] ?? 0.00);
+    } elseif ($isMonthly) {
+        $newLabour = 0.00;
+    } elseif ($isElemOnlyEntry && $newGoodQty === 0) {
+        $oldRateF = (float)$entry['rate'];
+        $newLabour = ($oldRateF > 0 && abs($newRate - $oldRateF) > 0.001)
+            ? round((float)$entry['labour_amount'] * ($newRate / $oldRateF), 2)
+            : (float)$entry['labour_amount'];
+    } else {
+        // Preserve Palla-rate ratio if rate wasn't explicitly changed and previous labour was Palla-based
+        $wasPallaBased = ($oldGoodQty > 0 && abs($newRate - (float)$entry['rate']) < 0.001 && abs((float)$entry['labour_amount'] - ($oldGoodQty * (float)$entry['rate'])) > 0.05);
+        $newLabour = $wasPallaBased
+            ? round(((float)$entry['labour_amount'] / $oldGoodQty) * $newGoodQty, 2)
+            : round($newGoodQty * $newRate, 2);
+    }
+
+    $estMins = (float)($entry['estimated_minutes'] ?? 0.00);
+    $newTotalMins = round($newGoodQty * $estMins, 2);
+
+    try {
+        ensure_palay_press_column($db);
+        ensure_production_adjustments_schema($db);
+        $db->beginTransaction();
+
+        // 1. Update production_entries
+        $db->prepare("UPDATE production_entries SET
+            entry_date = ?, worker_id = ?, shift = ?, good_qty = ?, qty_received = ?,
+            rejected_qty = ?, rework_qty = ?, rate = ?, total_minutes = ?, labour_amount = ?
+            WHERE id = ?")
+           ->execute([
+               $newDate, $newWorkerId, $newShift, $newGoodQty, ($newGoodQty + $newRejQty + $newRewQty),
+               $newRejQty, $newRewQty, $newRate, $newTotalMins, $newLabour, $entryId
+           ]);
+
+        // 2. Sync production_rejections & production_rework
+        $db->prepare("DELETE FROM production_rejections WHERE production_entry_id = ?")->execute([$entryId]);
+        if ($newRejQty > 0) {
+            $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, quantity, reason) VALUES (?, ?, ?, ?, ?)")
+               ->execute([$entryId, $lotId, $opId, $newRejQty, 'Updated defective qty via Fast Desk']);
+        }
+        $db->prepare("DELETE FROM production_rework WHERE production_entry_id = ?")->execute([$entryId]);
+        if ($newRewQty > 0) {
+            $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, quantity, notes, status) VALUES (?, ?, ?, ?, ?, 'Pending')")
+               ->execute([$entryId, $lotId, $opId, $newRewQty, 'Updated rework qty via Fast Desk']);
+        }
+
+        // 3. Sync worker_ledger & recompute balances
+        $ledgerDesc = $isDaily
+            ? "Daily shift on Lot #{$entry['lot_number']} - {$entry['op_name']} ($newGoodQty pcs @ Rs. " . number_format($newRate, 2) . "/day Daily Wage)"
+            : "Work on Lot #{$entry['lot_number']} - {$entry['op_name']} ($newShift: $newGoodQty pcs @ Rs. " . number_format($newRate, 2) . ")";
+
+        $wlStmt = $db->prepare("SELECT id FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?");
+        $wlStmt->execute([$entryId]);
+        $wlId = $wlStmt->fetchColumn();
+
+        if ($wlId) {
+            if ($newLabour > 0) {
+                $db->prepare("UPDATE worker_ledger SET worker_id = ?, transaction_date = ?, credit = ?, description = ? WHERE id = ?")
+                   ->execute([$newWorkerId, $newDate, $newLabour, $ledgerDesc, $wlId]);
+            } else {
+                $db->prepare("DELETE FROM worker_ledger WHERE id = ?")->execute([$wlId]);
+            }
+        } elseif ($newLabour > 0) {
+            $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
+                          VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, 0.00, ?, ?)")
+               ->execute([$newWorkerId, $newDate, $entryId, $lotId, $opId, $newLabour, $ledgerDesc, $_SESSION['user_id'] ?? null]);
+        }
+
+        recompute_fast_worker_balance($db, $newWorkerId);
+        if ($newWorkerId !== $oldWorkerId) {
+            recompute_fast_worker_balance($db, $oldWorkerId);
+        }
+
+        // 4. Update lot_workflow_steps status
+        $stepStatus = ($proposedStageTotal >= $lotTotalPcs) ? 'Completed' : ($proposedStageTotal > 0 ? 'In Progress' : 'Pending');
+        $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
+           ->execute([$stepStatus, $lotId, $opId]);
+
+        // 5. Sync lot_operator_element_entries if Cutting, Palay Press, or Operator
+        $isCutting = (stripos($entry['op_name'], 'Cut') !== false || stripos($entry['op_name'], 'Katai') !== false || stripos($entry['dept_name'] ?? '', 'Cut') !== false || stripos($entry['op_desc'] ?? '', 'Cut') !== false);
+        $isOperator = (!$isCutting && (stripos($entry['op_name'], 'Operator') !== false || stripos($entry['op_name'], 'Knitt') !== false));
+        $isPalayPress = (!$isCutting && !$isOperator && (stripos($entry['op_name'], 'Palay') !== false || stripos($entry['dept_name'] ?? '', 'Palay') !== false));
+        $deltaQty = $newGoodQty - $oldGoodQty;
+
+        if (($isCutting || $isOperator || $isPalayPress) && ($deltaQty !== 0 || $oldShift !== $newShift || $newWorkerId !== $oldWorkerId)) {
+            ensure_palay_press_column($db);
+            $loeRows = $db->prepare("SELECT loe.*, pe.quantity, pe.multiplier FROM lot_operator_element_entries loe JOIN product_elements pe ON loe.element_id = pe.id WHERE loe.lot_id = ?");
+            $loeRows->execute([$lotId]);
+            foreach ($loeRows->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                $mult = (float)($lr['quantity'] ?: $lr['multiplier'] ?: 1.0);
+                $reqPcs = (int)$lr['required_pieces'];
+
+                if ($isCutting && $deltaQty !== 0) {
+                    $elDelta = (int)round($deltaQty * $mult);
+                    $newCut = max(0, min($reqPcs, (int)$lr['cut_pieces'] + $elDelta));
+                    $db->prepare("UPDATE lot_operator_element_entries SET cut_pieces = ?, entry_date = ? WHERE id = ?")
+                       ->execute([$newCut, $newDate, $lr['id']]);
+                } elseif ($isPalayPress && $deltaQty !== 0) {
+                    $elDelta = (int)round($deltaQty * $mult);
+                    $newPP = max(0, min($reqPcs, (int)$lr['palay_press_pieces'] + $elDelta));
+                    $db->prepare("UPDATE lot_operator_element_entries SET palay_press_pieces = ?, entry_date = ? WHERE id = ?")
+                       ->execute([$newPP, $newDate, $lr['id']]);
+                } elseif ($isOperator) {
+                    $p1 = (int)$lr['operator1_pieces'];
+                    $p2 = (int)$lr['operator2_pieces'];
+                    $op1Id = $lr['operator1_id'] ? (int)$lr['operator1_id'] : null;
+                    $op2Id = $lr['operator2_id'] ? (int)$lr['operator2_id'] : null;
+
+                    if ($oldGoodQty === 0 && $newGoodQty === 0) {
+                        if ($op1Id === $oldWorkerId && $oldShift !== 'Night Shift') {
+                            $op1Id = $newWorkerId;
+                        }
+                        if ($op2Id === $oldWorkerId && ($oldShift === 'Night Shift' || $newShift === 'Night Shift')) {
+                            $op2Id = $newWorkerId;
+                        }
+                    } else {
+                        $oldEl = (int)round($oldGoodQty * $mult);
+                        $newEl = (int)round($newGoodQty * $mult);
+
+                        if ($oldShift === 'Night Shift') {
+                            if ($op2Id === null || $op2Id === $oldWorkerId) {
+                                $p2 = max(0, $p2 - $oldEl);
+                            }
+                        } else {
+                            if ($op1Id === null || $op1Id === $oldWorkerId) {
+                                $p1 = max(0, $p1 - $oldEl);
+                            }
+                        }
+
+                        if ($newShift === 'Night Shift') {
+                            if ($op2Id === null || $op2Id === $oldWorkerId || $op2Id === $newWorkerId) {
+                                $p2 = min($reqPcs, $p2 + $newEl);
+                                if ($newEl > 0) $op2Id = $newWorkerId;
+                            }
+                        } else {
+                            if ($op1Id === null || $op1Id === $oldWorkerId || $op1Id === $newWorkerId) {
+                                $p1 = min($reqPcs, $p1 + $newEl);
+                                if ($newEl > 0) $op1Id = $newWorkerId;
+                            }
+                        }
+                    }
+
+                    $newTot = min($reqPcs, $p1 + $p2);
+                    $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?, total_pieces = ?, entry_date = ? WHERE id = ?")
+                       ->execute([$op1Id, $p1, $op2Id, $p2, $newTot, $newDate, $lr['id']]);
+                }
+            }
+        }
+
+        if ($newRejQty > 0) {
+            reconcile_downstream_stages($db, $lotId, $opId, $entryId, $entry['entry_number']);
+        }
+
+        if (is_packing_operation($entry)) {
+            sync_lot_packing_inventory($db, $lotId, null, true, true, $newDate);
+        }
+
+        log_audit('EDIT_PRODUCTION_ENTRY', 'production_entries', $entryId, $entry, [
+            'good_qty' => $newGoodQty,
+            'worker_id' => $newWorkerId,
+            'shift' => $newShift,
+            'labour_amount' => $newLabour,
+        ]);
+
+        $db->commit();
+
+        json_response([
+            'status' => 'success',
+            'message' => "Entry #{$entry['entry_number']} updated! ({$newGoodQty} pcs)",
+            'entry_id' => $entryId,
+            'new_good_done' => $proposedStageTotal,
+            'new_pending' => max(0, $lotTotalPcs - $proposedStageTotal),
+            'labour_amount' => $newLabour,
+            'labour_formatted' => format_currency($newLabour),
+            'step_status' => $stepStatus,
+        ]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        json_response(['status' => 'error', 'message' => 'Failed to update entry: ' . $e->getMessage()], 500);
+    }
+}
+
+// =============================================================================
+// FAST PRODUCTION DESK - DELETE / REVERSE SAVED ENTRY
+// =============================================================================
+if ($action === 'delete_fast_entry') {
+    $input = $_POST;
+    if (empty($input)) {
+        $raw = file_get_contents('php://input');
+        if (!empty($raw)) {
+            $input = json_decode($raw, true) ?: [];
+        }
+    }
+
+    $entryId = (int)($input['entry_id'] ?? 0);
+    if ($entryId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Invalid production entry ID'], 400);
+    }
+
+    $eStmt = $db->prepare("SELECT pe.*, l.lot_number, l.status AS lot_status, l.total_pieces AS lot_total_pieces,
+                                  o.code AS op_code, o.name AS op_name, dep.name AS dept_name, o.description AS op_desc
+                           FROM production_entries pe
+                           JOIN lots l ON pe.lot_id = l.id
+                           JOIN operations o ON pe.operation_id = o.id
+                           LEFT JOIN departments dep ON o.department_id = dep.id
+                           WHERE pe.id = ?");
+    $eStmt->execute([$entryId]);
+    $entry = $eStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$entry) {
+        json_response(['status' => 'error', 'message' => 'Production entry not found'], 404);
+    }
+
+    if (in_array($entry['lot_status'], ['Closed', 'Cancelled', 'Delivered'], true)) {
+        json_response(['status' => 'error', 'message' => "Lot #{$entry['lot_number']} is {$entry['lot_status']} and cannot be modified."], 400);
+    }
+
+    $lotId = (int)$entry['lot_id'];
+    $opId = (int)$entry['operation_id'];
+    $workerId = (int)$entry['worker_id'];
+    $oldGoodQty = (int)$entry['good_qty'];
+    $lotTotalPcs = (int)$entry['lot_total_pieces'];
+
+    $otherGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
+    $otherGoodStmt->execute([$lotId, $opId, $entryId]);
+    $remainingStageGood = (int)$otherGoodStmt->fetchColumn();
+
+    $conflict = get_downstream_stage_conflict($db, $lotId, $opId, $remainingStageGood);
+    if ($conflict) {
+        json_response([
+            'status' => 'error',
+            'message' => "Cannot delete entry: downstream stage ({$conflict['op_name']}) already has {$conflict['good_done']} pcs recorded."
+        ], 400);
+    }
+
+    try {
+        ensure_palay_press_column($db);
+        ensure_production_adjustments_schema($db);
+        $db->beginTransaction();
+
+        // 1. Subtract element contributions if Cutting, Palay Press, or Operator
+        $isCutting = (stripos($entry['op_name'], 'Cut') !== false || stripos($entry['op_name'], 'Katai') !== false || stripos($entry['dept_name'] ?? '', 'Cut') !== false || stripos($entry['op_desc'] ?? '', 'Cut') !== false);
+        $isOperator = (!$isCutting && (stripos($entry['op_name'], 'Operator') !== false || stripos($entry['op_name'], 'Knitt') !== false));
+        $isPalayPress = (!$isCutting && !$isOperator && (stripos($entry['op_name'], 'Palay') !== false || stripos($entry['dept_name'] ?? '', 'Palay') !== false));
+
+        if (($isCutting || $isOperator || $isPalayPress) && $oldGoodQty > 0) {
+            ensure_palay_press_column($db);
+            $loeRows = $db->prepare("SELECT loe.*, pe.quantity, pe.multiplier FROM lot_operator_element_entries loe JOIN product_elements pe ON loe.element_id = pe.id WHERE loe.lot_id = ?");
+            $loeRows->execute([$lotId]);
+            foreach ($loeRows->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                $mult = (float)($lr['quantity'] ?: $lr['multiplier'] ?: 1.0);
+                $elSub = (int)round($oldGoodQty * $mult);
+                if ($isCutting) {
+                    $newCut = max(0, (int)$lr['cut_pieces'] - $elSub);
+                    $db->prepare("UPDATE lot_operator_element_entries SET cut_pieces = ? WHERE id = ?")->execute([$newCut, $lr['id']]);
+                } elseif ($isPalayPress) {
+                    $newPP = max(0, (int)$lr['palay_press_pieces'] - $elSub);
+                    $db->prepare("UPDATE lot_operator_element_entries SET palay_press_pieces = ? WHERE id = ?")->execute([$newPP, $lr['id']]);
+                } else {
+                    $p1 = (int)$lr['operator1_pieces'];
+                    $p2 = (int)$lr['operator2_pieces'];
+                    if ($entry['shift'] === 'Night Shift') {
+                        $p2 = max(0, $p2 - $elSub);
+                    } else {
+                        $p1 = max(0, $p1 - $elSub);
+                    }
+                    $newTot = min((int)$lr['required_pieces'], $p1 + $p2);
+                    $db->prepare("UPDATE lot_operator_element_entries SET operator1_pieces = ?, operator2_pieces = ?, total_pieces = ? WHERE id = ?")
+                       ->execute([$p1, $p2, $newTot, $lr['id']]);
+                }
+            }
+        }
+
+        // 2. Delete rejections, rework, worker_ledger, and production_entries row
+        $db->prepare("DELETE FROM production_rejections WHERE production_entry_id = ?")->execute([$entryId]);
+        $db->prepare("DELETE FROM production_rework WHERE production_entry_id = ?")->execute([$entryId]);
+        $db->prepare("DELETE FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?")->execute([$entryId]);
+        $db->prepare("DELETE FROM production_entries WHERE id = ?")->execute([$entryId]);
+
+        recompute_fast_worker_balance($db, $workerId);
+
+        // 3. Update workflow step status
+        $stepStatus = ($remainingStageGood >= $lotTotalPcs) ? 'Completed' : ($remainingStageGood > 0 ? 'In Progress' : 'Pending');
+        $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
+           ->execute([$stepStatus, $lotId, $opId]);
+
+        if (is_packing_operation($entry)) {
+            sync_lot_packing_inventory($db, $lotId, null, true, true);
+        }
+
+        log_audit('DELETE_PRODUCTION_ENTRY', 'production_entries', $entryId, $entry, null);
+
+        $db->commit();
+
+        json_response([
+            'status' => 'success',
+            'message' => "Entry #{$entry['entry_number']} removed and {$oldGoodQty} pcs restored to Pending.",
+            'new_good_done' => $remainingStageGood,
+            'new_pending' => max(0, $lotTotalPcs - $remainingStageGood),
+            'step_status' => $stepStatus,
+        ]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        json_response(['status' => 'error', 'message' => 'Failed to delete entry: ' . $e->getMessage()], 500);
+    }
+}
+
+// =============================================================================
+// FAST PRODUCTION DESK - REAL-TIME ELEMENT WORKER REASSIGNMENT & WAGE TRANSFER
+// =============================================================================
+if ($action === 'reassign_element_worker') {
+    $input = $_POST;
+    if (empty($input)) {
+        $raw = file_get_contents('php://input');
+        if (!empty($raw)) {
+            $input = json_decode($raw, true) ?: [];
+        }
+    }
+
+    $lotId = (int)($input['lot_id'] ?? 0);
+    $operationId = (int)($input['operation_id'] ?? 0);
+    $elementId = (int)($input['element_id'] ?? 0);
+    $slot = trim($input['slot'] ?? 'op1');
+    if (!in_array($slot, ['op1', 'op2'], true)) {
+        $slot = 'op1';
+    }
+    $newWorkerId = (int)($input['new_worker_id'] ?? 0);
+
+    if ($lotId <= 0 || $operationId <= 0 || $elementId <= 0 || $newWorkerId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Missing required fields for element worker change'], 400);
+    }
+
+    $lotStmt = $db->prepare("SELECT id, lot_number, product_id, shift_type, status, single_size_id FROM lots WHERE id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        json_response(['status' => 'error', 'message' => 'Lot not found'], 404);
+    }
+    if (in_array($lot['status'], ['Closed', 'Cancelled', 'Delivered'], true)) {
+        json_response(['status' => 'error', 'message' => "Lot #{$lot['lot_number']} is {$lot['status']} and cannot be changed."], 400);
+    }
+
+    $opStmt = $db->prepare("SELECT id, name, code, default_rate, estimated_minutes FROM operations WHERE id = ?");
+    $opStmt->execute([$operationId]);
+    $op = $opStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$op) {
+        json_response(['status' => 'error', 'message' => 'Operation not found'], 404);
+    }
+
+    $wStmt = $db->prepare("SELECT * FROM workers WHERE id = ?");
+    $wStmt->execute([$newWorkerId]);
+    $newWorker = $wStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$newWorker) {
+        json_response(['status' => 'error', 'message' => 'Selected worker not found'], 404);
+    }
+
+    $elStmt = $db->prepare("SELECT * FROM product_elements WHERE id = ? AND product_id = ?");
+    $elStmt->execute([$elementId, (int)$lot['product_id']]);
+    $pel = $elStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$pel) {
+        json_response(['status' => 'error', 'message' => 'Product element not found'], 404);
+    }
+
+    $loeStmt = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ?");
+    $loeStmt->execute([$lotId, $elementId]);
+    $loe = $loeStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$loe) {
+        json_response(['status' => 'error', 'message' => 'No saved pieces recorded for this element yet'], 404);
+    }
+
+    $oldWorkerId = (int)(($slot === 'op2') ? ($loe['operator2_id'] ?? 0) : ($loe['operator1_id'] ?? 0));
+    $pieces = (int)(($slot === 'op2') ? ($loe['operator2_pieces'] ?? 0) : ($loe['operator1_pieces'] ?? 0));
+    if ($pieces <= 0 && (int)($loe['palay_press_pieces'] ?? 0) > 0) {
+        $pieces = (int)$loe['palay_press_pieces'];
+    }
+
+    if ($oldWorkerId === $newWorkerId) {
+        json_response([
+            'status' => 'success',
+            'message' => 'Worker unchanged',
+            'transferred_amount' => 0.00,
+            'transferred_formatted' => format_currency(0.00)
+        ]);
+    }
+
+    // Determine monetary value for these element pieces
+    $mult = (float)($pel['quantity'] ?: $pel['multiplier'] ?: 1.0);
+    $ppp = (float)($pel['pieces_per_palla'] > 0 ? $pel['pieces_per_palla'] : 1.0);
+    $rpp = (float)$pel['rate_per_palla'];
+    $totalElemsCnt = max(1, (int)$db->query("SELECT COUNT(*) FROM product_elements WHERE product_id = " . (int)$lot['product_id'])->fetchColumn());
+
+    $elWage = 0.00;
+    if ($pieces > 0) {
+        if ($rpp > 0 && $ppp > 0) {
+            $elWage = round(($pieces / $ppp) * $rpp, 2);
+        } else {
+            $oldRate = 0.00;
+            if ($oldWorkerId > 0) {
+                $rQ = $db->prepare("SELECT rate FROM production_entries WHERE lot_id = ? AND operation_id = ? AND worker_id = ? AND rate > 0 ORDER BY id DESC LIMIT 1");
+                $rQ->execute([$lotId, $operationId, $oldWorkerId]);
+                $oldRate = (float)($rQ->fetchColumn() ?: 0);
+            }
+            $effRate = $oldRate > 0 ? $oldRate : ((float)($newWorker['default_rate'] ?? 0) > 0 ? (float)$newWorker['default_rate'] : (float)($op['default_rate'] ?? 0));
+            $elWage = round(($pieces / max(1.0, $mult)) * ($effRate / $totalElemsCnt), 2);
+        }
+    }
+
+    $shiftLabel = ($slot === 'op2') ? 'Night Shift' : ($lot['shift_type'] === 'Double Shift' ? 'Day Shift' : 'General');
+    $elName = $pel['element_name'];
+    $entryDate = $loe['entry_date'] ?: date('Y-m-d');
+
+    try {
+        ensure_palay_press_column($db);
+        $db->beginTransaction();
+
+        // 1. Update operator ID on lot_operator_element_entries
+        if ($slot === 'op2') {
+            $db->prepare("UPDATE lot_operator_element_entries SET operator2_id = ? WHERE id = ?")
+               ->execute([$newWorkerId, (int)$loe['id']]);
+        } else {
+            $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = ? WHERE id = ?")
+               ->execute([$newWorkerId, (int)$loe['id']]);
+        }
+
+        $transferred = 0.00;
+        if ($pieces > 0 && $elWage > 0) {
+            // 2. Deduct wage from previous worker's production_entries & worker_ledger on this lot/op
+            if ($oldWorkerId > 0) {
+                $oldEntStmt = $db->prepare("SELECT * FROM production_entries WHERE lot_id = ? AND operation_id = ? AND worker_id = ? AND labour_amount > 0 ORDER BY (notes LIKE ?) DESC, (shift = ?) DESC, id DESC");
+                $oldEntStmt->execute([$lotId, $operationId, $oldWorkerId, "%{$elName}%", $shiftLabel]);
+                $remainingToDeduct = $elWage;
+
+                foreach ($oldEntStmt->fetchAll(PDO::FETCH_ASSOC) as $oeRow) {
+                    if ($remainingToDeduct <= 0.001) break;
+                    $curLab = (float)$oeRow['labour_amount'];
+                    $ded = min($remainingToDeduct, $curLab);
+                    if ($ded <= 0) continue;
+
+                    $newOldLab = round($curLab - $ded, 2);
+                    $newOldNote = trim(($oeRow['notes'] ?? '') . " [Reassigned {$elName} -> {$newWorker['name']}]");
+                    $db->prepare("UPDATE production_entries SET labour_amount = ?, notes = ? WHERE id = ?")
+                       ->execute([$newOldLab, $newOldNote, (int)$oeRow['id']]);
+
+                    $wlQ = $db->prepare("SELECT id, description FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?");
+                    $wlQ->execute([(int)$oeRow['id']]);
+                    if ($wlR = $wlQ->fetch(PDO::FETCH_ASSOC)) {
+                        if ($newOldLab > 0) {
+                            $newDesc = trim($wlR['description'] . " [Reassigned {$elName} -> {$newWorker['name']}]");
+                            $db->prepare("UPDATE worker_ledger SET credit = ?, description = ? WHERE id = ?")
+                               ->execute([$newOldLab, $newDesc, (int)$wlR['id']]);
+                        } else {
+                            $db->prepare("DELETE FROM worker_ledger WHERE id = ?")->execute([(int)$wlR['id']]);
+                        }
+                    }
+
+                    $transferred += $ded;
+                    $remainingToDeduct = round($remainingToDeduct - $ded, 2);
+                }
+            }
+
+            if ($transferred <= 0 && $oldWorkerId <= 0) {
+                $transferred = $elWage;
+            }
+            $transferred = round($transferred, 2);
+
+            // 3. Credit wage to new worker's khata (reuse supplementary element entry or create one)
+            if ($transferred > 0) {
+                $newEntStmt = $db->prepare("SELECT * FROM production_entries WHERE lot_id = ? AND operation_id = ? AND worker_id = ? AND shift = ? AND good_qty = 0 ORDER BY id DESC LIMIT 1");
+                $newEntStmt->execute([$lotId, $operationId, $newWorkerId, $shiftLabel]);
+                $existNewEnt = $newEntStmt->fetch(PDO::FETCH_ASSOC);
+
+                if ($existNewEnt) {
+                    $newEntId = (int)$existNewEnt['id'];
+                    $updatedLab = round((float)$existNewEnt['labour_amount'] + $transferred, 2);
+                    $updatedNote = trim(($existNewEnt['notes'] ?? '') . ", {$elName} ({$pieces} pcs)");
+                    $db->prepare("UPDATE production_entries SET labour_amount = ?, notes = ? WHERE id = ?")
+                       ->execute([$updatedLab, $updatedNote, $newEntId]);
+
+                    $wlNStmt = $db->prepare("SELECT id, description FROM worker_ledger WHERE reference_type = 'PRODUCTION_ENTRY' AND reference_id = ?");
+                    $wlNStmt->execute([$newEntId]);
+                    if ($wlN = $wlNStmt->fetch(PDO::FETCH_ASSOC)) {
+                        $db->prepare("UPDATE worker_ledger SET credit = ?, description = ? WHERE id = ?")
+                           ->execute([$updatedLab, trim($wlN['description'] . ", {$elName} ({$pieces})"), (int)$wlN['id']]);
+                    } else {
+                        $lDesc = "Work on Lot #{$lot['lot_number']} - {$op['name']} ({$shiftLabel} Element: {$elName} {$pieces} pcs)";
+                        $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
+                                      VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, 0.00, ?, ?)")
+                           ->execute([$newWorkerId, $entryDate, $newEntId, $lotId, $operationId, $updatedLab, $lDesc, $_SESSION['user_id'] ?? null]);
+                    }
+                } else {
+                    $baseDoc = generate_doc_number('PE-', 'production_entries', 'entry_number');
+                    $entryNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', $baseDoc);
+                    $estMins = (float)($op['estimated_minutes'] ?? 0.00);
+                    $minRate = (float)($newWorker['rate_per_minute'] ?? 2.50);
+                    $effRate = ($rpp > 0 && $ppp > 0) ? round($rpp / $ppp, 2) : ((float)($newWorker['default_rate'] ?? 0) ?: (float)($op['default_rate'] ?? 0));
+                    $noteStr = "Element Reassignment: {$elName} ({$pieces} pcs)";
+
+                    $db->prepare("INSERT INTO production_entries
+                        (entry_number, entry_date, lot_id, operation_id, worker_id, shift, color_id, size_id,
+                         qty_received, good_qty, rejected_qty, rework_qty, rate, minutes_per_piece, worker_minute_rate,
+                         total_minutes, labour_amount, notes, created_by)
+                        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, 0, 0, ?, ?, ?, 0.00, ?, ?, ?)")
+                       ->execute([
+                           $entryNum, $entryDate, $lotId, $operationId, $newWorkerId, $shiftLabel,
+                           $lot['single_size_id'] ?: null,
+                           $effRate, $estMins, $minRate, $transferred, $noteStr, $_SESSION['user_id'] ?? null
+                       ]);
+                    $newEntId = (int)$db->lastInsertId();
+
+                    $lDesc = "Work on Lot #{$lot['lot_number']} - {$op['name']} ({$shiftLabel} Element: {$elName} {$pieces} pcs)";
+                    $db->prepare("INSERT INTO worker_ledger (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
+                                  VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, 0.00, ?, ?)")
+                       ->execute([$newWorkerId, $entryDate, $newEntId, $lotId, $operationId, $transferred, $lDesc, $_SESSION['user_id'] ?? null]);
+                }
+            }
+
+            if ($oldWorkerId > 0) {
+                recompute_fast_worker_balance($db, $oldWorkerId);
+            }
+            recompute_fast_worker_balance($db, $newWorkerId);
+        }
+
+        log_audit('REASSIGN_ELEMENT_WORKER', 'lot_operator_element_entries', (int)$loe['id'], [
+            'slot' => $slot,
+            'worker_id' => $oldWorkerId,
+            'element' => $elName
+        ], [
+            'slot' => $slot,
+            'worker_id' => $newWorkerId,
+            'transferred' => $transferred
+        ]);
+
+        $db->commit();
+
+        json_response([
+            'status' => 'success',
+            'message' => "{$elName} reassigned to {$newWorker['name']}" . ($transferred > 0 ? " (" . format_currency($transferred) . " credited to khata)" : ""),
+            'lot_id' => $lotId,
+            'element_id' => $elementId,
+            'slot' => $slot,
+            'old_worker_id' => $oldWorkerId,
+            'new_worker_id' => $newWorkerId,
+            'new_worker_name' => $newWorker['name'],
+            'transferred_amount' => $transferred,
+            'transferred_formatted' => format_currency($transferred),
+        ]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        json_response(['status' => 'error', 'message' => 'Failed to reassign element worker: ' . $e->getMessage()], 500);
+    }
+}
+
+// =============================================================================
+// FAST PRODUCTION DESK - CONFIRM READY STOCK & SHIFT TO SELECTED WAREHOUSE
+// =============================================================================
+if ($action === 'confirm_packing_ready_warehouse') {
+    $input = $_POST;
+    if (empty($input)) {
+        $raw = file_get_contents('php://input');
+        if (!empty($raw)) {
+            $input = json_decode($raw, true) ?: [];
+        }
+    }
+
+    $lotId = (int)($input['lot_id'] ?? 0);
+    $targetWhId = (int)($input['target_warehouse_id'] ?? 0);
+    $reqStatus = trim((string)($input['set_status'] ?? 'Ready Stock'));
+    $validStatuses = ['Ready Stock', 'Partially Packed', 'Production Completed', 'In Production'];
+    if (!in_array($reqStatus, $validStatuses, true)) {
+        $reqStatus = 'Ready Stock';
+    }
+
+    if ($lotId <= 0 || $targetWhId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select a valid lot and destination warehouse'], 400);
+    }
+
+    $lotStmt = $db->prepare("SELECT * FROM lots WHERE id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        json_response(['status' => 'error', 'message' => 'Lot not found'], 404);
+    }
+
+    $whStmt = $db->prepare("SELECT id, name FROM warehouses WHERE id = ?");
+    $whStmt->execute([$targetWhId]);
+    $targetWh = $whStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$targetWh) {
+        json_response(['status' => 'error', 'message' => 'Selected warehouse not found'], 404);
+    }
+
+    try {
+        $db->beginTransaction();
+
+        // Ensure packing inventory is synced before moving warehouse
+        sync_lot_packing_inventory($db, $lotId, $targetWhId, false, false);
+
+        // Shift any finished_goods_stock rows for this lot that are currently in a different warehouse
+        $stkRowsStmt = $db->prepare("SELECT * FROM finished_goods_stock WHERE lot_id = ? AND current_stock > 0 AND warehouse_id != ?");
+        $stkRowsStmt->execute([$lotId, $targetWhId]);
+        $toMoveRows = $stkRowsStmt->fetchAll(PDO::FETCH_ASSOC);
+        $movedTotal = 0;
+
+        $checkTargetStk = $db->prepare("SELECT id FROM finished_goods_stock
+                                        WHERE product_id = ? AND (design_id = ? OR (design_id IS NULL AND ? IS NULL))
+                                          AND color_id = ? AND size_id = ? AND lot_id = ? AND warehouse_id = ? LIMIT 1");
+        $insTargetStk = $db->prepare("INSERT INTO finished_goods_stock (product_id, design_id, color_id, size_id, lot_id, warehouse_id, current_stock, dispatched_stock, updated_at)
+                                      VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW())");
+        $updAddStk = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?");
+        $updZeroStk = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock - ?, updated_at = NOW() WHERE id = ?");
+        $insTrf = $db->prepare("INSERT INTO warehouse_transfers (transfer_number, transfer_date, from_warehouse_id, to_warehouse_id, lot_id, product_id, design_id, color_id, size_id, quantity, remarks, created_by)
+                                VALUES (?, CURDATE(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        $insTx = $db->prepare("INSERT INTO inventory_transactions (transaction_date, item_type, product_id, design_id, color_id, size_id, lot_id, warehouse_id, transaction_type, quantity_in, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by)
+                               VALUES (CURDATE(), 'Finished Goods', ?, ?, ?, ?, ?, ?, 'Transfer', ?, ?, 0.00, 'WAREHOUSE_TRANSFER', ?, ?, ?)");
+
+        foreach ($toMoveRows as $sr) {
+            $qty = (int)$sr['current_stock'];
+            $fromWhId = (int)$sr['warehouse_id'];
+            if ($qty <= 0) continue;
+
+            $updZeroStk->execute([$qty, (int)$sr['id']]);
+
+            $checkTargetStk->execute([
+                $sr['product_id'], $sr['design_id'], $sr['design_id'],
+                $sr['color_id'], $sr['size_id'], $lotId, $targetWhId
+            ]);
+            $targetId = $checkTargetStk->fetchColumn();
+            if ($targetId) {
+                $updAddStk->execute([$qty, $targetId]);
+            } else {
+                $insTargetStk->execute([
+                    $sr['product_id'], $sr['design_id'], $sr['color_id'],
+                    $sr['size_id'], $lotId, $targetWhId, $qty
+                ]);
+            }
+
+            $trfNum = ensure_unique_doc_number($db, 'warehouse_transfers', 'transfer_number', generate_doc_number('TRF-', 'warehouse_transfers', 'transfer_number'));
+            $insTrf->execute([
+                $trfNum, $fromWhId, $targetWhId, $lotId,
+                $sr['product_id'], $sr['design_id'], $sr['color_id'], $sr['size_id'],
+                $qty, "Shifted packed stock on Packing completion", $_SESSION['user_id'] ?? null
+            ]);
+            $trfId = (int)$db->lastInsertId();
+
+            $insTx->execute([$sr['product_id'], $sr['design_id'], $sr['color_id'], $sr['size_id'], $lotId, $fromWhId, 0, $qty, $trfId, "Moved out to {$targetWh['name']}", $_SESSION['user_id'] ?? null]);
+            $insTx->execute([$sr['product_id'], $sr['design_id'], $sr['color_id'], $sr['size_id'], $lotId, $targetWhId, $qty, 0, $trfId, "Received in {$targetWh['name']} from Packing", $_SESSION['user_id'] ?? null]);
+
+            $movedTotal += $qty;
+        }
+
+        // Align workflow packing_entries warehouse_id
+        $db->prepare("UPDATE packing_entries SET warehouse_id = ? WHERE lot_id = ? AND remarks LIKE 'Workflow Packing%'")
+           ->execute([$targetWhId, $lotId]);
+
+        $curStatus = (string)$lot['status'];
+        if ($reqStatus !== $curStatus && !in_array($curStatus, ['Dispatched', 'Closed', 'Cancelled'], true)) {
+            $db->prepare("UPDATE lots SET status = ? WHERE id = ?")->execute([$reqStatus, $lotId]);
+            $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, ?, ?, ?, ?)")
+               ->execute([
+                   $lotId, $curStatus, $reqStatus,
+                   "Confirmed Ready Stock & shifted to warehouse: {$targetWh['name']}",
+                   $_SESSION['user_id'] ?? null
+               ]);
+            $curStatus = $reqStatus;
+        }
+
+        $db->commit();
+
+        json_response([
+            'status' => 'success',
+            'message' => "Lot #{$lot['lot_number']} confirmed as {$curStatus} in {$targetWh['name']}" . ($movedTotal > 0 ? " ({$movedTotal} pcs transferred)" : ""),
+            'lot_id' => $lotId,
+            'lot_status' => $curStatus,
+            'warehouse_id' => $targetWhId,
+            'warehouse_name' => $targetWh['name'],
+            'moved_qty' => $movedTotal,
+        ]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        json_response(['status' => 'error', 'message' => 'Failed to shift warehouse stock: ' . $e->getMessage()], 500);
     }
 }
 

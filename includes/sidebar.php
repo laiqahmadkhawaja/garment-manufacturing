@@ -88,10 +88,6 @@ $activeNav = $activeNav ?? 'dashboard';
             <i class="bi bi-journal-text text-warning"></i>
             <span>Supplier Ledgers</span>
         </a>
-        <a href="<?= BASE_URL ?>modules/packing/index.php" class="nav-link <?= $activeNav === 'packing' ? 'active' : '' ?>">
-            <i class="bi bi-box-seam-fill text-info"></i>
-            <span>Finished Goods & Packing</span>
-        </a>
         <a href="<?= BASE_URL ?>modules/inventory/index.php" class="nav-link <?= $activeNav === 'finished_goods' ? 'active' : '' ?>">
             <i class="bi bi-tags-fill"></i>
             <span>Finished Goods Stock</span>

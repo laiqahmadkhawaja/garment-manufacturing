@@ -805,6 +805,121 @@ function get_lot_stage_sequence_allowance(int $lotId, int $operationId): array {
 }
 
 /**
+ * Ensure production_adjustments tracking table exists (idempotent).
+ */
+function ensure_production_adjustments_schema(PDO $db): void {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    $db->exec("CREATE TABLE IF NOT EXISTS `production_adjustments` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `lot_id` INT NOT NULL,
+        `source_entry_id` INT NULL,
+        `source_operation_id` INT NULL,
+        `target_entry_id` INT NOT NULL,
+        `target_operation_id` INT NOT NULL,
+        `worker_id` INT NOT NULL,
+        `original_qty` INT NOT NULL,
+        `adjusted_qty` INT NOT NULL,
+        `qty_diff` INT NOT NULL,
+        `original_labour` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjusted_labour` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `labour_diff` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `reason` VARCHAR(500) NOT NULL,
+        `created_by` INT NULL,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (`lot_id`) REFERENCES `lots`(`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+}
+
+/**
+ * Compute Fast Production Desk capacity allowing out-of-order entries when preceding
+ * stages haven't reported yet, while honoring any confirmed defective/shortage caps.
+ */
+function get_fast_desk_stage_cap(int $lotId, int $operationId): array {
+    $db = get_db();
+
+    $lotStmt = $db->prepare("SELECT total_pieces FROM lots WHERE id = ?");
+    $lotStmt->execute([$lotId]);
+    $totalPieces = (int)$lotStmt->fetchColumn();
+
+    $curStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) AS good_done, COALESCE(SUM(rejected_qty), 0) AS rej_done FROM production_entries WHERE lot_id = ? AND operation_id = ?");
+    $curStmt->execute([$lotId, $operationId]);
+    $curRow = $curStmt->fetch(PDO::FETCH_ASSOC);
+    $currentGood = (int)($curRow['good_done'] ?? 0);
+    $pendingBalance = max(0, $totalPieces - $currentGood);
+
+    $stepsStmt = $db->prepare("SELECT lws.operation_id, lws.sequence, o.name AS op_name
+                               FROM lot_workflow_steps lws
+                               JOIN operations o ON lws.operation_id = o.id
+                               WHERE lws.lot_id = ?
+                               ORDER BY lws.sequence ASC, lws.id ASC");
+    $stepsStmt->execute([$lotId]);
+    $steps = $stepsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $currSeq = null;
+    foreach ($steps as $s) {
+        if ((int)$s['operation_id'] === $operationId) {
+            $currSeq = (float)$s['sequence'];
+            break;
+        }
+    }
+
+    $runningCap = $totalPieces;
+    $predecessor = null;
+
+    if ($currSeq !== null) {
+        $stStatsStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) AS g, COALESCE(SUM(rejected_qty), 0) AS r FROM production_entries WHERE lot_id = ? AND operation_id = ?");
+        foreach ($steps as $s) {
+            if ((float)$s['sequence'] >= $currSeq) break;
+            $sOpId = (int)$s['operation_id'];
+            $stStatsStmt->execute([$lotId, $sOpId]);
+            $sr = $stStatsStmt->fetch(PDO::FETCH_ASSOC);
+            $sGood = (int)($sr['g'] ?? 0);
+            $sRej = (int)($sr['r'] ?? 0);
+
+            if ($sGood + $sRej >= $runningCap && ($sGood > 0 || $sRej > 0)) {
+                $runningCap = min($runningCap, $sGood);
+            } elseif ($sRej > 0) {
+                $runningCap = min($runningCap, max(0, $runningCap - $sRej));
+            }
+
+            $predecessor = [
+                'operation_id' => $sOpId,
+                'op_name' => $s['op_name'],
+                'sequence' => (float)$s['sequence'],
+                'good_done' => $sGood,
+                'rejected_done' => $sRej,
+            ];
+        }
+    }
+
+    $maxAvailable = max(0, min($pendingBalance, $runningCap - $currentGood));
+    $isBlocked = ($maxAvailable <= 0 && $pendingBalance > 0 && $runningCap < $totalPieces && $currentGood >= $runningCap);
+
+    if (!$predecessor) {
+        $suggestedQty = $maxAvailable;
+    } elseif ($predecessor['good_done'] > $currentGood) {
+        $suggestedQty = min($maxAvailable, $predecessor['good_done'] - $currentGood);
+    } else {
+        $suggestedQty = 0;
+    }
+
+    return [
+        'lot_id' => $lotId,
+        'operation_id' => $operationId,
+        'total_pieces' => $totalPieces,
+        'current_good' => $currentGood,
+        'pending_balance' => $pendingBalance,
+        'effective_cap' => $runningCap,
+        'predecessor' => $predecessor,
+        'max_available' => $maxAvailable,
+        'is_blocked' => $isBlocked,
+        'suggested_qty' => $suggestedQty,
+    ];
+}
+
+/**
  * Calculate allowable pieces per variant and per color for a given workflow stage on a lot.
  * Strictly guarantees that if a color had rejections in a preceding stage (e.g., 1 piece of 1192 rejected in Stitching),
  * subsequent stages automatically restrict that exact color to the passed good quantity (e.g., 49 instead of 50),
@@ -1152,5 +1267,228 @@ function get_customer_ledger_last_balance(PDO $db, int $customerId): float {
            ->execute([$customerId, $debit, $credit, $openBal, $_SESSION['user_id'] ?? null]);
     }
     return $openBal;
+}
+
+/**
+ * Determine whether an operation row represents a Packing stage (covers OP-P, OP-PC, OP-PACK,
+ * operations named *Pack*, and operations inside a Packing department).
+ */
+function is_packing_operation(?array $opRow): bool {
+    if (!$opRow) return false;
+    $code = strtoupper(trim((string)($opRow['op_code'] ?? $opRow['code'] ?? '')));
+    $name = trim((string)($opRow['op_name'] ?? $opRow['operation_name'] ?? $opRow['name'] ?? ''));
+    $dept = trim((string)($opRow['dept_name'] ?? $opRow['department_name'] ?? $opRow['dept'] ?? ''));
+    if (in_array($code, ['OP-PACK', 'OP-P', 'OP-PC'], true)) return true;
+    if ($name !== '' && stripos($name, 'Pack') !== false) return true;
+    if ($dept !== '' && stripos($dept, 'Pack') !== false) return true;
+    return false;
+}
+
+/**
+ * Synchronize Packing workflow production_entries -> packing_entries, finished_goods_stock,
+ * inventory_transactions, and lot status ('Partially Packed' / 'Ready Stock').
+ */
+function sync_lot_packing_inventory(PDO $db, int $lotId, ?int $preferredWhId = null, bool $updateLotStatus = true, bool $allowShrink = false, ?string $entryDate = null): array {
+    $lotStmt = $db->prepare("SELECT id, lot_number, product_id, design_id, total_pieces, single_size_id, status FROM lots WHERE id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        return ['total_packed' => 0, 'total_pieces' => 0, 'new_status' => '', 'warehouse_id' => 0, 'warehouse_name' => '', 'deposited' => 0];
+    }
+
+    $lotTotal = (int)$lot['total_pieces'];
+    $curStatus = (string)$lot['status'];
+    $whId = ($preferredWhId && $preferredWhId > 0) ? $preferredWhId : get_default_warehouse_id('finished');
+    if ($whId <= 0) {
+        $whId = (int)$db->query("SELECT id FROM warehouses WHERE is_active = 1 ORDER BY id ASC LIMIT 1")->fetchColumn();
+    }
+    $whName = '';
+    if ($whId > 0) {
+        $whQ = $db->prepare("SELECT name FROM warehouses WHERE id = ?");
+        $whQ->execute([$whId]);
+        $whName = (string)($whQ->fetchColumn() ?: '');
+    }
+
+    // Total good pieces recorded across Packing operation(s) in production_entries
+    $opSumsStmt = $db->prepare("SELECT pe.operation_id, COALESCE(SUM(pe.good_qty), 0) AS qty
+                                FROM production_entries pe
+                                JOIN operations o ON pe.operation_id = o.id
+                                LEFT JOIN departments dep ON o.department_id = dep.id
+                                WHERE pe.lot_id = ?
+                                  AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%')
+                                GROUP BY pe.operation_id");
+    $opSumsStmt->execute([$lotId]);
+    $opSums = $opSumsStmt->fetchAll(PDO::FETCH_ASSOC);
+    $prodPackTotal = 0;
+    foreach ($opSums as $os) {
+        $prodPackTotal = max($prodPackTotal, (int)$os['qty']);
+    }
+    if ($lotTotal > 0) {
+        $prodPackTotal = min($lotTotal, $prodPackTotal);
+    }
+
+    // Latest packing production entry metadata
+    $metaStmt = $db->prepare("SELECT pe.worker_id, pe.rate, pe.entry_date
+                              FROM production_entries pe
+                              JOIN operations o ON pe.operation_id = o.id
+                              LEFT JOIN departments dep ON o.department_id = dep.id
+                              WHERE pe.lot_id = ?
+                                AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%')
+                              ORDER BY pe.id DESC LIMIT 1");
+    $metaStmt->execute([$lotId]);
+    $metaRow = $metaStmt->fetch(PDO::FETCH_ASSOC);
+    $pkWorkerId = !empty($metaRow['worker_id']) ? (int)$metaRow['worker_id'] : null;
+    $pkRate = (float)($metaRow['rate'] ?? 0.00);
+    $pkDate = $entryDate ?: (!empty($metaRow['entry_date']) ? $metaRow['entry_date'] : date('Y-m-d'));
+
+    $pkTotal = (int)$db->query("SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $deposited = 0;
+
+    if ($prodPackTotal > $pkTotal && $whId > 0) {
+        $delta = $prodPackTotal - $pkTotal;
+        $deposited = $delta;
+
+        // Fetch lot color+size variants & existing packed breakdown
+        $varStmt = $db->prepare("SELECT color_id, size_id, quantity FROM lot_variants WHERE lot_id = ? ORDER BY id ASC");
+        $varStmt->execute([$lotId]);
+        $variants = $varStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $alreadyVarStmt = $db->prepare("SELECT color_id, size_id, COALESCE(SUM(packed_qty), 0) AS qty FROM packing_entries WHERE lot_id = ? GROUP BY color_id, size_id");
+        $alreadyVarStmt->execute([$lotId]);
+        $alreadyVarMap = [];
+        foreach ($alreadyVarStmt->fetchAll(PDO::FETCH_ASSOC) as $av) {
+            $alreadyVarMap[$av['color_id'] . '_' . $av['size_id']] = (int)$av['qty'];
+        }
+
+        $allocations = [];
+        $remaining = $delta;
+        if (!empty($variants)) {
+            foreach ($variants as $v) {
+                if ($remaining <= 0) break;
+                $cId = (int)$v['color_id'];
+                $sId = (int)$v['size_id'];
+                $key = $cId . '_' . $sId;
+                $availCap = max(0, (int)$v['quantity'] - ($alreadyVarMap[$key] ?? 0));
+                if ($availCap > 0) {
+                    $take = min($remaining, $availCap);
+                    $allocations[] = ['color_id' => $cId, 'size_id' => $sId, 'qty' => $take];
+                    $remaining -= $take;
+                }
+            }
+            if ($remaining > 0) {
+                $allocations[] = ['color_id' => (int)$variants[0]['color_id'], 'size_id' => (int)$variants[0]['size_id'], 'qty' => $remaining];
+                $remaining = 0;
+            }
+        } else {
+            $defColorId = (int)($db->query("SELECT id FROM colors ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
+            $defSizeId = !empty($lot['single_size_id']) ? (int)$lot['single_size_id'] : (int)($db->query("SELECT id FROM sizes ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
+            $allocations[] = ['color_id' => $defColorId, 'size_id' => $defSizeId, 'qty' => $remaining];
+        }
+
+        $insPk = $db->prepare("INSERT INTO packing_entries
+            (packing_number, packing_date, lot_id, product_id, design_id, color_id, size_id, packed_qty, packing_worker_id, packing_rate, labour_amount, package_type, package_no, remarks, warehouse_id, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, 'Master Set', ?, 'Workflow Packing Operation', ?, ?)");
+        $stkCheck = $db->prepare("SELECT id FROM finished_goods_stock
+                                  WHERE product_id = ? AND (design_id = ? OR (design_id IS NULL AND ? IS NULL))
+                                    AND color_id = ? AND size_id = ? AND lot_id = ? AND warehouse_id = ? LIMIT 1");
+        $insStk = $db->prepare("INSERT INTO finished_goods_stock (product_id, design_id, color_id, size_id, lot_id, warehouse_id, current_stock, dispatched_stock, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW())");
+        $updStk = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?");
+        $insTx = $db->prepare("INSERT INTO inventory_transactions
+            (transaction_date, item_type, product_id, design_id, color_id, size_id, lot_id, warehouse_id, transaction_type, quantity_in, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by)
+            VALUES (?, 'Finished Goods', ?, ?, ?, ?, ?, ?, 'Packing', ?, 0.00, 0.00, 'WORKFLOW_PACKING', ?, 'Auto-packed into Finished Goods via Packing Operation', ?)");
+
+        foreach ($allocations as $al) {
+            if ($al['qty'] <= 0) continue;
+            $packNum = ensure_unique_doc_number($db, 'packing_entries', 'packing_number', generate_doc_number('PKG-', 'packing_entries', 'packing_number'));
+            $pkgNo = 'SET-LOT' . $lotId . '-' . $al['color_id'] . '-' . $al['size_id'];
+            $insPk->execute([
+                $packNum, $pkDate, $lotId, $lot['product_id'], $lot['design_id'],
+                $al['color_id'], $al['size_id'], $al['qty'],
+                $pkWorkerId, $pkRate, $pkgNo, $whId, $_SESSION['user_id'] ?? null
+            ]);
+            $packingId = (int)$db->lastInsertId();
+
+            $stkCheck->execute([$lot['product_id'], $lot['design_id'], $lot['design_id'], $al['color_id'], $al['size_id'], $lotId, $whId]);
+            $stkId = $stkCheck->fetchColumn();
+            if ($stkId) {
+                $updStk->execute([$al['qty'], $stkId]);
+            } else {
+                $insStk->execute([$lot['product_id'], $lot['design_id'], $al['color_id'], $al['size_id'], $lotId, $whId, $al['qty']]);
+            }
+
+            $insTx->execute([
+                $pkDate, $lot['product_id'], $lot['design_id'], $al['color_id'], $al['size_id'],
+                $lotId, $whId, $al['qty'], $packingId, $_SESSION['user_id'] ?? null
+            ]);
+        }
+    } elseif ($allowShrink && $prodPackTotal < $pkTotal) {
+        $excess = $pkTotal - $prodPackTotal;
+        $wfRowsStmt = $db->prepare("SELECT * FROM packing_entries WHERE lot_id = ? AND remarks LIKE 'Workflow Packing%' ORDER BY id DESC");
+        $wfRowsStmt->execute([$lotId]);
+        foreach ($wfRowsStmt->fetchAll(PDO::FETCH_ASSOC) as $pRow) {
+            if ($excess <= 0) break;
+            $rowQty = (int)$pRow['packed_qty'];
+            $cut = min($excess, $rowQty);
+            if ($cut <= 0) continue;
+
+            if ($cut >= $rowQty) {
+                $db->prepare("DELETE FROM packing_entries WHERE id = ?")->execute([(int)$pRow['id']]);
+            } else {
+                $db->prepare("UPDATE packing_entries SET packed_qty = packed_qty - ? WHERE id = ?")->execute([$cut, (int)$pRow['id']]);
+            }
+
+            // Deduct from finished_goods_stock cleanly (preferring row's warehouse first)
+            $fgRowsStmt = $db->prepare("SELECT id, warehouse_id, current_stock FROM finished_goods_stock WHERE lot_id = ? AND color_id = ? AND size_id = ? AND current_stock > 0 ORDER BY (warehouse_id = ?) DESC, id DESC");
+            $fgRowsStmt->execute([$lotId, (int)$pRow['color_id'], (int)$pRow['size_id'], (int)$pRow['warehouse_id']]);
+            $remCut = $cut;
+            foreach ($fgRowsStmt->fetchAll(PDO::FETCH_ASSOC) as $fgR) {
+                if ($remCut <= 0) break;
+                $take = min($remCut, (int)$fgR['current_stock']);
+                if ($take <= 0) continue;
+                $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock - ?, updated_at = NOW() WHERE id = ?")->execute([$take, (int)$fgR['id']]);
+                $db->prepare("INSERT INTO inventory_transactions
+                    (transaction_date, item_type, product_id, design_id, color_id, size_id, lot_id, warehouse_id, transaction_type, quantity_in, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by)
+                    VALUES (?, 'Finished Goods', ?, ?, ?, ?, ?, ?, 'Adjustment', 0, ?, 0.00, 'WORKFLOW_PACKING_REVERSAL', ?, 'Packing entry reduced/deleted via Fast Desk', ?)")
+                   ->execute([$pkDate, $lot['product_id'], $lot['design_id'], (int)$pRow['color_id'], (int)$pRow['size_id'], $lotId, (int)$fgR['warehouse_id'], $take, (int)$pRow['id'], $_SESSION['user_id'] ?? null]);
+                $remCut -= $take;
+            }
+            $excess -= $cut;
+        }
+    }
+
+    $finalPacked = (int)$db->query("SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $newStatus = $curStatus;
+
+    if ($updateLotStatus && !in_array($curStatus, ['Partially Dispatched', 'Dispatched', 'Closed', 'Cancelled'], true)) {
+        if ($finalPacked >= $lotTotal && $lotTotal > 0) {
+            $newStatus = 'Ready Stock';
+        } elseif ($finalPacked > 0) {
+            $newStatus = 'Partially Packed';
+        } elseif (in_array($curStatus, ['Partially Packed', 'Ready Stock'], true)) {
+            $newStatus = 'In Production';
+        }
+
+        if ($newStatus !== $curStatus) {
+            $db->prepare("UPDATE lots SET status = ? WHERE id = ?")->execute([$newStatus, $lotId]);
+            $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, ?, ?, ?, ?)")
+               ->execute([
+                   $lotId,
+                   $curStatus,
+                   $newStatus,
+                   "Auto status updated from workflow Packing operation ({$finalPacked}/{$lotTotal} pcs)",
+                   $_SESSION['user_id'] ?? null
+               ]);
+        }
+    }
+
+    return [
+        'total_packed' => $finalPacked,
+        'total_pieces' => $lotTotal,
+        'new_status' => $newStatus,
+        'warehouse_id' => $whId,
+        'warehouse_name' => $whName,
+        'deposited' => $deposited,
+    ];
 }
 
