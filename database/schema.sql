@@ -1061,6 +1061,14 @@ CREATE TABLE `warehouse_transfers` (
     INDEX `idx_wt_lot` (`lot_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+DROP TABLE IF EXISTS `system_migrations`;
+CREATE TABLE `system_migrations` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `migration_name` VARCHAR(150) NOT NULL UNIQUE,
+    `description` VARCHAR(500) NULL,
+    `applied_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 SET FOREIGN_KEY_CHECKS = 1;
 
 -- --------------------------------------------------------

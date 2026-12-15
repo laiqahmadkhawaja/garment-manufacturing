@@ -421,6 +421,49 @@ try {
     add_log('Doc Sequence Health', 'FAILED', $e->getMessage(), 'danger');
 }
 
+// =========================================================================
+// MIGRATION 9: TRACKED ONE-TIME MIGRATIONS (system_migrations)
+// Each file in database/migrations/*.php executes ONCE and is locked by name
+// so destructive/data migrations never run again on future updates.
+// =========================================================================
+try {
+    $db->exec("CREATE TABLE IF NOT EXISTS `system_migrations` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `migration_name` VARCHAR(150) NOT NULL UNIQUE,
+        `description` VARCHAR(500) NULL,
+        `applied_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    $migDir = __DIR__ . '/database/migrations';
+    $migFiles = is_dir($migDir) ? (glob($migDir . '/*.php') ?: []) : [];
+    sort($migFiles, SORT_STRING);
+
+    $chkMigStmt = $db->prepare("SELECT applied_at FROM system_migrations WHERE migration_name = ? LIMIT 1");
+    $insMigStmt = $db->prepare("INSERT INTO system_migrations (migration_name, description) VALUES (?, ?)");
+
+    foreach ($migFiles as $migPath) {
+        $migName = basename($migPath);
+        $chkMigStmt->execute([$migName]);
+        $appliedAt = $chkMigStmt->fetchColumn();
+
+        if ($appliedAt !== false) {
+            add_log("Migration: $migName", 'SKIPPED', "Already applied on $appliedAt (one-time lock active).", 'warning');
+            continue;
+        }
+
+        try {
+            $summary = include $migPath;
+            $desc = is_string($summary) ? $summary : 'Executed one-time migration';
+            $insMigStmt->execute([$migName, $desc]);
+            add_log("Migration: $migName", 'APPLIED', $desc, 'success');
+        } catch (Throwable $me) {
+            add_log("Migration: $migName", 'FAILED', $me->getMessage(), 'danger');
+        }
+    }
+} catch (Exception $e) {
+    add_log('One-Time Migrations Runner', 'FAILED', $e->getMessage(), 'danger');
+}
+
 $elapsed = round((microtime(true) - $startTime) * 1000, 2);
 
 // If embedded inside System Updater, return structured results cleanly

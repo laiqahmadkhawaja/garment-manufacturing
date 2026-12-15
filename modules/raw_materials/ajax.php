@@ -69,3 +69,106 @@ if ($action === 'get_lot_issued_materials') {
         'materials' => $materials
     ]);
 }
+
+if ($action === 'save_supplier' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $input = $_POST;
+    if (empty($input)) {
+        $raw = file_get_contents('php://input');
+        if (!empty($raw)) {
+            $input = json_decode($raw, true) ?: [];
+        }
+    }
+
+    $supplierId = (int)($input['supplier_id'] ?? 0);
+    $name = trim((string)($input['name'] ?? ''));
+    $code = strtoupper(trim((string)($input['code'] ?? '')));
+    $contactPerson = trim((string)($input['contact_person'] ?? ''));
+    $phone = trim((string)($input['phone'] ?? ''));
+    $email = trim((string)($input['email'] ?? ''));
+    $address = trim((string)($input['address'] ?? ''));
+    $openingBalance = round((float)($input['opening_balance'] ?? 0.00), 2);
+    $notes = trim((string)($input['notes'] ?? ''));
+
+    if ($name === '') {
+        json_response(['status' => 'error', 'message' => 'Please enter Supplier / Mill Name.'], 400);
+    }
+
+    // Prevent duplicate supplier name
+    $dupName = $db->prepare("SELECT id, name FROM suppliers WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ? LIMIT 1");
+    $dupName->execute([$name, $supplierId]);
+    if ($dupName->fetch()) {
+        json_response(['status' => 'error', 'message' => "A supplier named '{$name}' already exists."], 400);
+    }
+
+    if ($code === '') {
+        $baseCode = generate_doc_number('SUP-', 'suppliers', 'code');
+        $code = ensure_unique_doc_number($db, 'suppliers', 'code', $baseCode);
+    } else {
+        $dupCode = $db->prepare("SELECT id FROM suppliers WHERE UPPER(TRIM(code)) = UPPER(?) AND id != ? LIMIT 1");
+        $dupCode->execute([$code, $supplierId]);
+        if ($dupCode->fetch()) {
+            json_response(['status' => 'error', 'message' => "Supplier code '{$code}' is already in use."], 400);
+        }
+    }
+
+    try {
+        if ($supplierId > 0) {
+            $oldStmt = $db->prepare("SELECT * FROM suppliers WHERE id = ?");
+            $oldStmt->execute([$supplierId]);
+            $oldRow = $oldStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$oldRow) {
+                json_response(['status' => 'error', 'message' => 'Supplier not found.'], 404);
+            }
+
+            $db->prepare("UPDATE suppliers SET code = ?, name = ?, contact_person = ?, phone = ?, email = ?, address = ?, opening_balance = ?, notes = ? WHERE id = ?")
+               ->execute([
+                   $code,
+                   $name,
+                   $contactPerson ?: null,
+                   $phone ?: null,
+                   $email ?: null,
+                   $address ?: null,
+                   $openingBalance,
+                   $notes ?: null,
+                   $supplierId
+               ]);
+            log_audit('UPDATE_SUPPLIER', 'suppliers', $supplierId, $oldRow, ['code' => $code, 'name' => $name]);
+            $msg = "Supplier '{$name}' ({$code}) updated successfully!";
+        } else {
+            $db->prepare("INSERT INTO suppliers (code, name, contact_person, phone, email, address, opening_balance, notes, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)")
+               ->execute([
+                   $code,
+                   $name,
+                   $contactPerson ?: null,
+                   $phone ?: null,
+                   $email ?: null,
+                   $address ?: null,
+                   $openingBalance,
+                   $notes ?: null
+               ]);
+            $supplierId = (int)$db->lastInsertId();
+            log_audit('CREATE_SUPPLIER', 'suppliers', $supplierId, null, ['code' => $code, 'name' => $name, 'opening_balance' => $openingBalance]);
+            $msg = "Supplier '{$name}' ({$code}) added successfully!";
+        }
+
+        json_response([
+            'status' => 'success',
+            'message' => $msg,
+            'supplier' => [
+                'id' => $supplierId,
+                'code' => $code,
+                'name' => $name,
+                'contact_person' => $contactPerson,
+                'phone' => $phone,
+                'email' => $email,
+                'address' => $address,
+                'opening_balance' => $openingBalance,
+                'notes' => $notes,
+            ]
+        ]);
+    } catch (Throwable $e) {
+        json_response(['status' => 'error', 'message' => 'Failed to save supplier: ' . $e->getMessage()], 500);
+    }
+}
+
+json_response(['status' => 'error', 'message' => 'Unknown action'], 400);

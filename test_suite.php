@@ -1836,6 +1836,29 @@ $db->exec("DELETE FROM lots WHERE id = $lotId47");
 assert_test("47. Fast Desk Packing -> Ready Stock, Finished Goods & Warehouse Shift", ($partialPack47Ok && $fullPack47Ok && $shiftWhOk && $shrinkOk47),
     "OP-P Packing entry synced 60->100 pcs across lot_variants into finished_goods_stock (0 double-counted labour), transitioned Partially Packed -> Ready Stock, shifted 100 pcs to WH-MAIN, and reversed stock cleanly on delete");
 
+// ------------------------------------------------------------------------
+// Scenario 48: One-Time Migration Lock (`system_migrations` skips reset once applied)
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 48: ONE-TIME MIGRATION LOCK (system_migrations) ---\n";
+
+$lotsBefore48 = (int)$db->query("SELECT COUNT(*) FROM lots")->fetchColumn();
+$MIGRATE_EMBEDDED = true;
+$migRet48 = include __DIR__ . '/migrate.php';
+$lotsAfter48 = (int)$db->query("SELECT COUNT(*) FROM lots")->fetchColumn();
+
+$hasMigTbl48 = (bool)$db->query("SHOW TABLES LIKE 'system_migrations'")->fetchColumn();
+$migRecorded48 = (int)$db->query("SELECT COUNT(*) FROM system_migrations WHERE migration_name = '2026_12_16_reset_all_lots_and_entries.php'")->fetchColumn();
+$migSkipped48 = false;
+foreach (($migRet48['results'] ?? []) as $mr) {
+    if (($mr['title'] ?? '') === 'Migration: 2026_12_16_reset_all_lots_and_entries.php' && ($mr['status'] ?? '') === 'SKIPPED') {
+        $migSkipped48 = true;
+        break;
+    }
+}
+
+assert_test("48. One-Time Migration Lock (system_migrations preserves active lots)", ($hasMigTbl48 && $migRecorded48 === 1 && $migSkipped48 && $lotsBefore48 > 0 && $lotsAfter48 === $lotsBefore48),
+    "system_migrations recorded 2026_12_16_reset_all_lots_and_entries.php; re-running migrate.php logged SKIPPED and preserved all {$lotsAfter48} active lots");
+
 echo "\n========================================================================\n";
 echo "TEST SUITE SUMMARY: $passCount PASSED, $failCount FAILED\n";
 echo "========================================================================\n";

@@ -327,12 +327,17 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
                         <div class="col-12 col-md-4">
                             <label class="form-label">Supplier / Mill *</label>
-                            <select name="supplier_id" class="form-select" required>
-                                <option value="">-- Choose Supplier --</option>
-                                <?php foreach ($suppliers as $s): ?>
-                                    <option value="<?= $s['id'] ?>"><?= clean($s['name']) ?></option>
-                                <?php endforeach; ?>
-                            </select>
+                            <div class="input-group">
+                                <select name="supplier_id" id="purSupplierId" class="form-select" required>
+                                    <option value="">-- Choose Supplier --</option>
+                                    <?php foreach ($suppliers as $s): ?>
+                                        <option value="<?= $s['id'] ?>"><?= clean($s['name']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <button type="button" class="btn btn-outline-success fw-semibold" id="btnQuickAddSupplier" title="Add New Supplier">
+                                    <i class="bi bi-person-plus-fill"></i> New
+                                </button>
+                            </div>
                         </div>
                         <div class="col-12 col-md-5">
                             <label class="form-label">Supplier Bill / Invoice #</label>
@@ -633,6 +638,58 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         </div>
 
+        <!-- QUICK ADD SUPPLIER MODAL -->
+        <div class="modal fade" id="quickSupplierModal" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content border-0 shadow-lg rounded-4">
+                    <form id="quickSupplierForm">
+                        <input type="hidden" name="action" value="save_supplier">
+                        <div class="modal-header bg-light">
+                            <h6 class="modal-title fw-bold text-dark">
+                                <i class="bi bi-person-plus-fill text-success me-1"></i> Quick Add Supplier
+                            </h6>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body p-4">
+                            <div id="quickSupplierAlert"></div>
+                            <div class="row g-3">
+                                <div class="col-12 col-sm-8">
+                                    <label class="form-label fw-semibold">Supplier / Mill Name *</label>
+                                    <input type="text" name="name" id="qsup_name" class="form-control fw-semibold" placeholder="e.g. Al-Madina Yarn Mills" required>
+                                </div>
+                                <div class="col-12 col-sm-4">
+                                    <label class="form-label fw-semibold">Code</label>
+                                    <input type="text" name="code" class="form-control font-monospace" placeholder="Auto (SUP-...)">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Contact Person</label>
+                                    <input type="text" name="contact_person" class="form-control" placeholder="Optional">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Phone</label>
+                                    <input type="text" name="phone" class="form-control" placeholder="0300-1234567">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Opening Balance (Rs.)</label>
+                                    <input type="number" step="0.01" name="opening_balance" class="form-control text-end fw-semibold" value="0.00">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Address</label>
+                                    <input type="text" name="address" class="form-control" placeholder="Market / City">
+                                </div>
+                            </div>
+                        </div>
+                        <div class="modal-footer bg-light">
+                            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                            <button type="submit" class="btn btn-success fw-bold px-4" id="btnSaveQuickSupplier">
+                                <i class="bi bi-check-lg me-1"></i> Save &amp; Select
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+
     </div>
 
 <script>
@@ -779,6 +836,55 @@ document.addEventListener('DOMContentLoaded', function() {
     handleMaterialChange();
     updateColorPreview();
     syncPaymentFields();
+
+    // Quick Add Supplier handler
+    const btnQuickSup = document.getElementById('btnQuickAddSupplier');
+    const qSupModalEl = document.getElementById('quickSupplierModal');
+    const qSupForm = document.getElementById('quickSupplierForm');
+    const qSupAlert = document.getElementById('quickSupplierAlert');
+    const purSupSel = document.getElementById('purSupplierId');
+
+    if (btnQuickSup && qSupModalEl) {
+        btnQuickSup.addEventListener('click', () => {
+            if (qSupAlert) qSupAlert.innerHTML = '';
+            if (qSupForm) qSupForm.reset();
+            bootstrap.Modal.getOrCreateInstance(qSupModalEl).show();
+            setTimeout(() => document.getElementById('qsup_name')?.focus(), 200);
+        });
+    }
+
+    if (qSupForm) {
+        qSupForm.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            if (qSupAlert) qSupAlert.innerHTML = '';
+            const btn = document.getElementById('btnSaveQuickSupplier');
+            const orig = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Saving...';
+            try {
+                const fd = new FormData(qSupForm);
+                const resp = await fetch('<?= BASE_URL ?>modules/raw_materials/ajax.php', { method: 'POST', body: fd });
+                const res = await resp.json();
+                if (res.status === 'success' && res.supplier) {
+                    if (purSupSel) {
+                        const opt = document.createElement('option');
+                        opt.value = res.supplier.id;
+                        opt.textContent = res.supplier.name;
+                        opt.selected = true;
+                        purSupSel.appendChild(opt);
+                    }
+                    bootstrap.Modal.getOrCreateInstance(qSupModalEl).hide();
+                } else {
+                    if (qSupAlert) qSupAlert.innerHTML = `<div class="alert alert-danger py-2 small mb-2">${res.message || 'Error saving supplier'}</div>`;
+                }
+            } catch (err) {
+                if (qSupAlert) qSupAlert.innerHTML = `<div class="alert alert-danger py-2 small mb-2">Connection error: ${err.message}</div>`;
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = orig;
+            }
+        });
+    }
 });
 </script>
 

@@ -157,6 +157,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <p class="text-muted small mb-0">Track raw material purchases, direct disbursements, outstanding payables & complete statements</p>
             </div>
             <div class="d-flex align-items-center gap-2">
+                <button type="button" class="btn btn-success btn-sm fw-semibold shadow-sm" id="btnOpenAddSupplier">
+                    <i class="bi bi-person-plus-fill me-1"></i> Add Supplier
+                </button>
                 <?php if ($selectedSupplier): ?>
                     <button type="button" class="btn btn-primary btn-sm fw-semibold shadow-sm" data-bs-toggle="modal" data-bs-target="#disbursePaymentModal">
                         <i class="bi bi-cash-stack me-1"></i> Disburse Payment
@@ -185,7 +188,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <span class="badge bg-light text-primary border font-monospace mb-1"><?= clean($selectedSupplier['code']) ?></span>
                                 <h5 class="fw-bold text-dark mb-0"><?= clean($selectedSupplier['name']) ?></h5>
                             </div>
-                            <span class="badge bg-success-subtle text-success">Active Supplier</span>
+                            <div class="d-flex align-items-center gap-1">
+                                <button type="button" class="btn btn-outline-primary btn-xs py-0 px-2 btn-edit-supplier"
+                                        data-supplier='<?= htmlspecialchars(json_encode($selectedSupplier, JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>'>
+                                    <i class="bi bi-pencil"></i> Edit
+                                </button>
+                                <span class="badge bg-success-subtle text-success">Active Supplier</span>
+                            </div>
                         </div>
                         <div class="small text-muted mb-2">
                             <div><i class="bi bi-telephone me-1"></i> <?= clean($selectedSupplier['phone'] ?: 'No phone') ?></div>
@@ -461,9 +470,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 <?= format_currency((float)$s['current_balance']) ?>
                                             </td>
                                             <td class="text-center">
-                                                <a href="<?= BASE_URL ?>modules/raw_materials/supplier_ledger.php?id=<?= $s['id'] ?>" class="btn btn-outline-primary btn-sm py-1 px-3">
-                                                    <i class="bi bi-journal-text me-1"></i> View Ledger
-                                                </a>
+                                                <div class="d-inline-flex gap-1">
+                                                    <a href="<?= BASE_URL ?>modules/raw_materials/supplier_ledger.php?id=<?= $s['id'] ?>" class="btn btn-outline-primary btn-sm py-1 px-2">
+                                                        <i class="bi bi-journal-text me-1"></i> Ledger
+                                                    </a>
+                                                    <button type="button" class="btn btn-outline-secondary btn-sm py-1 px-2 btn-edit-supplier"
+                                                            data-supplier='<?= htmlspecialchars(json_encode($s, JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>'
+                                                            title="Edit Supplier Details">
+                                                        <i class="bi bi-pencil"></i>
+                                                    </button>
+                                                </div>
                                             </td>
                                         </tr>
                                     <?php endforeach; ?>
@@ -475,6 +491,138 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         <?php endif; ?>
 
+        <!-- ADD / EDIT SUPPLIER MODAL -->
+        <div class="modal fade" id="supplierModal" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content border-0 shadow-lg rounded-4">
+                    <form id="supplierForm">
+                        <input type="hidden" name="action" value="save_supplier">
+                        <input type="hidden" name="supplier_id" id="sup_id" value="0">
+                        <div class="modal-header bg-light">
+                            <h6 class="modal-title fw-bold text-dark" id="supplierModalTitle">
+                                <i class="bi bi-person-plus-fill text-success me-1"></i> Add New Supplier
+                            </h6>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body p-4">
+                            <div id="supplierModalAlert"></div>
+                            <div class="row g-3">
+                                <div class="col-12 col-sm-8">
+                                    <label class="form-label fw-semibold">Supplier / Mill Name *</label>
+                                    <input type="text" name="name" id="sup_name" class="form-control fw-semibold" placeholder="e.g. Al-Madina Yarn Mills" required>
+                                </div>
+                                <div class="col-12 col-sm-4">
+                                    <label class="form-label fw-semibold">Code</label>
+                                    <input type="text" name="code" id="sup_code" class="form-control font-monospace" placeholder="Auto (SUP-...)">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Contact Person</label>
+                                    <input type="text" name="contact_person" id="sup_contact" class="form-control" placeholder="e.g. Haji Rashid">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Phone Number</label>
+                                    <input type="text" name="phone" id="sup_phone" class="form-control" placeholder="e.g. 0300-1234567">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Email</label>
+                                    <input type="email" name="email" id="sup_email" class="form-control" placeholder="Optional email">
+                                </div>
+                                <div class="col-12 col-sm-6">
+                                    <label class="form-label fw-semibold">Opening Balance (Rs.)</label>
+                                    <input type="number" step="0.01" name="opening_balance" id="sup_opening" class="form-control text-end fw-semibold" value="0.00">
+                                </div>
+                                <div class="col-12">
+                                    <label class="form-label fw-semibold">Address / Market</label>
+                                    <input type="text" name="address" id="sup_address" class="form-control" placeholder="e.g. Montgomery Bazar, Faisalabad">
+                                </div>
+                                <div class="col-12">
+                                    <label class="form-label fw-semibold">Notes</label>
+                                    <input type="text" name="notes" id="sup_notes" class="form-control" placeholder="Optional yarn/supply terms">
+                                </div>
+                            </div>
+                        </div>
+                        <div class="modal-footer bg-light">
+                            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                            <button type="submit" class="btn btn-success fw-bold px-4" id="btnSaveSupplier">
+                                <i class="bi bi-check-lg me-1"></i> Save Supplier
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+
     </div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const supModalEl = document.getElementById('supplierModal');
+    const supForm = document.getElementById('supplierForm');
+    const supAlert = document.getElementById('supplierModalAlert');
+    const supTitle = document.getElementById('supplierModalTitle');
+    const btnAddSup = document.getElementById('btnOpenAddSupplier');
+
+    function openSupplierModal(data = null) {
+        if (!supModalEl || !supForm) return;
+        if (supAlert) supAlert.innerHTML = '';
+        document.getElementById('sup_id').value = data ? (data.id || 0) : 0;
+        document.getElementById('sup_name').value = data ? (data.name || '') : '';
+        document.getElementById('sup_code').value = data ? (data.code || '') : '';
+        document.getElementById('sup_contact').value = data ? (data.contact_person || '') : '';
+        document.getElementById('sup_phone').value = data ? (data.phone || '') : '';
+        document.getElementById('sup_email').value = data ? (data.email || '') : '';
+        document.getElementById('sup_opening').value = data ? parseFloat(data.opening_balance || 0).toFixed(2) : '0.00';
+        document.getElementById('sup_address').value = data ? (data.address || '') : '';
+        document.getElementById('sup_notes').value = data ? (data.notes || '') : '';
+        if (supTitle) {
+            supTitle.innerHTML = data
+                ? '<i class="bi bi-pencil-square text-primary me-1"></i> Edit Supplier'
+                : '<i class="bi bi-person-plus-fill text-success me-1"></i> Add New Supplier';
+        }
+        bootstrap.Modal.getOrCreateInstance(supModalEl).show();
+        setTimeout(() => document.getElementById('sup_name')?.focus(), 200);
+    }
+
+    if (btnAddSup) {
+        btnAddSup.addEventListener('click', () => openSupplierModal(null));
+    }
+
+    document.querySelectorAll('.btn-edit-supplier').forEach(btn => {
+        btn.addEventListener('click', function() {
+            try {
+                const sData = JSON.parse(this.getAttribute('data-supplier') || '{}');
+                openSupplierModal(sData);
+            } catch (e) {}
+        });
+    });
+
+    if (supForm) {
+        supForm.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            if (supAlert) supAlert.innerHTML = '';
+            const btnSave = document.getElementById('btnSaveSupplier');
+            const orig = btnSave.innerHTML;
+            btnSave.disabled = true;
+            btnSave.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Saving...';
+            try {
+                const fd = new FormData(supForm);
+                const resp = await fetch('<?= BASE_URL ?>modules/raw_materials/ajax.php', { method: 'POST', body: fd });
+                const res = await resp.json();
+                if (res.status === 'success') {
+                    window.location.href = '<?= BASE_URL ?>modules/raw_materials/supplier_ledger.php' + (res.supplier?.id ? ('?id=' + res.supplier.id) : '');
+                } else {
+                    if (supAlert) supAlert.innerHTML = `<div class="alert alert-danger py-2 small mb-2">${res.message || 'Error saving supplier'}</div>`;
+                    btnSave.disabled = false;
+                    btnSave.innerHTML = orig;
+                }
+            } catch (err) {
+                if (supAlert) supAlert.innerHTML = `<div class="alert alert-danger py-2 small mb-2">Connection error: ${err.message}</div>`;
+                btnSave.disabled = false;
+                btnSave.innerHTML = orig;
+            }
+        });
+    }
+});
+</script>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>

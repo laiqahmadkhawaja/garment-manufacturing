@@ -3,6 +3,8 @@
  * Garment Manufacturing ERP - Core System Configuration & Helpers
  */
 
+date_default_timezone_set('Asia/Karachi');
+
 // Start Output Buffering to prevent header output issues
 if (ob_get_level() === 0) {
     ob_start();

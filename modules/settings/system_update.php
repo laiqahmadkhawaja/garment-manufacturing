@@ -173,6 +173,7 @@ function su_scan_stage(string $stageDir, string $appRoot): array {
         $size = (int)@filesize($srcPath);
         $isConfig = ($rel === 'config/config.php');
         $isMigration = in_array($rel, ['migrate.php', 'database/migrate_schema.php', 'database/schema.sql'], true)
+            || (str_starts_with($rel, 'database/migrations/') && str_ends_with(strtolower($rel), '.php'))
             || (str_starts_with($rel, 'database/') && str_ends_with(strtolower($rel), '.sql'));
 
         if (!file_exists($destPath)) {
