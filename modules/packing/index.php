@@ -38,7 +38,16 @@ $defaultPackOpId = (int)($defPackOpStmt->fetchColumn() ?: 11);
 $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.status, p.name AS product_name, d.design_number,
                     GREATEST(
                         (SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = l.id),
-                        COALESCE((SELECT MAX(op_q) FROM (SELECT COALESCE(SUM(pe.good_qty), 0) AS op_q FROM production_entries pe JOIN operations o ON pe.operation_id = o.id LEFT JOIN departments dep ON o.department_id = dep.id WHERE pe.lot_id = l.id AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%') GROUP BY pe.operation_id) t), 0)
+                        COALESCE((
+                            SELECT COALESCE(SUM(pe.good_qty), 0) AS op_q
+                            FROM production_entries pe
+                            JOIN operations o ON pe.operation_id = o.id
+                            LEFT JOIN departments dep ON o.department_id = dep.id
+                            WHERE pe.lot_id = l.id AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%')
+                            GROUP BY pe.operation_id
+                            ORDER BY op_q DESC
+                            LIMIT 1
+                        ), 0)
                     ) AS total_packed,
                     (SELECT lws.operation_id FROM lot_workflow_steps lws JOIN operations o ON lws.operation_id = o.id LEFT JOIN departments dep ON o.department_id = dep.id WHERE lws.lot_id = l.id AND (o.code IN ('OP-PACK', 'OP-P', 'OP-PC') OR o.name LIKE '%Pack%' OR dep.name LIKE '%Pack%') LIMIT 1) AS lot_pack_op_id
                     FROM lots l 

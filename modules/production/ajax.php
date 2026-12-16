@@ -29,6 +29,57 @@ if (!function_exists('recompute_fast_worker_balance')) {
     }
 }
 
+if (!function_exists('record_fast_defect_and_rework')) {
+    /**
+     * Insert production_rejections / production_rework rows while resolving valid
+     * color_id and size_id (respecting NOT NULL FKs even on single-size or variantless lots).
+     */
+    function record_fast_defect_and_rework(
+        PDO $db,
+        int $entryId,
+        int $lotId,
+        int $opId,
+        ?int $singleSizeId,
+        int $rejQty,
+        int $rewQty,
+        string $rejReason,
+        string $rewNotes
+    ): void {
+        if ($rejQty <= 0 && $rewQty <= 0) return;
+
+        $vStmt = $db->prepare("SELECT color_id, size_id FROM lot_variants WHERE lot_id = ? ORDER BY id ASC LIMIT 1");
+        $vStmt->execute([$lotId]);
+        $vRow = $vStmt->fetch(PDO::FETCH_ASSOC);
+
+        $colorId = !empty($vRow['color_id']) ? (int)$vRow['color_id'] : null;
+        $sizeId  = !empty($vRow['size_id']) ? (int)$vRow['size_id'] : ($singleSizeId ?: null);
+
+        if (!$colorId) {
+            $nullableC = $db->query("SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_rejections' AND COLUMN_NAME = 'color_id'")->fetchColumn();
+            if ($nullableC !== 'YES') {
+                $colorId = (int)$db->query("SELECT id FROM colors ORDER BY id ASC LIMIT 1")->fetchColumn() ?: null;
+            }
+        }
+        if (!$sizeId) {
+            $nullableS = $db->query("SELECT IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'production_rejections' AND COLUMN_NAME = 'size_id'")->fetchColumn();
+            if ($nullableS !== 'YES') {
+                $sizeId = (int)$db->query("SELECT id FROM sizes ORDER BY id ASC LIMIT 1")->fetchColumn() ?: null;
+            }
+        }
+
+        if ($rejQty > 0) {
+            $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, color_id, size_id, quantity, reason)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)")
+               ->execute([$entryId, $lotId, $opId, $colorId, $sizeId, $rejQty, $rejReason]);
+        }
+        if ($rewQty > 0) {
+            $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, color_id, size_id, quantity, notes, status)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending')")
+               ->execute([$entryId, $lotId, $opId, $colorId, $sizeId, $rewQty, $rewNotes]);
+        }
+    }
+}
+
 if (!function_exists('reconcile_downstream_stages')) {
     /**
      * When an upstream stage saves or updates defects/finalizes fewer good pieces than
@@ -881,7 +932,7 @@ if ($action === 'get_fast_sheet_data') {
             $nightGoodDone = (int)$prog['night_good_done'];
             $rejDone = (int)$prog['rej_done'];
             $rewDone = (int)$prog['rew_done'];
-            $pendingBal = max(0, $totPcs - $goodDone);
+            $pendingBal = max(0, $totPcs - ($goodDone + $rejDone));
 
             // Skip completed rows if includeCompleted is false
             if (!$includeCompleted && $pendingBal <= 0) {
@@ -1205,22 +1256,24 @@ if ($action === 'save_fast_row_entry') {
     // Validate Fast Desk Stage Capacity (allows out-of-order entry, enforces finalized/defect caps)
     $seqAllowance = get_fast_desk_stage_cap($lotId, $operationId);
     $currentGood = (int)$seqAllowance['current_good'];
+    $currentRej = (int)($seqAllowance['current_rejected'] ?? 0);
     $pendingBalance = (int)$seqAllowance['pending_balance'];
     $maxAvailable = (int)$seqAllowance['max_available'];
 
-    if ($totalGoodQty > $maxAvailable) {
+    $totalSubmittedProcessed = $totalGoodQty + $rejectedQty;
+    if ($totalSubmittedProcessed > $maxAvailable) {
         $pred = $seqAllowance['predecessor'];
         $effCap = (int)($seqAllowance['effective_cap'] ?? $lot['total_pieces']);
         if ($pred && $effCap < (int)$lot['total_pieces']) {
             $prevOpName = $pred['op_name'];
             json_response([
                 'status' => 'error',
-                'message' => "Preceding stage ($prevOpName / defects) capped usable pieces at $effCap ($currentGood already done in {$op['name']}). Max allowed now: $maxAvailable pcs."
+                'message' => "Preceding stage ($prevOpName / defects) capped usable pieces at $effCap (" . ($currentGood + $currentRej) . " already processed in {$op['name']}). Max allowed now: $maxAvailable pcs."
             ], 400);
         } else {
             json_response([
                 'status' => 'error',
-                'message' => "Quantity cannot exceed remaining pending balance ($pendingBalance)! You entered $totalGoodQty."
+                'message' => "Good ($totalGoodQty) + Rejected ($rejectedQty) = $totalSubmittedProcessed cannot exceed remaining pending balance ($pendingBalance)!"
             ], 400);
         }
     }
@@ -1526,16 +1579,13 @@ if ($action === 'save_fast_row_entry') {
                 $entryNumbers[] = $entryNum;
 
                 // 3. Insert Rejections & Rework
-                if ($bRej > 0) {
-                    $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, quantity, reason) 
-                                  VALUES (?, ?, ?, ?, ?)")
-                       ->execute([$entryId, $lotId, $operationId, $bRej, 'Defective during fast production run']);
-                }
-                if ($bRew > 0) {
-                    $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, quantity, notes, status) 
-                                  VALUES (?, ?, ?, ?, ?, 'Pending')")
-                       ->execute([$entryId, $lotId, $operationId, $bRew, 'Requires rework during fast production run']);
-                }
+                record_fast_defect_and_rework(
+                    $db, $entryId, $lotId, $operationId,
+                    !empty($lot['single_size_id']) ? (int)$lot['single_size_id'] : null,
+                    $bRej, $bRew,
+                    'Defective during fast production run',
+                    'Requires rework during fast production run'
+                );
 
                 // 4. Worker Ledger Credit
                 if ($bLabour > 0) {
@@ -1567,7 +1617,8 @@ if ($action === 'save_fast_row_entry') {
 
         // 5. Update Workflow Step Status
         $newGoodTotal = $currentGood + $totalGoodQty;
-        $stepStatus = ($newGoodTotal >= (int)$lot['total_pieces']) ? 'Completed' : 'In Progress';
+        $newRejTotal = $currentRej + $rejectedQty;
+        $stepStatus = (($newGoodTotal + $newRejTotal) >= (int)$lot['total_pieces']) ? 'Completed' : 'In Progress';
         $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
            ->execute([$stepStatus, $lotId, $operationId]);
 
@@ -1671,7 +1722,7 @@ if ($action === 'save_fast_row_entry') {
 
         $db->commit();
 
-        $newPending = max(0, (int)$lot['total_pieces'] - $newGoodTotal);
+        $newPending = max(0, (int)$lot['total_pieces'] - ($newGoodTotal + $newRejTotal));
         $summaryMsg = $isCombinedDouble
             ? "Lot #{$lot['lot_number']} for {$op['name']} (Day: {$dayGoodQty} + Night: {$nightGoodQty} = {$totalGoodQty} pcs) saved!"
             : "Lot #{$lot['lot_number']} for {$op['name']} saved successfully! ($totalGoodQty pcs)";
@@ -1792,20 +1843,23 @@ if ($action === 'update_fast_entry') {
     }
 
     // Fast Desk capacity check (allows out-of-order entry unless upstream finalized/defects cap output)
-    $otherGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
-    $otherGoodStmt->execute([$lotId, $opId, $entryId]);
-    $otherGood = (int)$otherGoodStmt->fetchColumn();
+    $otherStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) AS og, COALESCE(SUM(rejected_qty), 0) AS orj FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
+    $otherStmt->execute([$lotId, $opId, $entryId]);
+    $otherRow = $otherStmt->fetch(PDO::FETCH_ASSOC);
+    $otherGood = (int)($otherRow['og'] ?? 0);
+    $otherRej = (int)($otherRow['orj'] ?? 0);
     $proposedStageTotal = $otherGood + $newGoodQty;
+    $proposedStageAccounted = $proposedStageTotal + $otherRej + $newRejQty;
 
     $seqAllowance = get_fast_desk_stage_cap($lotId, $opId);
     $pred = $seqAllowance['predecessor'];
     $maxStageAllowed = (int)($seqAllowance['effective_cap'] ?? $lotTotalPcs);
 
-    if ($proposedStageTotal > $maxStageAllowed) {
-        $maxEntryAllowed = max(0, $maxStageAllowed - $otherGood);
+    if ($proposedStageAccounted > $maxStageAllowed) {
+        $maxEntryAllowed = max(0, $maxStageAllowed - ($otherGood + $otherRej));
         $msg = ($pred && $maxStageAllowed < $lotTotalPcs)
-            ? "Total for {$entry['op_name']} ({$proposedStageTotal} pcs) cannot exceed preceding stage cap ({$pred['op_name']}: {$maxStageAllowed} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs."
-            : "Total for {$entry['op_name']} ({$proposedStageTotal} pcs) cannot exceed Lot total ({$lotTotalPcs} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs.";
+            ? "Total processed for {$entry['op_name']} ({$proposedStageAccounted} pcs) cannot exceed preceding stage cap ({$pred['op_name']}: {$maxStageAllowed} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs."
+            : "Total processed for {$entry['op_name']} ({$proposedStageAccounted} pcs) cannot exceed Lot total ({$lotTotalPcs} pcs). Max allowed for this entry: {$maxEntryAllowed} pcs.";
         json_response(['status' => 'error', 'message' => $msg], 400);
     }
 
@@ -1861,15 +1915,15 @@ if ($action === 'update_fast_entry') {
 
         // 2. Sync production_rejections & production_rework
         $db->prepare("DELETE FROM production_rejections WHERE production_entry_id = ?")->execute([$entryId]);
-        if ($newRejQty > 0) {
-            $db->prepare("INSERT INTO production_rejections (production_entry_id, lot_id, operation_id, quantity, reason) VALUES (?, ?, ?, ?, ?)")
-               ->execute([$entryId, $lotId, $opId, $newRejQty, 'Updated defective qty via Fast Desk']);
-        }
         $db->prepare("DELETE FROM production_rework WHERE production_entry_id = ?")->execute([$entryId]);
-        if ($newRewQty > 0) {
-            $db->prepare("INSERT INTO production_rework (production_entry_id, lot_id, operation_id, quantity, notes, status) VALUES (?, ?, ?, ?, ?, 'Pending')")
-               ->execute([$entryId, $lotId, $opId, $newRewQty, 'Updated rework qty via Fast Desk']);
-        }
+        $lotSingleSize = $db->query("SELECT single_size_id FROM lots WHERE id = " . (int)$lotId)->fetchColumn();
+        record_fast_defect_and_rework(
+            $db, $entryId, $lotId, $opId,
+            $lotSingleSize ? (int)$lotSingleSize : null,
+            $newRejQty, $newRewQty,
+            'Updated defective qty via Fast Desk',
+            'Updated rework qty via Fast Desk'
+        );
 
         // 3. Sync worker_ledger & recompute balances
         $ledgerDesc = $isDaily
@@ -1899,7 +1953,7 @@ if ($action === 'update_fast_entry') {
         }
 
         // 4. Update lot_workflow_steps status
-        $stepStatus = ($proposedStageTotal >= $lotTotalPcs) ? 'Completed' : ($proposedStageTotal > 0 ? 'In Progress' : 'Pending');
+        $stepStatus = ($proposedStageAccounted >= $lotTotalPcs) ? 'Completed' : ($proposedStageAccounted > 0 ? 'In Progress' : 'Pending');
         $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
            ->execute([$stepStatus, $lotId, $opId]);
 
@@ -1996,7 +2050,7 @@ if ($action === 'update_fast_entry') {
             'message' => "Entry #{$entry['entry_number']} updated! ({$newGoodQty} pcs)",
             'entry_id' => $entryId,
             'new_good_done' => $proposedStageTotal,
-            'new_pending' => max(0, $lotTotalPcs - $proposedStageTotal),
+            'new_pending' => max(0, $lotTotalPcs - $proposedStageAccounted),
             'labour_amount' => $newLabour,
             'labour_formatted' => format_currency($newLabour),
             'step_status' => $stepStatus,
@@ -2047,9 +2101,12 @@ if ($action === 'delete_fast_entry') {
     $oldGoodQty = (int)$entry['good_qty'];
     $lotTotalPcs = (int)$entry['lot_total_pieces'];
 
-    $otherGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
+    $otherGoodStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) AS rg, COALESCE(SUM(rejected_qty), 0) AS rr FROM production_entries WHERE lot_id = ? AND operation_id = ? AND id != ?");
     $otherGoodStmt->execute([$lotId, $opId, $entryId]);
-    $remainingStageGood = (int)$otherGoodStmt->fetchColumn();
+    $remRow = $otherGoodStmt->fetch(PDO::FETCH_ASSOC);
+    $remainingStageGood = (int)($remRow['rg'] ?? 0);
+    $remainingStageRej = (int)($remRow['rr'] ?? 0);
+    $remainingAccounted = $remainingStageGood + $remainingStageRej;
 
     $conflict = get_downstream_stage_conflict($db, $lotId, $opId, $remainingStageGood);
     if ($conflict) {
@@ -2106,7 +2163,7 @@ if ($action === 'delete_fast_entry') {
         recompute_fast_worker_balance($db, $workerId);
 
         // 3. Update workflow step status
-        $stepStatus = ($remainingStageGood >= $lotTotalPcs) ? 'Completed' : ($remainingStageGood > 0 ? 'In Progress' : 'Pending');
+        $stepStatus = ($remainingAccounted >= $lotTotalPcs) ? 'Completed' : ($remainingAccounted > 0 ? 'In Progress' : 'Pending');
         $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
            ->execute([$stepStatus, $lotId, $opId]);
 
@@ -2122,7 +2179,7 @@ if ($action === 'delete_fast_entry') {
             'status' => 'success',
             'message' => "Entry #{$entry['entry_number']} removed and {$oldGoodQty} pcs restored to Pending.",
             'new_good_done' => $remainingStageGood,
-            'new_pending' => max(0, $lotTotalPcs - $remainingStageGood),
+            'new_pending' => max(0, $lotTotalPcs - $remainingAccounted),
             'step_status' => $stepStatus,
         ]);
     } catch (Throwable $e) {

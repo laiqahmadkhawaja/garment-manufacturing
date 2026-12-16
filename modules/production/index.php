@@ -2962,6 +2962,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     <td class="text-center">
                         <span class="badge ${op.pending_balance > 0 ? 'bg-warning-subtle text-warning-emphasis' : 'bg-success-subtle text-success'} fs-6 cell-pending-bal">${op.pending_balance}</span>
                         <div class="text-muted" style="font-size: 0.65rem;">Pending</div>
+                        <div class="row-live-pending-hint fw-bold mt-1" style="font-size: 0.67rem;"></div>
                         ${(op.pending_balance > 0 && op.predecessor_op_name) ? `
                             <div class="small fw-semibold mt-1 ${maxAvail > 0 ? 'text-primary' : 'text-danger'}" style="font-size: 0.68rem;" title="Available pieces ready from previous stage">
                                 Available: <span class="row-avail-val">${maxAvail}</span>
@@ -3329,12 +3330,15 @@ document.addEventListener('DOMContentLoaded', function() {
             const opId = row.getAttribute('data-op-id');
             const inpGood = row.querySelector('.input-good-qty');
             const inpNightGood = row.querySelector('.input-night-good-qty');
+            const rejInp = row.querySelector('.input-rej');
+            const rewInp = row.querySelector('.input-rew');
             const inpRate = row.querySelector('.input-rate');
             const inpNightRate = row.querySelector('.input-night-rate');
             const previewLabour = row.querySelector('.preview-labour-badge');
             const previewDayLabour = row.querySelector('.preview-day-labour');
             const previewNightLabour = row.querySelector('.preview-night-labour');
             const validationHint = row.querySelector('.validation-hint');
+            const rowLivePendingHint = row.querySelector('.row-live-pending-hint');
             const saveBtn = row.querySelector('.btn-save-fast-row');
             const workerSelect = row.querySelector('.row-worker-select');
             const nightWorkerSelect = row.querySelector('.row-night-worker-select');
@@ -3355,8 +3359,9 @@ document.addEventListener('DOMContentLoaded', function() {
             }
 
             // Bind element inputs inside drawer
+            let recalcDrawerTotals = null;
             if (drawerRow) {
-                function recalcDrawerTotals() {
+                recalcDrawerTotals = function(source = 'sync', changedTr = null) {
                     const isDouble = isDoubleShiftRow();
                     const dayRateVal = parseFloat(inpRate ? inpRate.value : 0) || 0;
                     const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : dayRateVal) || 0;
@@ -3379,6 +3384,17 @@ document.addEventListener('DOMContentLoaded', function() {
                         let nVal = isDouble ? parseInt(nightInp ? nightInp.value : 0, 10) : 0;
                         if (isNaN(nVal) || nVal < 0) nVal = 0;
 
+                        // Auto-balance Day/Night in drawer when edited value fits within elPend but sum exceeds elPend
+                        if (isDouble && elTr === changedTr) {
+                            if (source === 'day' && dVal <= elPend && (dVal + nVal) > elPend) {
+                                nVal = Math.max(0, elPend - dVal);
+                                if (nightInp) nightInp.value = nVal;
+                            } else if (source === 'night' && nVal <= elPend && (dVal + nVal) > elPend) {
+                                dVal = Math.max(0, elPend - nVal);
+                                if (dayInp) dayInp.value = dVal;
+                            }
+                        }
+
                         const combVal = dVal + nVal;
                         const hintText = elTr.querySelector('.el-hint-text');
                         const combHint = elTr.querySelector('.el-comb-hint');
@@ -3392,7 +3408,8 @@ document.addEventListener('DOMContentLoaded', function() {
                             if (dayInp) dayInp.classList.remove('is-invalid');
                             if (nightInp) nightInp.classList.remove('is-invalid');
                             if (hintText) hintText.innerHTML = `(Max: <span class="el-max-text">${elPend}</span>)`;
-                            if (combHint) combHint.textContent = `Total: ${combVal}/${elPend}`;
+                            const elRem = Math.max(0, elPend - combVal);
+                            if (combHint) combHint.textContent = elRem > 0 ? `Total: ${combVal}/${elPend} (-${elRem})` : `Total: ${combVal}/${elPend} ✓`;
                         }
 
                         if (ppp > 1) {
@@ -3432,10 +3449,17 @@ document.addEventListener('DOMContentLoaded', function() {
 
                     const hasCapErr = !!(inpGood && inpGood.classList.contains('is-invalid'));
                     updateSaveDisabledState(hasCapErr);
-                }
+                };
 
-                drawerRow.querySelectorAll('.el-day-input, .el-night-input').forEach(elInp => {
-                    elInp.addEventListener('input', recalcDrawerTotals);
+                drawerRow.querySelectorAll('.el-day-input').forEach(elInp => {
+                    elInp.addEventListener('input', function() {
+                        recalcDrawerTotals('day', this.closest('.el-entry-row'));
+                    });
+                });
+                drawerRow.querySelectorAll('.el-night-input').forEach(elInp => {
+                    elInp.addEventListener('input', function() {
+                        recalcDrawerTotals('night', this.closest('.el-entry-row'));
+                    });
                 });
 
                 // Sync button inside drawer
@@ -3625,7 +3649,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
 
-            function updateRowCalculations() {
+            function updateRowCalculations(source = 'init') {
                 if (!inpGood || !inpRate) return;
                 const isDouble = isDoubleShiftRow();
                 const maxAvail = parseInt(row.getAttribute('data-max-avail'), 10);
@@ -3638,30 +3662,87 @@ document.addEventListener('DOMContentLoaded', function() {
                 let nightVal = isDouble ? parseInt(inpNightGood ? inpNightGood.value : 0, 10) : 0;
                 if (isNaN(nightVal) || nightVal < 0) nightVal = 0;
 
+                let rejVal = parseInt(rejInp ? rejInp.value : 0, 10);
+                if (isNaN(rejVal) || rejVal < 0) rejVal = 0;
+
+                let rewVal = parseInt(rewInp ? rewInp.value : 0, 10);
+                if (isNaN(rewVal) || rewVal < 0) rewVal = 0;
+
+                const defectRew = rejVal + rewVal;
+                const availAfterDefects = Math.max(0, effectiveMax - defectRew);
+
+                // Auto-balance shifts cleanly when user input fits within capacity so the other side reduces instead of erroring
+                if (source !== 'init') {
+                    if (isDouble && source === 'day' && dayVal <= availAfterDefects && (dayVal + nightVal) > availAfterDefects) {
+                        nightVal = Math.max(0, availAfterDefects - dayVal);
+                        if (inpNightGood) inpNightGood.value = nightVal;
+                    } else if (isDouble && source === 'night' && nightVal <= availAfterDefects && (dayVal + nightVal) > availAfterDefects) {
+                        dayVal = Math.max(0, availAfterDefects - nightVal);
+                        inpGood.value = dayVal;
+                    } else if ((source === 'defect' || source === 'rework') && defectRew <= effectiveMax && (dayVal + nightVal) > availAfterDefects) {
+                        if (isDouble) {
+                            const newNight = Math.max(0, availAfterDefects - dayVal);
+                            if (dayVal > availAfterDefects) {
+                                dayVal = availAfterDefects;
+                                inpGood.value = dayVal;
+                            }
+                            nightVal = Math.max(0, availAfterDefects - dayVal);
+                            if (inpNightGood) inpNightGood.value = nightVal;
+                        } else {
+                            dayVal = availAfterDefects;
+                            inpGood.value = dayVal;
+                        }
+                    }
+                }
+
                 const combinedVal = dayVal + nightVal;
+                const totalAccounted = combinedVal + defectRew;
+                const liveRem = effectiveMax - totalAccounted;
                 const dayRateVal = parseFloat(inpRate.value) || 0.00;
                 const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : dayRateVal) || 0.00;
 
-                // Capacity check: Combined Day + Night cannot exceed available ready pieces from predecessor
-                const hasCapErr = (combinedVal > effectiveMax);
+                // Capacity check: Good + Defects/Rework cannot exceed available ready pieces
+                const hasCapErr = (totalAccounted > effectiveMax);
                 if (hasCapErr) {
                     inpGood.classList.add('is-invalid', 'border-danger');
                     if (inpNightGood && isDouble) inpNightGood.classList.add('is-invalid', 'border-danger');
+                    if (rejInp && defectRew > 0) rejInp.classList.add('is-invalid', 'border-danger');
+                    if (rewInp && rewVal > 0) rewInp.classList.add('is-invalid', 'border-danger');
                     if (validationHint) {
-                        validationHint.innerHTML = isDouble
-                            ? `<span class="text-danger fw-bold">⚠️ Day+Night (${combinedVal}) exceeds max ${effectiveMax}!</span>`
-                            : `<span class="text-danger fw-bold">⚠️ Available from previous stage is only ${effectiveMax}!</span>`;
+                        const labelSum = defectRew > 0 ? `Total (${combinedVal} + ${defectRew} Def = ${totalAccounted})` : (isDouble ? `Day+Night (${combinedVal})` : `Qty (${combinedVal})`);
+                        validationHint.innerHTML = effectiveMax < pendingBal && defectRew === 0 && !isDouble
+                            ? `<span class="text-danger fw-bold">⚠️ Available from previous stage is only ${effectiveMax}!</span>`
+                            : `<span class="text-danger fw-bold">⚠️ ${labelSum} exceeds max ${effectiveMax}!</span>`;
+                    }
+                    if (rowLivePendingHint) {
+                        rowLivePendingHint.innerHTML = `<span class="text-danger">Over +${Math.abs(liveRem)}</span>`;
                     }
                 } else {
                     inpGood.classList.remove('is-invalid', 'border-danger');
                     if (inpNightGood) inpNightGood.classList.remove('is-invalid', 'border-danger');
+                    if (rejInp) rejInp.classList.remove('is-invalid', 'border-danger');
+                    if (rewInp) rewInp.classList.remove('is-invalid', 'border-danger');
+
+                    const defLabel = defectRew > 0 ? ` + ${defectRew} Def` : '';
                     if (validationHint) {
-                        if (isDouble) {
-                            validationHint.innerHTML = `<span class="text-primary fw-semibold">Total: ${combinedVal} (Max: <span class="max-bal-text">${effectiveMax}</span>)</span>`;
+                        if (liveRem > 0) {
+                            validationHint.innerHTML = `<span class="text-primary fw-semibold">Total: ${combinedVal}${defLabel}</span> · <span class="text-danger fw-bold">-${liveRem} (${liveRem} Pending)</span>`;
+                        } else if (totalAccounted > 0) {
+                            validationHint.innerHTML = `<span class="text-success fw-bold">Total: ${combinedVal}${defLabel}${defectRew > 0 ? ' = ' + totalAccounted : ''} (Pending: 0 ✓)</span>`;
                         } else if (effectiveMax < pendingBal) {
-                            validationHint.innerHTML = `<span class="text-primary fw-semibold">(Max Available: <span class="max-bal-text">${effectiveMax}</span> / Total Remaining: ${pendingBal})</span>`;
+                            validationHint.innerHTML = `<span class="text-primary fw-semibold">(Max Available: <span class="max-bal-text">${effectiveMax}</span> / Pending: ${pendingBal})</span>`;
                         } else {
                             validationHint.innerHTML = `(Max: <span class="max-bal-text">${effectiveMax}</span>)`;
+                        }
+                    }
+
+                    if (rowLivePendingHint) {
+                        if (totalAccounted === 0) {
+                            rowLivePendingHint.innerHTML = '';
+                        } else if (liveRem > 0) {
+                            rowLivePendingHint.innerHTML = `<span class="text-danger">-${liveRem} (${liveRem} Pending)</span>`;
+                        } else {
+                            rowLivePendingHint.innerHTML = `<span class="text-success">Pending: 0 ✓</span>`;
                         }
                     }
                 }
@@ -3675,8 +3756,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (previewDayLabour) previewDayLabour.textContent = `Rs. ${dLabMain.toFixed(2)}`;
                 if (previewNightLabour) previewNightLabour.textContent = `Rs. ${nLabMain.toFixed(2)}`;
 
-                // Sync element drawer values when main Good Pcs is typed
-                if (drawerRow) {
+                // Sync element drawer values when main Good Pcs changes (or defects auto-reduce good pcs)
+                if (drawerRow && source !== 'init' && source !== 'rate' && source !== 'night_rate') {
                     drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
                         const dInp = elTr.querySelector('.el-day-input');
                         const nInp = elTr.querySelector('.el-night-input');
@@ -3688,18 +3769,19 @@ document.addEventListener('DOMContentLoaded', function() {
                         if (dInp) dInp.value = dCalc;
                         if (nInp) nInp.value = nCalc;
                     });
-                    // Recalc drawer UI & palla labour totals cleanly
-                    const anyElInp = drawerRow.querySelector('.el-day-input');
-                    if (anyElInp) anyElInp.dispatchEvent(new Event('input'));
+                    if (recalcDrawerTotals) recalcDrawerTotals('sync', null);
                 }
 
                 updateSaveDisabledState(hasCapErr);
             }
 
-            if (inpGood) inpGood.addEventListener('input', updateRowCalculations);
-            if (inpNightGood) inpNightGood.addEventListener('input', updateRowCalculations);
-            if (inpRate) inpRate.addEventListener('input', updateRowCalculations);
-            if (inpNightRate) inpNightRate.addEventListener('input', updateRowCalculations);
+            if (inpGood) inpGood.addEventListener('input', () => updateRowCalculations('day'));
+            if (inpNightGood) inpNightGood.addEventListener('input', () => updateRowCalculations('night'));
+            if (rejInp) rejInp.addEventListener('input', () => updateRowCalculations('defect'));
+            if (rewInp) rewInp.addEventListener('input', () => updateRowCalculations('rework'));
+            if (inpRate) inpRate.addEventListener('input', () => updateRowCalculations('rate'));
+            if (inpNightRate) inpNightRate.addEventListener('input', () => updateRowCalculations('night_rate'));
+            updateRowCalculations('init');
 
             // Row Shift Mode Change (Single vs Day + Night Combined)
             if (shiftSelect) {
@@ -3795,8 +3877,6 @@ document.addEventListener('DOMContentLoaded', function() {
                     const nightGoodVal = isDouble ? Math.max(0, parseInt(inpNightGood ? inpNightGood.value : 0, 10) || 0) : 0;
                     const totalGoodVal = dayGoodVal + nightGoodVal;
 
-                    const rejInp = row.querySelector('.input-rej');
-                    const rewInp = row.querySelector('.input-rew');
                     const rejVal = parseInt(rejInp ? rejInp.value : 0, 10) || 0;
                     const rewVal = parseInt(rewInp ? rewInp.value : 0, 10) || 0;
                     const rateVal = parseFloat(inpRate ? inpRate.value : 0) || 0.00;
@@ -3828,8 +3908,8 @@ document.addEventListener('DOMContentLoaded', function() {
                         }
                     }
 
-                    if (totalGoodVal > effectiveMax) {
-                        alert(`Quantity (${totalGoodVal}) cannot exceed pieces ready from previous stage (${prevName}) (${effectiveMax})!`);
+                    if ((totalGoodVal + rejVal + rewVal) > effectiveMax) {
+                        alert(`Good (${totalGoodVal}) + Defects/Rework (${rejVal + rewVal}) = ${totalGoodVal + rejVal + rewVal} cannot exceed available capacity (${effectiveMax})!`);
                         if (inpGood) inpGood.focus();
                         return;
                     }

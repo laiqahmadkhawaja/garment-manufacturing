@@ -849,7 +849,8 @@ function get_fast_desk_stage_cap(int $lotId, int $operationId): array {
     $curStmt->execute([$lotId, $operationId]);
     $curRow = $curStmt->fetch(PDO::FETCH_ASSOC);
     $currentGood = (int)($curRow['good_done'] ?? 0);
-    $pendingBalance = max(0, $totalPieces - $currentGood);
+    $currentRej = (int)($curRow['rej_done'] ?? 0);
+    $pendingBalance = max(0, $totalPieces - ($currentGood + $currentRej));
 
     $stepsStmt = $db->prepare("SELECT lws.operation_id, lws.sequence, o.name AS op_name
                                FROM lot_workflow_steps lws
@@ -896,13 +897,13 @@ function get_fast_desk_stage_cap(int $lotId, int $operationId): array {
         }
     }
 
-    $maxAvailable = max(0, min($pendingBalance, $runningCap - $currentGood));
-    $isBlocked = ($maxAvailable <= 0 && $pendingBalance > 0 && $runningCap < $totalPieces && $currentGood >= $runningCap);
+    $maxAvailable = max(0, min($pendingBalance, $runningCap - ($currentGood + $currentRej)));
+    $isBlocked = ($maxAvailable <= 0 && $pendingBalance > 0 && $runningCap < $totalPieces && ($currentGood + $currentRej) >= $runningCap);
 
     if (!$predecessor) {
         $suggestedQty = $maxAvailable;
-    } elseif ($predecessor['good_done'] > $currentGood) {
-        $suggestedQty = min($maxAvailable, $predecessor['good_done'] - $currentGood);
+    } elseif ($predecessor['good_done'] > ($currentGood + $currentRej)) {
+        $suggestedQty = min($maxAvailable, $predecessor['good_done'] - ($currentGood + $currentRej));
     } else {
         $suggestedQty = 0;
     }
@@ -912,6 +913,7 @@ function get_fast_desk_stage_cap(int $lotId, int $operationId): array {
         'operation_id' => $operationId,
         'total_pieces' => $totalPieces,
         'current_good' => $currentGood,
+        'current_rejected' => $currentRej,
         'pending_balance' => $pendingBalance,
         'effective_cap' => $runningCap,
         'predecessor' => $predecessor,
