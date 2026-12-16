@@ -2806,7 +2806,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <th class="text-center" style="width: 85px;">Total Lot</th>
                                     <th class="text-center" style="width: 85px;">Previous Good</th>
                                     <th class="text-center" style="width: 85px;">Pending</th>
-                                    <th class="text-center" style="min-width: 145px;">Today Good Pcs</th>
+                                    <th class="text-center" style="min-width: 185px;">Today Good Pcs &amp; Time</th>
                                     <th class="text-center" style="width: 110px;">Defects / Rework</th>
                                     <th class="text-end" style="min-width: 135px;">Rate & Labour</th>
                                     <th class="text-center" style="width: 115px;">Save</th>
@@ -2843,8 +2843,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 let dayWorkerOptionsHtml = `<option value="">-- Select Worker --</option>`;
                 let nightWorkerOptionsHtml = `<option value="">-- Night Worker --</option>`;
-                let initDayRate = op.default_rate;
-                let initNightRate = op.default_rate;
+                let initDayRate = parseFloat(op.default_rate) || 0;
+                let initNightRate = parseFloat(op.default_rate) || 0;
+                let dayWorkerObj = null;
+                let nightWorkerObj = null;
 
                 const allowedWorkerSet = (op.allowed_worker_ids && op.allowed_worker_ids.length > 0)
                     ? new Set(op.allowed_worker_ids.map(id => parseInt(id, 10)))
@@ -2853,21 +2855,51 @@ document.addEventListener('DOMContentLoaded', function() {
                     ? allWorkers.filter(w => allowedWorkerSet.has(parseInt(w.id, 10)))
                     : allWorkers;
 
+                const isWorkerMinMode = (w) => {
+                    if (!w) return !!op.is_operator_op;
+                    const wTypeL = String(w.worker_type || 'Piece Rate').toLowerCase();
+                    if (wTypeL.includes('daily') || wTypeL.includes('month') || wTypeL.includes('salary')) return false;
+                    if (wTypeL.includes('minute')) return true;
+                    if (!op.is_operator_op) return false;
+                    const dRate = parseFloat(w.default_rate) || 0;
+                    const mRate = parseFloat(w.rate_per_minute) || 0;
+                    const dName = String(w.department_name || '').toLowerCase();
+                    const rBasis = String(w.rate_basis || '').toLowerCase();
+                    return (dRate <= 0 || (mRate > 0 && (dName.includes('operator') || dName.includes('knit') || rBasis === 'element_wise')));
+                };
+
                 rowWorkers.forEach(w => {
                     const wLabel = `${escapeHtml(w.name)} (${escapeHtml(w.code)}) - ${escapeHtml(w.department_name || '')}`;
+                    const wType = String(w.worker_type || 'Piece Rate');
+                    const isMinW = isWorkerMinMode(w);
                     const wRate = parseFloat(w.default_rate) || 0;
-                    const isDaySel = (dayDefaultWorkerId > 0 && w.id === dayDefaultWorkerId);
-                    const isNightSel = (nightDefaultWorkerId > 0 && w.id === nightDefaultWorkerId);
+                    const wMinRate = parseFloat(w.rate_per_minute) || 0;
+                    const isDaySel = (dayDefaultWorkerId > 0 && parseInt(w.id, 10) === dayDefaultWorkerId);
+                    const isNightSel = (nightDefaultWorkerId > 0 && parseInt(w.id, 10) === nightDefaultWorkerId);
 
-                    if (isDaySel && wRate > 0 && selectedWorkerId <= 0) initDayRate = wRate;
-                    if (isNightSel && wRate > 0) initNightRate = wRate;
+                    if (isDaySel) dayWorkerObj = w;
+                    if (isNightSel) nightWorkerObj = w;
 
-                    dayWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" ${isDaySel ? 'selected' : ''}>${wLabel}</option>`;
-                    nightWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" ${isNightSel ? 'selected' : ''}>${wLabel}</option>`;
+                    if (isDaySel) {
+                        if (isMinW && wMinRate > 0) initDayRate = wMinRate;
+                        else if (wRate > 0) initDayRate = wRate;
+                    }
+                    if (isNightSel) {
+                        if (isMinW && wMinRate > 0) initNightRate = wMinRate;
+                        else if (wRate > 0) initNightRate = wRate;
+                    }
+
+                    dayWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" data-worker-type="${escapeHtml(wType)}" data-rate-basis="${escapeHtml(w.rate_basis || '')}" data-dept="${escapeHtml(w.department_name || '')}" ${isDaySel ? 'selected' : ''}>${wLabel}</option>`;
+                    nightWorkerOptionsHtml += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" data-worker-type="${escapeHtml(wType)}" data-rate-basis="${escapeHtml(w.rate_basis || '')}" data-dept="${escapeHtml(w.department_name || '')}" ${isNightSel ? 'selected' : ''}>${wLabel}</option>`;
                 });
 
-                const initDayLabour = initDayQty * initDayRate;
-                const initNightLabour = initNightQty * initNightRate;
+                const isMinuteModeRow = isWorkerMinMode(dayWorkerObj) || (nightDefaultWorkerId > 0 && isWorkerMinMode(nightWorkerObj));
+                if (isMinuteModeRow && nightDefaultWorkerId <= 0 && initDayRate > 0 && !nightWorkerObj) {
+                    initNightRate = initDayRate;
+                }
+                const initTimeMins = parseFloat(op.default_time_mins) || parseFloat(op.estimated_minutes) || 0;
+                const initDayLabour = isMinuteModeRow ? (initDayQty * initTimeMins * initDayRate) : (initDayQty * initDayRate);
+                const initNightLabour = isMinuteModeRow ? (initNightQty * initTimeMins * initNightRate) : (initNightQty * initNightRate);
                 const initialTotalLabour = (initDayLabour + initNightLabour).toFixed(2);
                 const opEntries = op.entries || [];
                 const hasSavedEntries = (opEntries.length > 0 || op.good_done > 0);
@@ -2890,6 +2922,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     data-op-id="${op.operation_id}"
                     data-pending="${op.pending_balance}"
                     data-max-avail="${maxAvail}"
+                    data-op-default-rate="${parseFloat(op.default_rate) || 0}"
+                    data-is-operator="${op.is_operator_op ? '1' : '0'}"
+                    data-is-minute="${isMinuteModeRow ? '1' : '0'}"
                     data-prev-name="${escapeHtml(op.predecessor_op_name || '')}"
                     data-prev-good="${op.predecessor_good_done || 0}"
                     data-total="${op.required_qty}"
@@ -2970,17 +3005,35 @@ document.addEventListener('DOMContentLoaded', function() {
                         ` : ''}
                     </td>
                     <td class="text-center">
-                        <div class="input-group input-group-sm mx-auto" style="max-width: 125px;">
-                            <span class="input-group-text px-1 bg-warning-subtle text-warning-emphasis border-warning-subtle day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.72rem;" title="Day Shift Good Pcs">☀️</span>
-                            <input type="number" class="form-control form-control-sm text-center fw-bold input-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
-                                   value="${initDayQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
-                                   ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                        <div class="d-flex align-items-center justify-content-center gap-1 flex-nowrap">
+                            <div class="input-group input-group-sm" style="width: 96px;">
+                                <span class="input-group-text px-1 bg-warning-subtle text-warning-emphasis border-warning-subtle day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.7rem;" title="Day Shift Good Pcs">☀️</span>
+                                <input type="number" class="form-control form-control-sm px-1 text-center fw-bold input-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
+                                       value="${initDayQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
+                                       ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                            </div>
+                            <div class="input-group input-group-sm flex-nowrap op-time-wrap ${isMinuteModeRow ? '' : 'd-none'}" style="width: 82px;" title="Day Time (min/pc) — changing this syncs Night Time until Night is manually edited">
+                                <span class="input-group-text px-1 bg-info-subtle text-info-emphasis border-info-subtle" style="font-size: 0.68rem;">⏱️</span>
+                                <input type="number" class="form-control form-control-sm px-1 text-center fw-bold input-time-mins text-dark" 
+                                       value="${initTimeMins > 0 ? initTimeMins : '0'}" min="0" step="0.1" onfocus="this.select()"
+                                       ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <span class="input-group-text px-1 text-muted" style="font-size: 0.65rem;">m</span>
+                            </div>
                         </div>
-                        <div class="input-group input-group-sm mx-auto mt-1 night-qty-wrap ${isDoubleMode ? '' : 'd-none'}" style="max-width: 125px;">
-                            <span class="input-group-text px-1 bg-primary-subtle text-primary border-primary-subtle" style="font-size: 0.72rem;" title="Night Shift Good Pcs">🌙</span>
-                            <input type="number" class="form-control form-control-sm text-center fw-bold input-night-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
-                                   value="${initNightQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
-                                   ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                        <div class="d-flex align-items-center justify-content-center gap-1 flex-nowrap mt-1 night-qty-wrap ${isDoubleMode ? '' : 'd-none'}">
+                            <div class="input-group input-group-sm" style="width: 96px;">
+                                <span class="input-group-text px-1 bg-primary-subtle text-primary border-primary-subtle" style="font-size: 0.7rem;" title="Night Shift Good Pcs">🌙</span>
+                                <input type="number" class="form-control form-control-sm px-1 text-center fw-bold input-night-good-qty ${isBlocked ? 'bg-light text-muted' : 'text-primary'} fs-6" 
+                                       value="${initNightQty}" min="0" max="${maxAvail}" step="1" onfocus="this.select()"
+                                       ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                            </div>
+                            <div class="input-group input-group-sm flex-nowrap op-time-wrap night-time-wrap ${isMinuteModeRow ? '' : 'd-none'}" style="width: 82px;" title="Night Time (min/pc) — independent once edited">
+                                <span class="input-group-text px-1 bg-primary-subtle text-primary border-primary-subtle" style="font-size: 0.68rem;">⏱️</span>
+                                <input type="number" class="form-control form-control-sm px-1 text-center fw-bold input-night-time-mins text-dark" 
+                                       value="${initTimeMins > 0 ? initTimeMins : '0'}" min="0" step="0.1" data-manual="0" onfocus="this.select()"
+                                       ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <span class="input-group-text px-1 text-muted" style="font-size: 0.65rem;">m</span>
+                            </div>
                         </div>
                         <div class="validation-hint mt-1" style="font-size: 0.65rem;">
                             ${isBlocked ? `
@@ -3010,13 +3063,16 @@ document.addEventListener('DOMContentLoaded', function() {
                             <div class="d-flex align-items-center justify-content-end gap-1 mb-1">
                                 <span class="day-shift-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.68rem;" title="Day Rate">☀️</span>
                                 <span class="text-muted small" style="font-size: 0.68rem;">Rs.</span>
-                                <input type="number" step="0.25" class="form-control form-control-sm px-1 text-end fw-bold input-rate" value="${initDayRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <input type="number" step="0.01" min="0" class="form-control form-control-sm px-1 text-end fw-bold input-rate" value="${initDayRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <span class="text-muted small rate-unit-tag" style="font-size: 0.65rem;">${isMinuteModeRow ? '/m' : ''}</span>
                             </div>
                             <div class="d-flex align-items-center justify-content-end gap-1 mb-1 night-rate-wrap ${isDoubleMode ? '' : 'd-none'}">
                                 <span style="font-size: 0.68rem;" title="Night Rate">🌙</span>
                                 <span class="text-muted small" style="font-size: 0.68rem;">Rs.</span>
-                                <input type="number" step="0.25" class="form-control form-control-sm px-1 text-end fw-bold input-night-rate" value="${initNightRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <input type="number" step="0.01" min="0" class="form-control form-control-sm px-1 text-end fw-bold input-night-rate" value="${initNightRate.toFixed(2)}" style="width: 65px; font-size: 0.78rem;" ${(isCompleted || isBlocked) ? 'disabled' : ''}>
+                                <span class="text-muted small rate-unit-tag" style="font-size: 0.65rem;">${isMinuteModeRow ? '/m' : ''}</span>
                             </div>
+                            <div class="formula-preview-hint text-muted mb-1 ${isMinuteModeRow ? '' : 'd-none'}" style="font-size: 0.63rem;"></div>
                             <span class="badge bg-success-subtle text-success fw-bold preview-labour-badge" style="font-size: 0.75rem;">
                                 Rs. ${initialTotalLabour}
                             </span>
@@ -3062,10 +3118,24 @@ document.addEventListener('DOMContentLoaded', function() {
                             : rowWorkers;
                         pool.forEach(w => {
                             const wIdNum = parseInt(w.id, 10);
-                            opts += `<option value="${w.id}" data-rate="${w.default_rate}" ${wIdNum === selInt ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.code)})</option>`;
+                            const wTypeE = String(w.worker_type || 'Piece Rate');
+                            opts += `<option value="${w.id}" data-rate="${w.default_rate}" data-minrate="${w.rate_per_minute}" data-worker-type="${escapeHtml(wTypeE)}" data-rate-basis="${escapeHtml(w.rate_basis || '')}" data-dept="${escapeHtml(w.department_name || '')}" ${wIdNum === selInt ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.code)})</option>`;
                         });
                         return opts;
                     };
+                    const getElWorkerMeta = (wId, fallbackRate) => {
+                        const idNum = parseInt(wId, 10) || 0;
+                        const wObj = idNum > 0 ? (rowWorkers.find(x => parseInt(x.id, 10) === idNum) || allWorkers.find(x => parseInt(x.id, 10) === idNum)) : null;
+                        if (!wObj) {
+                            return { isMin: isMinuteModeRow, rate: fallbackRate };
+                        }
+                        const isMin = isWorkerMinMode(wObj);
+                        const mRate = parseFloat(wObj.rate_per_minute) || 0;
+                        const pRate = parseFloat(wObj.default_rate) || 0;
+                        const rate = isMin ? (mRate > 0 ? mRate : (pRate > 0 ? pRate : fallbackRate)) : (pRate > 0 ? pRate : fallbackRate);
+                        return { isMin, rate };
+                    };
+                    const showElMintCol = isMinuteModeRow || !!op.is_operator_op;
 
                     op.elements.forEach(el => {
                         const ppp = parseFloat(el.pieces_per_palla) || 1.0;
@@ -3075,7 +3145,14 @@ document.addEventListener('DOMContentLoaded', function() {
                         const sNight = isDoubleMode ? (sTotal > 1 ? Math.floor(sTotal / 2) : 0) : 0;
                         totalSuggestedDayElPcs += sDay;
                         totalSuggestedNightElPcs += sNight;
-                        initialDrawerLabour += (rpp > 0 && ppp > 0) ? (((sDay + sNight) / ppp) * rpp) : ((sDay * initDayRate) + (sNight * initNightRate));
+                        const elDayMeta = getElWorkerMeta(el.op1_id || dayDefaultWorkerId, initDayRate);
+                        const elNightMeta = getElWorkerMeta(el.op2_id || nightDefaultWorkerId, initNightRate);
+                        const elSamInit = parseFloat(el.default_sam_minutes) || 0;
+                        const isPallaFixedInit = (rpp > 0 && ppp > 0);
+                        const elIsMinInit = !isPallaFixedInit && (isMinuteModeRow || elDayMeta.isMin || (isDoubleMode && elNightMeta.isMin));
+                        initialDrawerLabour += isPallaFixedInit
+                            ? (((sDay + sNight) / ppp) * rpp)
+                            : (elIsMinInit ? ((sDay * elSamInit * elDayMeta.rate) + (sNight * elSamInit * elNightMeta.rate)) : ((sDay * elDayMeta.rate) + (sNight * elNightMeta.rate)));
                     });
                     const elCanSave = ((!isCompleted && !isBlocked) || !!op.has_pending_elements);
 
@@ -3113,7 +3190,8 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     <th style="min-width: 120px;" class="bg-warning bg-opacity-10 text-dark fw-bold el-day-col-hdr">${isDoubleMode ? '☀️ Day Pcs' : 'Today Pieces'}</th>
                                                     <th style="min-width: 120px;" class="bg-primary bg-opacity-10 text-primary fw-bold el-night-col ${isDoubleMode ? '' : 'd-none'}">🌙 Night Pcs</th>
                                                     <th style="width: 90px;">Pallas Qty</th>
-                                                    <th style="width: 92px;">Rate</th>
+                                                    <th style="min-width: 112px;" class="el-mint-col ${showElMintCol ? '' : 'd-none'}">⏱️ Mint</th>
+                                                    <th style="min-width: 105px;">Rate</th>
                                                     <th class="text-end" style="min-width: 100px;">Labour</th>
                                                 </tr>
                                             </thead>
@@ -3127,13 +3205,29 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     const suggNightPcs = isDoubleMode ? (sTotal > 1 ? Math.floor(sTotal / 2) : 0) : 0;
                                                     const combinedSugg = suggDayPcs + suggNightPcs;
                                                     const suggPallas = (ppp > 1) ? (combinedSugg / ppp).toFixed(1) : '-';
-                                                    const elLabour = (rpp > 0 && ppp > 0) ? ((combinedSugg / ppp) * rpp).toFixed(2) : ((suggDayPcs * initDayRate) + (suggNightPcs * initNightRate)).toFixed(2);
                                                     const op1Pcs = parseInt(el.op1_pieces, 10) || 0;
                                                     const op2Pcs = parseInt(el.op2_pieces, 10) || 0;
                                                     const elPendVal = parseInt(el.pending_pieces, 10) || 0;
                                                     const elDoneVal = parseInt(el.done_pieces, 10) || 0;
                                                     const elDayDefaultId = el.op1_id ? parseInt(el.op1_id, 10) : dayDefaultWorkerId;
                                                     const elNightDefaultId = el.op2_id ? parseInt(el.op2_id, 10) : nightDefaultWorkerId;
+                                                    const elDayMeta = getElWorkerMeta(elDayDefaultId, initDayRate);
+                                                    const elNightMeta = getElWorkerMeta(elNightDefaultId, initNightRate);
+                                                    const isPallaFixed = (rpp > 0 && ppp > 0);
+                                                    const elIsMin = !isPallaFixed && (isMinuteModeRow || elDayMeta.isMin || (isDoubleMode && elNightMeta.isMin));
+                                                    const elInitMint = parseFloat(el.default_sam_minutes) > 0 ? parseFloat(el.default_sam_minutes) : 0;
+                                                    const elLabour = isPallaFixed
+                                                        ? ((combinedSugg / ppp) * rpp).toFixed(2)
+                                                        : (elIsMin
+                                                            ? ((suggDayPcs * elInitMint * elDayMeta.rate) + (suggNightPcs * elInitMint * elNightMeta.rate)).toFixed(2)
+                                                            : ((suggDayPcs * elDayMeta.rate) + (suggNightPcs * elNightMeta.rate)).toFixed(2));
+                                                    const elRateHtml = isPallaFixed
+                                                        ? `Rs. ${rpp.toFixed(2)}/Palla`
+                                                        : (elIsMin
+                                                            ? (isDoubleMode
+                                                                ? `<div class="fw-semibold text-dark">☀️ Rs. ${elDayMeta.rate.toFixed(2)}/m</div><div class="el-night-col text-primary fw-semibold">🌙 Rs. ${elNightMeta.rate.toFixed(2)}/m</div>`
+                                                                : `<span class="fw-semibold text-dark">Rs. ${elDayMeta.rate.toFixed(2)}/m</span>`)
+                                                            : `Rs. ${(elDayMeta.rate || elRate).toFixed(2)}/pc`);
 
                                                     return `
                                                     <tr class="el-entry-row" 
@@ -3236,8 +3330,22 @@ document.addEventListener('DOMContentLoaded', function() {
                                                         <td class="small text-muted el-palla-calc-cell">
                                                             ${ppp > 1 ? `<span class="fw-semibold text-dark el-pallas-val">${suggPallas}</span> Pallas` : `<span class="text-muted">-</span>`}
                                                         </td>
-                                                        <td class="small text-muted">
-                                                            ${rpp > 0 ? `Rs. ${rpp.toFixed(2)}/Palla` : `Rs. ${elRate.toFixed(2)}/pc`}
+                                                        <td class="el-mint-col ${showElMintCol ? '' : 'd-none'}">
+                                                            ${isPallaFixed ? `<span class="text-muted small">-</span>` : `
+                                                                <div class="input-group input-group-sm mx-auto" style="max-width: 102px;" title="Day time (minutes/pc)">
+                                                                    <span class="input-group-text px-1 bg-info-subtle text-info-emphasis el-day-mint-tag ${isDoubleMode ? '' : 'd-none'}" style="font-size: 0.65rem;">☀️</span>
+                                                                    <input type="number" step="0.1" min="0" class="form-control form-control-sm px-1 text-center fw-bold el-day-mint-input text-dark" value="${elInitMint}" ${(elPendVal <= 0 || isBlocked) ? 'disabled' : ''} onfocus="this.select()">
+                                                                    <span class="input-group-text px-1 text-muted" style="font-size: 0.63rem;">m</span>
+                                                                </div>
+                                                                <div class="input-group input-group-sm mx-auto mt-1 el-night-col ${isDoubleMode ? '' : 'd-none'}" style="max-width: 102px;" title="Night time (minutes/pc)">
+                                                                    <span class="input-group-text px-1 bg-primary-subtle text-primary" style="font-size: 0.65rem;">🌙</span>
+                                                                    <input type="number" step="0.1" min="0" class="form-control form-control-sm px-1 text-center fw-bold el-night-mint-input text-dark" value="${elInitMint}" data-manual="0" ${(elPendVal <= 0 || isBlocked) ? 'disabled' : ''} onfocus="this.select()">
+                                                                    <span class="input-group-text px-1 text-muted" style="font-size: 0.63rem;">m</span>
+                                                                </div>
+                                                            `}
+                                                        </td>
+                                                        <td class="small text-muted el-rate-cell">
+                                                            ${elRateHtml}
                                                         </td>
                                                         <td class="text-end fw-bold text-success el-row-labour">
                                                             Rs. ${elLabour}
@@ -3257,6 +3365,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     <td class="text-center text-primary el-night-col el-total-night-pcs-sum ${isDoubleMode ? '' : 'd-none'}">
                                                         ${totalSuggestedNightElPcs} pcs
                                                     </td>
+                                                    <td class="el-mint-col ${showElMintCol ? '' : 'd-none'}"></td>
                                                     <td colspan="2" class="text-end text-muted">Total Labour:</td>
                                                     <td class="text-end text-success fs-7 el-total-labour-sum">
                                                         Rs. ${initialDrawerLabour.toFixed(2)}
@@ -3330,6 +3439,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const opId = row.getAttribute('data-op-id');
             const inpGood = row.querySelector('.input-good-qty');
             const inpNightGood = row.querySelector('.input-night-good-qty');
+            const inpTimeMins = row.querySelector('.input-time-mins');
+            const inpNightTimeMins = row.querySelector('.input-night-time-mins');
+            const opTimeWraps = row.querySelectorAll('.op-time-wrap');
+            const formulaPreviewHint = row.querySelector('.formula-preview-hint');
             const rejInp = row.querySelector('.input-rej');
             const rewInp = row.querySelector('.input-rew');
             const inpRate = row.querySelector('.input-rate');
@@ -3347,6 +3460,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const drawerSaveBtn = drawerRow ? drawerRow.querySelector('.btn-save-from-drawer') : null;
 
             const isDoubleShiftRow = () => !!(shiftSelect && shiftSelect.value === 'Double Shift');
+            const isRowMinuteMode = () => row.getAttribute('data-is-minute') === '1';
 
             function updateSaveDisabledState(hasCapacityError) {
                 let hasElementError = false;
@@ -3358,6 +3472,23 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (drawerSaveBtn) drawerSaveBtn.disabled = disabled;
             }
 
+            const getSelectRateInfo = (sel, fallbackRate) => {
+                const isOpRow = row.getAttribute('data-is-operator') === '1';
+                const opt = (sel && sel.selectedIndex >= 0) ? sel.options[sel.selectedIndex] : null;
+                if (!opt || !opt.value) {
+                    return { isMin: isRowMinuteMode(), rate: fallbackRate };
+                }
+                const wT = (opt.getAttribute('data-worker-type') || '').toLowerCase();
+                const dR = parseFloat(opt.getAttribute('data-rate')) || 0;
+                const mR = parseFloat(opt.getAttribute('data-minrate')) || 0;
+                const dN = (opt.getAttribute('data-dept') || '').toLowerCase();
+                const rB = (opt.getAttribute('data-rate-basis') || '').toLowerCase();
+                const isDailyOrMo = wT.includes('daily') || wT.includes('month') || wT.includes('salary');
+                const isMin = !isDailyOrMo && (wT.includes('minute') || (isOpRow && (dR <= 0 || (mR > 0 && (dN.includes('operator') || dN.includes('knit') || rB === 'element_wise')))));
+                const rate = isMin ? (mR > 0 ? mR : (dR > 0 ? dR : fallbackRate)) : (dR > 0 ? dR : fallbackRate);
+                return { isMin, rate };
+            };
+
             // Bind element inputs inside drawer
             let recalcDrawerTotals = null;
             if (drawerRow) {
@@ -3365,6 +3496,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     const isDouble = isDoubleShiftRow();
                     const dayRateVal = parseFloat(inpRate ? inpRate.value : 0) || 0;
                     const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : dayRateVal) || 0;
+                    const rowMinMode = isRowMinuteMode();
 
                     let drawerDayLabourSum = 0;
                     let drawerNightLabourSum = 0;
@@ -3374,6 +3506,11 @@ document.addEventListener('DOMContentLoaded', function() {
                     drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
                         const dayInp = elTr.querySelector('.el-day-input');
                         const nightInp = elTr.querySelector('.el-night-input');
+                        const dayMintInp = elTr.querySelector('.el-day-mint-input');
+                        const nightMintInp = elTr.querySelector('.el-night-mint-input');
+                        const dWSel = elTr.querySelector('.el-day-worker-select');
+                        const nWSel = elTr.querySelector('.el-night-worker-select');
+                        const rateCell = elTr.querySelector('.el-rate-cell');
                         const elPend = parseInt(elTr.getAttribute('data-pending'), 10) || 0;
                         const ppp = parseFloat(elTr.getAttribute('data-ppp')) || 1.0;
                         const rpp = parseFloat(elTr.getAttribute('data-rpp')) || 0.00;
@@ -3417,9 +3554,26 @@ document.addEventListener('DOMContentLoaded', function() {
                             if (pVal) pVal.textContent = (combVal / ppp).toFixed(1);
                         }
 
-                        const dLab = (rpp > 0 && ppp > 0) ? ((dVal / ppp) * rpp) : (dVal * (dayRateVal > 0 ? dayRateVal : elFallbackRate));
-                        const nLab = (rpp > 0 && ppp > 0) ? ((nVal / ppp) * rpp) : (nVal * (nightRateVal > 0 ? nightRateVal : elFallbackRate));
+                        const isPallaFixed = (rpp > 0 && ppp > 0);
+                        const dInfo = getSelectRateInfo(dWSel, dayRateVal > 0 ? dayRateVal : elFallbackRate);
+                        const nInfo = getSelectRateInfo(nWSel, nightRateVal > 0 ? nightRateVal : elFallbackRate);
+                        const elIsMin = !isPallaFixed && (rowMinMode || dInfo.isMin || (isDouble && nInfo.isMin));
+                        const dMint = elIsMin ? Math.max(0, parseFloat(dayMintInp ? dayMintInp.value : 0) || 0) : 1;
+                        const nMint = elIsMin ? (isDouble ? Math.max(0, parseFloat(nightMintInp ? nightMintInp.value : dMint) || 0) : 0) : 1;
+
+                        const dLab = isPallaFixed ? ((dVal / ppp) * rpp) : (elIsMin ? (dVal * dMint * dInfo.rate) : (dVal * dInfo.rate));
+                        const nLab = isPallaFixed ? ((nVal / ppp) * rpp) : (elIsMin ? (nVal * nMint * nInfo.rate) : (nVal * nInfo.rate));
                         const elLab = dLab + nLab;
+
+                        if (rateCell && !isPallaFixed) {
+                            if (elIsMin) {
+                                rateCell.innerHTML = isDouble
+                                    ? `<div class="fw-semibold text-dark">☀️ Rs. ${dInfo.rate.toFixed(2)}/m</div><div class="el-night-col text-primary fw-semibold">🌙 Rs. ${nInfo.rate.toFixed(2)}/m</div>`
+                                    : `<span class="fw-semibold text-dark">Rs. ${dInfo.rate.toFixed(2)}/m</span>`;
+                            } else {
+                                rateCell.innerHTML = `Rs. ${dInfo.rate.toFixed(2)}/pc`;
+                            }
+                        }
 
                         const labCell = elTr.querySelector('.el-row-labour');
                         if (labCell) labCell.textContent = `Rs. ${elLab.toFixed(2)}`;
@@ -3461,6 +3615,22 @@ document.addEventListener('DOMContentLoaded', function() {
                         recalcDrawerTotals('night', this.closest('.el-entry-row'));
                     });
                 });
+                drawerRow.querySelectorAll('.el-day-mint-input').forEach(elMInp => {
+                    elMInp.addEventListener('input', function() {
+                        const tr = this.closest('.el-entry-row');
+                        const nMInp = tr ? tr.querySelector('.el-night-mint-input') : null;
+                        if (nMInp && nMInp.getAttribute('data-manual') !== '1') {
+                            nMInp.value = this.value;
+                        }
+                        recalcDrawerTotals('el_mint', tr);
+                    });
+                });
+                drawerRow.querySelectorAll('.el-night-mint-input').forEach(elMInp => {
+                    elMInp.addEventListener('input', function() {
+                        this.setAttribute('data-manual', '1');
+                        recalcDrawerTotals('el_night_mint', this.closest('.el-entry-row'));
+                    });
+                });
 
                 // Sync button inside drawer
                 const syncBtn = drawerRow.querySelector('.sync-el-from-main-btn');
@@ -3497,6 +3667,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 drawerRow.querySelectorAll('.el-day-worker-select, .el-night-worker-select').forEach(sel => {
                     sel.addEventListener('change', function() {
                         this.setAttribute('data-manual', '1');
+                        if (recalcDrawerTotals) recalcDrawerTotals('worker', this.closest('.el-entry-row'));
                     });
                 });
 
@@ -3524,6 +3695,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 }
                             }
                         });
+                        if (recalcDrawerTotals) recalcDrawerTotals('worker', null);
                     });
                 });
 
@@ -3747,9 +3919,23 @@ document.addEventListener('DOMContentLoaded', function() {
                     }
                 }
 
-                // Update labour preview from main fields
-                const dLabMain = dayVal * dayRateVal;
-                const nLabMain = nightVal * nightRateVal;
+                // Update labour preview from main fields (Minute Mode uses Day/Night Time × Rate × Qty)
+                const isMinMode = isRowMinuteMode();
+                const dayTimeVal = isMinMode ? Math.max(0, parseFloat(inpTimeMins ? inpTimeMins.value : 0) || 0) : 1;
+                const nightTimeVal = isMinMode ? Math.max(0, parseFloat(inpNightTimeMins ? inpNightTimeMins.value : dayTimeVal) || 0) : 1;
+                const dLabMain = isMinMode ? (dayVal * dayTimeVal * dayRateVal) : (dayVal * dayRateVal);
+                const nLabMain = isMinMode ? (nightVal * nightTimeVal * nightRateVal) : (nightVal * nightRateVal);
+                if (formulaPreviewHint) {
+                    if (isMinMode) {
+                        formulaPreviewHint.classList.remove('d-none');
+                        formulaPreviewHint.textContent = isDouble
+                            ? `☀️ ${dayTimeVal}m×${dayRateVal.toFixed(2)}×${dayVal} | 🌙 ${nightTimeVal}m×${nightRateVal.toFixed(2)}×${nightVal}`
+                            : `⏱️ ${dayTimeVal}m × Rs.${dayRateVal.toFixed(2)}/m × ${combinedVal}`;
+                    } else {
+                        formulaPreviewHint.classList.add('d-none');
+                        formulaPreviewHint.textContent = '';
+                    }
+                }
                 if (previewLabour) {
                     previewLabour.textContent = `Rs. ${(dLabMain + nLabMain).toFixed(2)}`;
                 }
@@ -3757,7 +3943,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (previewNightLabour) previewNightLabour.textContent = `Rs. ${nLabMain.toFixed(2)}`;
 
                 // Sync element drawer values when main Good Pcs changes (or defects auto-reduce good pcs)
-                if (drawerRow && source !== 'init' && source !== 'rate' && source !== 'night_rate') {
+                if (drawerRow && source !== 'init' && source !== 'rate' && source !== 'night_rate' && source !== 'time' && source !== 'night_time' && source !== 'worker') {
                     drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
                         const dInp = elTr.querySelector('.el-day-input');
                         const nInp = elTr.querySelector('.el-night-input');
@@ -3777,6 +3963,20 @@ document.addEventListener('DOMContentLoaded', function() {
 
             if (inpGood) inpGood.addEventListener('input', () => updateRowCalculations('day'));
             if (inpNightGood) inpNightGood.addEventListener('input', () => updateRowCalculations('night'));
+            if (inpTimeMins) {
+                inpTimeMins.addEventListener('input', () => {
+                    if (inpNightTimeMins && inpNightTimeMins.getAttribute('data-manual') !== '1') {
+                        inpNightTimeMins.value = inpTimeMins.value;
+                    }
+                    updateRowCalculations('time');
+                });
+            }
+            if (inpNightTimeMins) {
+                inpNightTimeMins.addEventListener('input', () => {
+                    inpNightTimeMins.setAttribute('data-manual', '1');
+                    updateRowCalculations('night_time');
+                });
+            }
             if (rejInp) rejInp.addEventListener('input', () => updateRowCalculations('defect'));
             if (rewInp) rewInp.addEventListener('input', () => updateRowCalculations('rework'));
             if (inpRate) inpRate.addEventListener('input', () => updateRowCalculations('rate'));
@@ -3793,11 +3993,24 @@ document.addEventListener('DOMContentLoaded', function() {
 
                     row.querySelectorAll('.day-shift-tag').forEach(el => el.classList.toggle('d-none', !isDouble));
                     row.querySelectorAll('.night-worker-wrap, .night-qty-wrap, .night-rate-wrap').forEach(el => el.classList.toggle('d-none', !isDouble));
+                    if (isDouble && inpTimeMins && inpNightTimeMins && inpNightTimeMins.getAttribute('data-manual') !== '1') {
+                        inpNightTimeMins.value = inpTimeMins.value;
+                    }
 
                     if (drawerRow) {
-                        drawerRow.querySelectorAll('.el-night-col').forEach(el => el.classList.toggle('d-none', !isDouble));
+                        drawerRow.querySelectorAll('.el-night-col, .el-day-mint-tag').forEach(el => el.classList.toggle('d-none', !isDouble));
                         const dayHdr = drawerRow.querySelector('.el-day-col-hdr');
                         if (dayHdr) dayHdr.textContent = isDouble ? '☀️ Day Pcs' : 'Today Pieces';
+                        if (isDouble) {
+                            drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                                const dM = elTr.querySelector('.el-day-mint-input');
+                                const nM = elTr.querySelector('.el-night-mint-input');
+                                if (dM && nM && nM.getAttribute('data-manual') !== '1') {
+                                    nM.value = dM.value;
+                                }
+                            });
+                        }
+                        if (recalcDrawerTotals) recalcDrawerTotals('shift', null);
                     }
 
                     // Adjust default qty smartly when toggling between Single & Double Shift
@@ -3825,38 +4038,47 @@ document.addEventListener('DOMContentLoaded', function() {
                 });
             }
 
+            function syncWorkerModeAndRate(selectEl, rateInpEl) {
+                const opt = selectEl && selectEl.selectedIndex >= 0 ? selectEl.options[selectEl.selectedIndex] : null;
+                if (!opt || !opt.value) return;
+                const opDefRate = parseFloat(row.getAttribute('data-op-default-rate')) || 0;
+                const selInfo = getSelectRateInfo(selectEl, opDefRate);
+                const dayInfo = getSelectRateInfo(workerSelect, opDefRate);
+                const nightInfo = getSelectRateInfo(nightWorkerSelect, opDefRate);
+                const keepMin = selInfo.isMin || dayInfo.isMin || (isDoubleShiftRow() && nightInfo.isMin);
+
+                row.setAttribute('data-is-minute', keepMin ? '1' : '0');
+                opTimeWraps.forEach(el => el.classList.toggle('d-none', !keepMin));
+                row.querySelectorAll('.rate-unit-tag').forEach(el => el.textContent = keepMin ? '/m' : '');
+                if (rateInpEl && selInfo.rate > 0) {
+                    rateInpEl.value = selInfo.rate.toFixed(2);
+                }
+                if (drawerRow) {
+                    drawerRow.querySelectorAll('.el-mint-col').forEach(el => el.classList.toggle('d-none', !keepMin && row.getAttribute('data-is-operator') !== '1'));
+                }
+                updateRowCalculations('worker');
+            }
+
             // Worker changes in row (sync non-overridden element worker dropdowns too)
             if (workerSelect) {
                 workerSelect.addEventListener('change', function() {
-                    const opt = this.options[this.selectedIndex];
-                    if (opt) {
-                        const optRate = parseFloat(opt.getAttribute('data-rate')) || 0;
-                        if (optRate > 0 && inpRate) {
-                            inpRate.value = optRate.toFixed(2);
-                            updateRowCalculations();
-                        }
-                    }
+                    syncWorkerModeAndRate(this, inpRate);
                     if (drawerRow) {
                         drawerRow.querySelectorAll('.el-day-worker-select[data-manual="0"]').forEach(elSel => {
                             elSel.value = this.value;
                         });
+                        if (recalcDrawerTotals) recalcDrawerTotals('worker', null);
                     }
                 });
             }
             if (nightWorkerSelect) {
                 nightWorkerSelect.addEventListener('change', function() {
-                    const opt = this.options[this.selectedIndex];
-                    if (opt) {
-                        const optRate = parseFloat(opt.getAttribute('data-rate')) || 0;
-                        if (optRate > 0 && inpNightRate) {
-                            inpNightRate.value = optRate.toFixed(2);
-                            updateRowCalculations();
-                        }
-                    }
+                    syncWorkerModeAndRate(this, inpNightRate);
                     if (drawerRow) {
                         drawerRow.querySelectorAll('.el-night-worker-select[data-manual="0"]').forEach(elSel => {
                             elSel.value = this.value;
                         });
+                        if (recalcDrawerTotals) recalcDrawerTotals('worker', null);
                     }
                 });
             }
@@ -3881,8 +4103,74 @@ document.addEventListener('DOMContentLoaded', function() {
                     const rewVal = parseInt(rewInp ? rewInp.value : 0, 10) || 0;
                     const rateVal = parseFloat(inpRate ? inpRate.value : 0) || 0.00;
                     const nightRateVal = parseFloat(inpNightRate ? inpNightRate.value : rateVal) || rateVal;
+                    const isMinMode = isRowMinuteMode();
+                    const dayTimeMinsVal = isMinMode ? Math.max(0, parseFloat(inpTimeMins ? inpTimeMins.value : 0) || 0) : 0;
+                    const nightTimeMinsVal = (isMinMode && isDouble) ? Math.max(0, parseFloat(inpNightTimeMins ? inpNightTimeMins.value : dayTimeMinsVal) || 0) : 0;
                     const shiftVal = shiftSelect ? shiftSelect.value : 'Day Shift';
                     const entryDateVal = deskEntryDate ? deskEntryDate.value : '';
+
+                    // Collect custom element pieces, minutes & per-element workers if drawer exists
+                    const dayElemObj = {};
+                    const nightElemObj = {};
+                    const dayElWorkerObj = {};
+                    const nightElWorkerObj = {};
+                    const dayElMintObj = {};
+                    const nightElMintObj = {};
+                    let hasCustomElements = false;
+                    let hasAnyDayElMint = false;
+                    let hasAnyNightElMint = false;
+                    if (drawerRow) {
+                        if (drawerRow.querySelector('.el-day-input.is-invalid, .el-night-input.is-invalid')) {
+                            alert('One or more Element Breakdown quantities exceed the pending balance. Please fix before saving.');
+                            drawerRow.classList.remove('d-none');
+                            return;
+                        }
+                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
+                            const elId = elTr.getAttribute('data-el-id');
+                            const dInp = elTr.querySelector('.el-day-input');
+                            const nInp = elTr.querySelector('.el-night-input');
+                            const dWSel = elTr.querySelector('.el-day-worker-select');
+                            const nWSel = elTr.querySelector('.el-night-worker-select');
+                            const dMInp = elTr.querySelector('.el-day-mint-input');
+                            const nMInp = elTr.querySelector('.el-night-mint-input');
+                            if (elId) {
+                                const dVal = parseInt(dInp ? dInp.value : 0, 10);
+                                dayElemObj[elId] = isNaN(dVal) ? 0 : dVal;
+                                if (dWSel && dWSel.value) {
+                                    dayElWorkerObj[elId] = parseInt(dWSel.value, 10);
+                                }
+                                if (dMInp) {
+                                    const dMV = Math.max(0, parseFloat(dMInp.value) || 0);
+                                    dayElMintObj[elId] = dMV;
+                                    if (dVal > 0 && dMV > 0) hasAnyDayElMint = true;
+                                }
+                                if (isDouble && nInp) {
+                                    const nVal = parseInt(nInp.value, 10);
+                                    nightElemObj[elId] = isNaN(nVal) ? 0 : nVal;
+                                    if (nWSel && nWSel.value) {
+                                        nightElWorkerObj[elId] = parseInt(nWSel.value, 10);
+                                    }
+                                    if (nMInp) {
+                                        const nMV = Math.max(0, parseFloat(nMInp.value) || 0);
+                                        nightElMintObj[elId] = nMV;
+                                        if (nVal > 0 && nMV > 0) hasAnyNightElMint = true;
+                                    }
+                                }
+                                hasCustomElements = true;
+                            }
+                        });
+                    }
+
+                    if (isMinMode && dayGoodVal > 0 && dayTimeMinsVal <= 0 && !hasAnyDayElMint) {
+                        alert('Please enter Day Time (minutes per piece) on the row or inside Element Breakdown Mint to calculate Time × Rate × Qty labour!');
+                        if (inpTimeMins) inpTimeMins.focus();
+                        return;
+                    }
+                    if (isMinMode && isDouble && nightGoodVal > 0 && nightTimeMinsVal <= 0 && !hasAnyNightElMint) {
+                        alert('Please enter Night Time (minutes per piece) on the row or inside Element Breakdown Mint to calculate Time × Rate × Qty labour!');
+                        if (inpNightTimeMins) inpNightTimeMins.focus();
+                        return;
+                    }
 
                     if (!isDouble && !workerId) {
                         alert('Please select a worker');
@@ -3920,42 +4208,6 @@ document.addEventListener('DOMContentLoaded', function() {
                         return;
                     }
 
-                    // Collect custom element pieces & per-element workers if drawer exists
-                    const dayElemObj = {};
-                    const nightElemObj = {};
-                    const dayElWorkerObj = {};
-                    const nightElWorkerObj = {};
-                    let hasCustomElements = false;
-                    if (drawerRow) {
-                        if (drawerRow.querySelector('.el-day-input.is-invalid, .el-night-input.is-invalid')) {
-                            alert('One or more Element Breakdown quantities exceed the pending balance. Please fix before saving.');
-                            drawerRow.classList.remove('d-none');
-                            return;
-                        }
-                        drawerRow.querySelectorAll('.el-entry-row').forEach(elTr => {
-                            const elId = elTr.getAttribute('data-el-id');
-                            const dInp = elTr.querySelector('.el-day-input');
-                            const nInp = elTr.querySelector('.el-night-input');
-                            const dWSel = elTr.querySelector('.el-day-worker-select');
-                            const nWSel = elTr.querySelector('.el-night-worker-select');
-                            if (elId) {
-                                const dVal = parseInt(dInp ? dInp.value : 0, 10);
-                                dayElemObj[elId] = isNaN(dVal) ? 0 : dVal;
-                                if (dWSel && dWSel.value) {
-                                    dayElWorkerObj[elId] = parseInt(dWSel.value, 10);
-                                }
-                                if (isDouble && nInp) {
-                                    const nVal = parseInt(nInp.value, 10);
-                                    nightElemObj[elId] = isNaN(nVal) ? 0 : nVal;
-                                    if (nWSel && nWSel.value) {
-                                        nightElWorkerObj[elId] = parseInt(nWSel.value, 10);
-                                    }
-                                }
-                                hasCustomElements = true;
-                            }
-                        });
-                    }
-
                     // Disable button and show spinner
                     const originalBtnContent = saveBtn.innerHTML;
                     saveBtn.disabled = true;
@@ -3974,6 +4226,15 @@ document.addEventListener('DOMContentLoaded', function() {
                         formData.append('rework_qty', rewVal);
                         formData.append('rate', rateVal);
                         formData.append('entry_date', entryDateVal);
+                        if (isMinMode) {
+                            formData.append('is_minute_mode', '1');
+                            formData.append('minutes_per_piece', dayTimeMinsVal);
+                            formData.append('worker_minute_rate', rateVal);
+                            if (isDouble) {
+                                formData.append('night_minutes_per_piece', nightTimeMinsVal);
+                                formData.append('night_worker_minute_rate', nightRateVal);
+                            }
+                        }
 
                         if (isDouble) {
                             formData.append('night_worker_id', nightWorkerId);
@@ -3983,9 +4244,11 @@ document.addEventListener('DOMContentLoaded', function() {
                         if (hasCustomElements) {
                             formData.append('elements', JSON.stringify(dayElemObj));
                             formData.append('element_workers', JSON.stringify(dayElWorkerObj));
+                            formData.append('element_minutes', JSON.stringify(dayElMintObj));
                             if (isDouble) {
                                 formData.append('night_elements', JSON.stringify(nightElemObj));
                                 formData.append('night_element_workers', JSON.stringify(nightElWorkerObj));
+                                formData.append('night_element_minutes', JSON.stringify(nightElMintObj));
                             }
                         }
 
@@ -5886,6 +6149,9 @@ document.addEventListener('DOMContentLoaded', function() {
                         opDoubleNightPieces.value = Math.max(0, remainingLotPieces - dayHalf);
                     }
 
+                    // Sync operator quantities and rates first (sets default operator dropdowns), then render elements with exact worker minute rate
+                    updateOperatorRatesAndQuantities();
+
                     if (data.elements) {
                         const dayInit = isDouble
                             ? (parseInt(opDoubleDayPieces && opDoubleDayPieces.dataset.userEdited ? opDoubleDayPieces.value : 0) || Math.ceil(remainingLotPieces / 2))
@@ -5946,9 +6212,6 @@ document.addEventListener('DOMContentLoaded', function() {
                     } else if (isOpMode) {
                         switchMode('operator_initial');
                     }
-
-                    // Sync operator quantities and rates
-                    updateOperatorRatesAndQuantities();
 
                     if (callback) callback();
                 }
@@ -7061,6 +7324,11 @@ document.addEventListener('DOMContentLoaded', function() {
             if (opDoubleDayMinRate) delete opDoubleDayMinRate.dataset.userEdited;
             if (opDoubleDayMinutes) delete opDoubleDayMinutes.dataset.userEdited;
             updateOperatorRatesAndQuantities();
+            if (currentOpLotData && currentOpLotData.elements) {
+                const dInit = parseInt(opDoubleDayPieces ? opDoubleDayPieces.value : 0) || 0;
+                const nInit = parseInt(opDoubleNightPieces ? opDoubleNightPieces.value : 0) || 0;
+                renderOperatorElements(currentOpLotData.elements, dInit, nInit);
+            }
         });
     }
     if (opDoubleNightWorker) {

@@ -105,6 +105,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['issue_remaining_mater
     redirect("modules/lots/view.php?id=$lotId#tab-materials");
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_lot') {
+    check_csrf();
+    $res = delete_lot_safely($db, $lotId);
+    set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
+    if ($res['ok']) {
+        redirect('modules/lots/index.php');
+    }
+    redirect("modules/lots/view.php?id=$lotId");
+}
+
 // Measurements update handler (Enterable & Editable from Lot Dashboard)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_measurements'])) {
     check_csrf();
@@ -476,9 +486,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <i class="bi bi-printer"></i>
                             <span>Job Sheet</span>
                         </a>
-                        <a href="<?= BASE_URL ?>modules/lots/edit.php?id=<?= $lot['id'] ?>" class="btn btn-outline-secondary btn-sm" title="Edit details / Design #">
+                        <a href="<?= BASE_URL ?>modules/lots/edit.php?id=<?= $lot['id'] ?>" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1" title="Edit Lot Details, Variants & Operators">
                             <i class="bi bi-pencil"></i>
+                            <span>Edit Lot</span>
                         </a>
+                        <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Lot <?= clean($lot['lot_number']) ?>? Any issued materials will be returned to stock. This cannot be undone.');">
+                            <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                            <input type="hidden" name="action" value="delete_lot">
+                            <button type="submit" class="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1" title="Delete Lot">
+                                <i class="bi bi-trash"></i>
+                                <span>Delete</span>
+                            </button>
+                        </form>
                         <!-- Status Changer Dropdown -->
                         <div class="dropdown">
                             <button class="btn btn-sm btn-outline-dark dropdown-toggle" type="button" data-bs-toggle="dropdown">

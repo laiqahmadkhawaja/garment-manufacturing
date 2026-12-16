@@ -803,7 +803,7 @@ if ($action === 'get_fast_sheet_data') {
     }
 
     // 2. Fetch all active workers for row worker changer + lookup by department / operation
-    $allWorkers = $db->query("SELECT w.id, w.name, w.code, w.worker_type, w.department_id, dep.name AS department_name, w.default_rate, w.rate_per_minute 
+    $allWorkers = $db->query("SELECT w.id, w.name, w.code, w.worker_type, w.rate_basis, w.department_id, dep.name AS department_name, w.default_rate, w.rate_per_minute 
                              FROM workers w 
                              LEFT JOIN departments dep ON w.department_id = dep.id 
                              WHERE w.is_active = 1 
@@ -833,6 +833,8 @@ if ($action === 'get_fast_sheet_data') {
     // 4. Query active lots with workflow steps
     $lotSql = "SELECT l.id AS lot_id, l.lot_number, l.lot_date, l.total_pieces, l.status AS lot_status,
                       l.shift_type, l.operator_id, l.night_operator_id,
+                      l.has_anatomy_variants, l.anatomy_breakdown,
+                      COALESCE(NULLIF(l.measurements_json, ''), d.measurements_json) AS lot_measurements_json,
                       l.product_id, p.name AS product_name, d.design_number, sz.name AS single_size_name
                FROM lots l
                JOIN products p ON l.product_id = p.id
@@ -851,6 +853,12 @@ if ($action === 'get_fast_sheet_data') {
     foreach ($activeLots as $l) {
         $lotId = (int)$l['lot_id'];
         $totPcs = (int)$l['total_pieces'];
+        $lotMeas = !empty($l['lot_measurements_json']) ? (json_decode($l['lot_measurements_json'], true) ?: []) : [];
+        $lotPlaMins = (float)($lotMeas['pla']['mins'] ?? 0.00);
+        $elSamStmt = $db->prepare("SELECT COALESCE(SUM(default_sam_minutes * COALESCE(NULLIF(quantity, 0), NULLIF(multiplier, 0), 1)), 0) FROM product_elements WHERE product_id = ?");
+        $elSamStmt->execute([$l['product_id']]);
+        $lotElemSamMins = (float)$elSamStmt->fetchColumn();
+        $lotDefaultSamMins = $lotElemSamMins > 0 ? round($lotElemSamMins, 2) : ($lotPlaMins > 0 ? round($lotPlaMins, 2) : 0.00);
 
         // Get operations for this lot
         $stepSql = "SELECT lws.sequence, o.id AS operation_id, o.name AS op_name, o.code AS op_code,
@@ -945,14 +953,17 @@ if ($action === 'get_fast_sheet_data') {
                 $opRStmt = $db->prepare("SELECT rate FROM operation_rates WHERE operation_id = ? AND worker_id = ? ORDER BY id DESC LIMIT 1");
                 $opRStmt->execute([$opId, $workerId]);
                 $custRate = $opRStmt->fetchColumn();
+                $wIsMinType = (stripos((string)($worker['worker_type'] ?? ''), 'minute') !== false);
                 if ($custRate !== false && $custRate !== null) {
                     $effRate = (float)$custRate;
+                } elseif ($wIsMinType && !empty($worker['rate_per_minute']) && (float)$worker['rate_per_minute'] > 0) {
+                    $effRate = (float)$worker['rate_per_minute'];
                 } elseif (!empty($worker['default_rate']) && (float)$worker['default_rate'] > 0) {
                     $effRate = (float)$worker['default_rate'];
                 } elseif (!empty($st['default_rate']) && (float)$st['default_rate'] > 0) {
                     $effRate = (float)$st['default_rate'];
-                } elseif (!empty($worker['rate_per_minute']) && (float)$worker['rate_per_minute'] > 0 && !empty($st['estimated_minutes'])) {
-                    $effRate = round((float)$st['estimated_minutes'] * (float)$worker['rate_per_minute'], 2);
+                } elseif (!empty($worker['rate_per_minute']) && (float)$worker['rate_per_minute'] > 0) {
+                    $effRate = (float)$worker['rate_per_minute'];
                 }
             } else {
                 $effRate = (float)($st['default_rate'] ?? 0.00);
@@ -974,7 +985,7 @@ if ($action === 'get_fast_sheet_data') {
             $elements = [];
             $hasPendingElements = false;
             if ($showElementBreakdown) {
-                $elemStmt = $db->prepare("SELECT pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla,
+                $elemStmt = $db->prepare("SELECT pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.default_sam_minutes,
                                                  MAX(loe.operator1_id) AS op1_id,
                                                  MAX(w1.name) AS op1_name,
                                                  MAX(loe.operator2_id) AS op2_id,
@@ -989,14 +1000,23 @@ if ($action === 'get_fast_sheet_data') {
                                           LEFT JOIN workers w1 ON loe.operator1_id = w1.id
                                           LEFT JOIN workers w2 ON loe.operator2_id = w2.id
                                           WHERE pe.product_id = ?
-                                          GROUP BY pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.sort_order
+                                          GROUP BY pe.id, pe.element_name, pe.quantity, pe.multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.default_sam_minutes, pe.sort_order
                                           ORDER BY pe.sort_order ASC, pe.id ASC");
                 $elemStmt->execute([$lotId, $l['product_id']]);
                 $elemRows = $elemStmt->fetchAll();
+                $lotAnatomyData = !empty($l['anatomy_breakdown']) ? (json_decode($l['anatomy_breakdown'], true) ?: []) : [];
+                $lotHasAnatomy = !empty($l['has_anatomy_variants']) && !empty($lotAnatomyData);
+                $calcReq = calculate_lot_element_requirements($elemRows, $totPcs, $lotHasAnatomy, $lotAnatomyData);
+                $calcReqById = [];
+                foreach ($calcReq['elements'] as $crEl) {
+                    if (!empty($crEl['id'])) $calcReqById[(int)$crEl['id']] = (int)$crEl['batch_required'];
+                }
 
                 foreach ($elemRows as $er) {
                     $m = (float)($er['quantity'] ?: $er['multiplier'] ?: 1.0);
-                    $reqPcs = (int)ceil($m * $totPcs);
+                    $erId = (int)$er['id'];
+                    $reqPcs = $calcReqById[$erId] ?? (int)ceil($m * $totPcs);
+                    $effMult = ($totPcs > 0 && $lotHasAnatomy) ? round($reqPcs / $totPcs, 4) : $m;
                     $donePcs = $isPalayPressOp ? (int)$er['palay_press_pieces'] : (int)$er['op_pieces'];
                     $elPending = max(0, $reqPcs - $donePcs);
                     if ($elPending > 0) $hasPendingElements = true;
@@ -1005,12 +1025,13 @@ if ($action === 'get_fast_sheet_data') {
                     $elRate = ($rpp > 0 && $ppp > 0) ? round($rpp / $ppp, 2) : $effRate;
 
                     $elements[] = [
-                        'id' => (int)$er['id'],
+                        'id' => $erId,
                         'element_name' => $er['element_name'],
-                        'multiplier' => $m,
+                        'multiplier' => $effMult,
                         'pieces_per_palla' => $ppp,
                         'pallas_per_garment' => (float)$er['pallas_per_garment'],
                         'rate_per_palla' => $rpp,
+                        'default_sam_minutes' => (float)($er['default_sam_minutes'] ?? 0),
                         'element_rate' => $elRate,
                         'required_pieces' => $reqPcs,
                         'done_pieces' => $donePcs,
@@ -1021,7 +1042,7 @@ if ($action === 'get_fast_sheet_data') {
                         'op1_pieces' => $isOperatorOp ? (int)$er['op1_pieces'] : 0,
                         'op2_pieces' => $isOperatorOp ? (int)$er['op2_pieces'] : 0,
                         'pending_pieces' => $elPending,
-                        'suggested_today' => min($elPending, (int)ceil($maxAvailable * $m))
+                        'suggested_today' => min($elPending, (int)ceil($maxAvailable * $effMult))
                     ];
                 }
             }
@@ -1060,6 +1081,8 @@ if ($action === 'get_fast_sheet_data') {
                 'predecessor_sequence' => $pred ? (float)$pred['sequence'] : null,
                 'predecessor_good_done' => $pred ? (int)$pred['good_done'] : $totPcs,
                 'default_rate' => $effRate,
+                'default_time_mins' => ($isOperatorOp && $lotDefaultSamMins > 0) ? $lotDefaultSamMins : (float)($st['estimated_minutes'] ?? 0.00),
+                'estimated_minutes' => (float)($st['estimated_minutes'] ?? 0.00),
                 'is_operator_op' => $isOperatorOp,
                 'is_palay_press_op' => $isPalayPressOp,
                 'is_cutting_op' => $isCuttingOp,
@@ -1143,6 +1166,13 @@ if ($action === 'save_fast_row_entry') {
     $reworkQty = max(0, (int)($input['rework_qty'] ?? 0));
     $dayRate = (float)($input['rate'] ?? 0.00);
     $nightRate = isset($input['night_rate']) ? (float)$input['night_rate'] : $dayRate;
+    $isMinuteMode = !empty($input['is_minute_mode']);
+    $hasPostedTimeMins = isset($input['minutes_per_piece']) && $input['minutes_per_piece'] !== '';
+    $postedTimeMins = $hasPostedTimeMins ? max(0.0, (float)$input['minutes_per_piece']) : null;
+    $hasPostedNightTimeMins = isset($input['night_minutes_per_piece']) && $input['night_minutes_per_piece'] !== '';
+    $postedNightTimeMins = $hasPostedNightTimeMins ? max(0.0, (float)$input['night_minutes_per_piece']) : $postedTimeMins;
+    $postedDayMinRate = isset($input['worker_minute_rate']) ? max(0.0, (float)$input['worker_minute_rate']) : 0.0;
+    $postedNightMinRate = isset($input['night_worker_minute_rate']) ? max(0.0, (float)$input['night_worker_minute_rate']) : $postedDayMinRate;
     $notes = trim($input['notes'] ?? 'Fast Desk Production Entry');
 
     $dayElements = $input['elements'] ?? [];
@@ -1160,6 +1190,14 @@ if ($action === 'save_fast_row_entry') {
     $nightElementWorkers = $input['night_element_workers'] ?? [];
     if (is_string($nightElementWorkers)) {
         $nightElementWorkers = json_decode($nightElementWorkers, true) ?: [];
+    }
+    $dayElementMinutes = $input['element_minutes'] ?? [];
+    if (is_string($dayElementMinutes)) {
+        $dayElementMinutes = json_decode($dayElementMinutes, true) ?: [];
+    }
+    $nightElementMinutes = $input['night_element_minutes'] ?? [];
+    if (is_string($nightElementMinutes)) {
+        $nightElementMinutes = json_decode($nightElementMinutes, true) ?: [];
     }
 
     $hasAnyElemQty = false;
@@ -1296,8 +1334,11 @@ if ($action === 'save_fast_row_entry') {
                 'rejected_qty' => $assignDefectsToDay ? $rejectedQty : 0,
                 'rework_qty' => $assignDefectsToDay ? $reworkQty : 0,
                 'rate' => $dayRate,
+                'min_rate' => $postedDayMinRate,
+                'time_mins' => $postedTimeMins,
                 'elements' => $dayElements,
                 'element_workers' => is_array($dayElementWorkers) ? $dayElementWorkers : [],
+                'element_minutes' => is_array($dayElementMinutes) ? $dayElementMinutes : [],
             ];
         }
         if ($nightGoodQty > 0 || $hasNightElemOnly || (!$assignDefectsToDay && ($rejectedQty > 0 || $reworkQty > 0))) {
@@ -1309,8 +1350,11 @@ if ($action === 'save_fast_row_entry') {
                 'rejected_qty' => !$assignDefectsToDay ? $rejectedQty : 0,
                 'rework_qty' => !$assignDefectsToDay ? $reworkQty : 0,
                 'rate' => $nightRate,
+                'min_rate' => $postedNightMinRate,
+                'time_mins' => $postedNightTimeMins,
                 'elements' => $nightElements,
                 'element_workers' => is_array($nightElementWorkers) ? $nightElementWorkers : [],
+                'element_minutes' => is_array($nightElementMinutes) ? $nightElementMinutes : [],
             ];
         }
     } else {
@@ -1322,8 +1366,13 @@ if ($action === 'save_fast_row_entry') {
             'rejected_qty' => $rejectedQty,
             'rework_qty' => $reworkQty,
             'rate' => $dayRate,
+            'min_rate' => $postedDayMinRate,
+            'time_mins' => $postedTimeMins,
             'elements' => $dayElements,
             'element_workers' => is_array($dayElementWorkers) ? $dayElementWorkers : [],
+            'element_minutes' => ($rawShift === 'Night Shift' && is_array($nightElementMinutes) && !empty($nightElementMinutes))
+                ? $nightElementMinutes
+                : (is_array($dayElementMinutes) ? $dayElementMinutes : []),
         ];
     }
 
@@ -1338,6 +1387,15 @@ if ($action === 'save_fast_row_entry') {
         $prodElements = $pElemsStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $estMins = (float)($op['estimated_minutes'] ?? 0.00);
+        if ($postedTimeMins !== null) {
+            $estMins = $postedTimeMins;
+        } elseif ($estMins <= 0 && !empty($prodElements)) {
+            $elSamTotal = 0.0;
+            foreach ($prodElements as $pelSam) {
+                $elSamTotal += (float)($pelSam['default_sam_minutes'] ?? 0) * (float)($pelSam['quantity'] ?: $pelSam['multiplier'] ?: 1.0);
+            }
+            if ($elSamTotal > 0) $estMins = round($elSamTotal, 2);
+        }
         $isCutting = (stripos($op['code'] ?? '', 'KATAI') !== false || stripos($op['name'], 'Cut') !== false || stripos($op['name'], 'Katai') !== false || stripos($op['dept_name'] ?? '', 'Cut') !== false || stripos($op['description'] ?? '', 'Cut') !== false);
         $isOperator = (!$isCutting && (stripos($op['code'] ?? '', 'OPERATOR') !== false || stripos($op['name'], 'Operator') !== false || stripos($op['name'], 'Knitt') !== false));
         $isPalayPress = (!$isCutting && !$isOperator && (stripos($op['code'] ?? '', 'PPRESS') !== false || stripos($op['name'], 'Palay') !== false || stripos($op['dept_name'] ?? '', 'Palay') !== false));
@@ -1379,14 +1437,24 @@ if ($action === 'save_fast_row_entry') {
             $rRej = (int)$run['rejected_qty'];
             $rRew = (int)$run['rework_qty'];
             $rRate = (float)$run['rate'];
+            $rMinRate = (float)($run['min_rate'] ?? 0);
+            $rTimeMins = (isset($run['time_mins']) && $run['time_mins'] !== null) ? (float)$run['time_mins'] : $estMins;
             $rElems = $run['elements'];
             $rElWorkers = $run['element_workers'] ?? [];
+            $rElMins = $run['element_minutes'] ?? [];
+
+            $hasAnyRunElMins = false;
+            if (is_array($rElMins)) {
+                foreach ($rElMins as $mChk) {
+                    if ((float)$mChk > 0) { $hasAnyRunElMins = true; break; }
+                }
+            }
 
             if ($rWorkerId > 0 && $rWorker) {
                 $workerCacheById[$rWorkerId] = $rWorker;
             }
 
-            // Detect whether different elements in this run are assigned to different workers (or element-only save)
+            // Detect whether different elements in this run are assigned to different workers (or element-only / per-element-minute save)
             $hasSplitElemWorkers = false;
             $hasRunElemQty = false;
             if (!$isCutting && !empty($rElems) && is_array($rElems) && !empty($prodElements)) {
@@ -1405,9 +1473,9 @@ if ($action === 'save_fast_row_entry') {
                 }
             }
 
-            // Build worker wage buckets (single bucket when same worker handles all; multi-bucket when elements split)
+            // Build worker wage buckets (single bucket when same worker handles all without per-element minutes; multi-bucket when elements split or per-element minutes given)
             $workerBuckets = [];
-            if ($hasSplitElemWorkers || ($rGood === 0 && $hasRunElemQty)) {
+            if ($hasSplitElemWorkers || ($hasAnyRunElMins && $hasRunElemQty) || ($rGood === 0 && $hasRunElemQty)) {
                 $elemCount = max(1, count($prodElements));
                 $anyPallaConfigured = false;
                 foreach ($prodElements as $pelTmp) {
@@ -1436,13 +1504,27 @@ if ($action === 'save_fast_row_entry') {
                     $wTypeB = (string)($bWorker['worker_type'] ?? 'Piece Rate');
                     $isDailyB = (stripos($wTypeB, 'daily') !== false || stripos($wTypeB, 'یومیہ') !== false);
                     $isMonthlyB = (stripos($wTypeB, 'month') !== false || stripos($wTypeB, 'ماہانہ') !== false || stripos($wTypeB, 'salary') !== false);
+                    $isMinuteB = (stripos($wTypeB, 'minute') !== false) || ($isOperator && !$isDailyB && !$isMonthlyB && (stripos($wTypeB, 'piece') === false || (float)($bWorker['default_rate'] ?? 0) <= 0 || (string)($bWorker['rate_basis'] ?? '') === 'element_wise'));
+                    $workerSavedMinR = (float)($bWorker['rate_per_minute'] ?? 0);
+                    $bMinRateB = ($bWId === $rWorkerId && $rMinRate > 0)
+                        ? $rMinRate
+                        : ($workerSavedMinR > 0 ? $workerSavedMinR : ($rMinRate > 0 ? $rMinRate : 2.50));
 
                     $rpp = (float)$pel['rate_per_palla'];
                     $ppp = (float)$pel['pieces_per_palla'];
+                    $elSamB = (float)($pel['default_sam_minutes'] ?? 0);
+                    $postedElMint = (isset($rElMins[$elId]) && (float)$rElMins[$elId] > 0) ? (float)$rElMins[$elId] : 0.0;
+                    $effElMint = $postedElMint > 0 ? $postedElMint : ($elSamB > 0 ? $elSamB : ($rTimeMins > 0 ? ($rTimeMins / $elemCount) : 0.0));
                     $elLab = 0.00;
+                    $elTotalMins = 0.0;
                     if (!$isDailyB && !$isMonthlyB) {
                         if ($rpp > 0 && $ppp > 0) {
                             $elLab = round(($elQty / $ppp) * $rpp, 2);
+                        } elseif ($isMinuteB || $postedElMint > 0) {
+                            if ($effElMint > 0) {
+                                $elTotalMins = round($elQty * $effElMint, 2);
+                                $elLab = round($elQty * $effElMint * $bMinRateB, 2);
+                            }
                         } else {
                             $bStageRate = ($bWId === $rWorkerId && $rRate > 0)
                                 ? $rRate
@@ -1452,20 +1534,29 @@ if ($action === 'save_fast_row_entry') {
                     }
 
                     if (!isset($workerBuckets[$bWId])) {
+                        $bucketRate = $isMinuteB
+                            ? round(($postedElMint > 0 ? $postedElMint : $rTimeMins) * $bMinRateB, 2)
+                            : (($bWId === $rWorkerId) ? $rRate : (((float)($bWorker['default_rate'] ?? 0) > 0) ? (float)$bWorker['default_rate'] : $rRate));
                         $workerBuckets[$bWId] = [
                             'worker' => $bWorker,
                             'labour' => 0.00,
                             'labels' => [],
                             'is_daily' => $isDailyB,
                             'is_monthly' => $isMonthlyB,
+                            'is_minute' => $isMinuteB,
+                            'min_rate' => $bMinRateB,
+                            'time_mins' => $rTimeMins,
+                            'total_minutes' => 0.0,
                             'good_qty' => ($bWId === $rWorkerId) ? $rGood : 0,
                             'rejected_qty' => ($bWId === $rWorkerId) ? $rRej : 0,
                             'rework_qty' => ($bWId === $rWorkerId) ? $rRew : 0,
-                            'rate' => ($bWId === $rWorkerId) ? $rRate : (((float)($bWorker['default_rate'] ?? 0) > 0) ? (float)$bWorker['default_rate'] : $rRate),
+                            'rate' => $bucketRate,
                         ];
                     }
                     $workerBuckets[$bWId]['labour'] += $elLab;
-                    $workerBuckets[$bWId]['labels'][] = "{$pel['element_name']} ({$elQty})";
+                    $workerBuckets[$bWId]['total_minutes'] += $elTotalMins;
+                    $mintNote = ($postedElMint > 0) ? " @ {$postedElMint}m" : '';
+                    $workerBuckets[$bWId]['labels'][] = "{$pel['element_name']} ({$elQty}{$mintNote})";
                 }
 
                 // Ensure primary worker bucket exists if main qty or defects were recorded
@@ -1500,10 +1591,17 @@ if ($action === 'save_fast_row_entry') {
                 }
                 unset($bRef);
             } else {
-                // Standard single-worker run path (preserves exact existing calculation)
+                // Standard single-worker run path (supports Minute Rate Time × Rate × Qty cleanly)
                 $workerType = (string)($rWorker['worker_type'] ?? 'Piece Rate');
                 $isDaily = (stripos($workerType, 'daily') !== false || stripos($workerType, 'یومیہ') !== false);
                 $isMonthly = (stripos($workerType, 'month') !== false || stripos($workerType, 'ماہانہ') !== false || stripos($workerType, 'salary') !== false);
+                $isMinuteRun = (stripos($workerType, 'minute') !== false)
+                    || ($isOperator && !$isDaily && !$isMonthly && (stripos($workerType, 'piece') === false || (float)($rWorker['default_rate'] ?? 0) <= 0 || (string)($rWorker['rate_basis'] ?? '') === 'element_wise' || $isMinuteMode))
+                    || ($isMinuteMode && !$isDaily && !$isMonthly && stripos($workerType, 'piece') === false);
+                $runMinRate = $isMinuteRun
+                    ? ($rMinRate > 0 ? $rMinRate : ((float)($rWorker['rate_per_minute'] ?? 0) > 0 ? (float)$rWorker['rate_per_minute'] : ($rRate > 0 ? $rRate : 2.50)))
+                    : (float)($rWorker['rate_per_minute'] ?? 2.50);
+                $effectiveSaveRate = $rRate;
                 $labourAmount = 0.00;
 
                 if ($isDaily) {
@@ -1515,7 +1613,12 @@ if ($action === 'save_fast_row_entry') {
                 } elseif ($isMonthly) {
                     $labourAmount = 0.00;
                 } elseif ($rGood > 0) {
-                    $labourAmount = round($rGood * $rRate, 2);
+                    if ($isMinuteRun) {
+                        $effectiveSaveRate = ($rTimeMins > 0) ? round($rTimeMins * $runMinRate, 2) : $runMinRate;
+                        $labourAmount = round($rGood * $rTimeMins * $runMinRate, 2);
+                    } else {
+                        $labourAmount = round($rGood * $rRate, 2);
+                    }
                     if (!$isCutting && !empty($rElems) && is_array($rElems) && !empty($prodElements)) {
                         $hasPallaRates = false;
                         $elemLabourSum = 0.00;
@@ -1541,10 +1644,13 @@ if ($action === 'save_fast_row_entry') {
                     'labels' => [],
                     'is_daily' => $isDaily,
                     'is_monthly' => $isMonthly,
+                    'is_minute' => $isMinuteRun,
+                    'min_rate' => $runMinRate,
+                    'time_mins' => $rTimeMins,
                     'good_qty' => $rGood,
                     'rejected_qty' => $rRej,
                     'rework_qty' => $rRew,
-                    'rate' => $rRate,
+                    'rate' => $effectiveSaveRate,
                 ];
             }
 
@@ -1556,6 +1662,8 @@ if ($action === 'save_fast_row_entry') {
                 $bRate = (float)$bData['rate'];
                 $bLabour = (float)$bData['labour'];
                 $bIsDaily = (bool)$bData['is_daily'];
+                $bIsMinute = !empty($bData['is_minute']);
+                $entryMins = isset($bData['time_mins']) ? (float)$bData['time_mins'] : $estMins;
                 $bNotes = !empty($bData['labels'])
                     ? trim($notes . ' | Elements: ' . implode(', ', $bData['labels']))
                     : $notes;
@@ -1563,15 +1671,20 @@ if ($action === 'save_fast_row_entry') {
                 // 2. Insert Production Entry
                 $baseDocNum = generate_doc_number('PE-', 'production_entries', 'entry_number');
                 $entryNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', $baseDocNum);
-                $minRate = (float)($bWorker['rate_per_minute'] ?? 2.50);
-                $totalMins = round($bGood * $estMins, 2);
+                $minRate = isset($bData['min_rate']) ? (float)$bData['min_rate'] : (float)($bWorker['rate_per_minute'] ?? 2.50);
+                $totalMins = (isset($bData['total_minutes']) && (float)$bData['total_minutes'] > 0)
+                    ? round((float)$bData['total_minutes'], 2)
+                    : round($bGood * $entryMins, 2);
+                if ($totalMins > 0 && $bGood > 0 && isset($bData['total_minutes']) && (float)$bData['total_minutes'] > 0) {
+                    $entryMins = round($totalMins / $bGood, 2);
+                }
                 $qtyReceived = $bGood + $bRej + $bRew;
 
                 $insPe->execute([
                     $entryNum, $entryDate, $lotId, $operationId, $bWorkerId, $rShift,
                     $lot['single_size_id'] ?: null,
                     $qtyReceived, $bGood, $bRej, $bRew,
-                    $bRate, $estMins, $minRate, $totalMins, $bLabour,
+                    $bRate, $entryMins, $minRate, $totalMins, $bLabour,
                     $bNotes, $_SESSION['user_id'] ?? null
                 ]);
                 $entryId = (int)$db->lastInsertId();
@@ -1629,13 +1742,21 @@ if ($action === 'save_fast_row_entry') {
                ->execute([$lotId, $_SESSION['user_id'] ?? null]);
         }
 
-        // 7. Elements Sync (Operator, Palay Press, or Cutting background tally — preserving per-element worker attribution)
+        // 7. Elements Sync (Operator, Palay Press, or Cutting background tally — preserving per-element worker attribution & minutes)
         if ($isCutting || $isOperator || $isPalayPress) {
             ensure_palay_press_column($db);
+            $saveLotAnatomyData = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
+            $saveLotHasAnatomy = !empty($lot['has_anatomy_variants']) && !empty($saveLotAnatomyData);
+            $saveCalcReq = calculate_lot_element_requirements($prodElements, (int)$lot['total_pieces'], $saveLotHasAnatomy, $saveLotAnatomyData);
+            $saveReqById = [];
+            foreach ($saveCalcReq['elements'] as $crEl) {
+                if (!empty($crEl['id'])) $saveReqById[(int)$crEl['id']] = (int)$crEl['batch_required'];
+            }
+
             foreach ($prodElements as $pEl) {
                 $elId = (int)$pEl['id'];
                 $mult = (float)($pEl['quantity'] ?: $pEl['multiplier'] ?: 1.0);
-                $reqPcs = (int)ceil($mult * (int)$lot['total_pieces']);
+                $reqPcs = $saveReqById[$elId] ?? (int)ceil($mult * (int)$lot['total_pieces']);
 
                 if ($isCombinedDouble) {
                     $dayElPcs = ($dayGoodQty > 0 || isset($dayElements[$elId]))
@@ -1653,6 +1774,10 @@ if ($action === 'save_fast_row_entry') {
                 }
 
                 if ($combinedElPcs <= 0) continue;
+
+                $dayElMintVal = isset($dayElementMinutes[$elId]) ? max(0.0, (float)$dayElementMinutes[$elId]) : 0.0;
+                $nightElMintVal = isset($nightElementMinutes[$elId]) ? max(0.0, (float)$nightElementMinutes[$elId]) : $dayElMintVal;
+                $elMinsSpentInc = round(($dayElPcs * $dayElMintVal) + ($nightElPcs * $nightElMintVal), 2);
 
                 $elDayWorkerId = (!empty($dayElementWorkers[$elId]) && (int)$dayElementWorkers[$elId] > 0)
                     ? (int)$dayElementWorkers[$elId]
@@ -1682,8 +1807,9 @@ if ($action === 'save_fast_row_entry') {
                         $op1Id = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : $existing['operator1_id'];
                         $op2Id = ($nightElPcs > 0 && $elNightWorkerId > 0) ? $elNightWorkerId : $existing['operator2_id'];
                         $newTot = min($reqPcs, $p1 + $p2);
-                        $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?, total_pieces = ?, entry_date = ? WHERE id = ?")
-                           ->execute([$op1Id, $p1, $op2Id, $p2, $newTot, $entryDate, $existing['id']]);
+                        $newMinsSpent = round((float)($existing['minutes_spent'] ?? 0) + $elMinsSpentInc, 2);
+                        $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?, total_pieces = ?, minutes_spent = ?, entry_date = ? WHERE id = ?")
+                           ->execute([$op1Id, $p1, $op2Id, $p2, $newTot, $newMinsSpent, $entryDate, $existing['id']]);
                     }
                 } else {
                     if ($isCutting) {
@@ -1699,8 +1825,8 @@ if ($action === 'save_fast_row_entry') {
                         $op1 = ($dayElPcs > 0 && $elDayWorkerId > 0) ? $elDayWorkerId : null;
                         $op2 = ($nightElPcs > 0 && $elNightWorkerId > 0) ? $elNightWorkerId : null;
                         $newTot = min($reqPcs, $dayElPcs + $nightElPcs);
-                        $db->prepare("INSERT INTO lot_operator_element_entries (lot_id, element_id, entry_date, operator1_id, operator1_pieces, operator2_id, operator2_pieces, total_pieces, required_pieces, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                           ->execute([$lotId, $elId, $entryDate, $op1, $dayElPcs, $op2, $nightElPcs, $newTot, $reqPcs, $_SESSION['user_id'] ?? null]);
+                        $db->prepare("INSERT INTO lot_operator_element_entries (lot_id, element_id, entry_date, operator1_id, operator1_pieces, operator2_id, operator2_pieces, total_pieces, required_pieces, minutes_spent, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                           ->execute([$lotId, $elId, $entryDate, $op1, $dayElPcs, $op2, $nightElPcs, $newTot, $reqPcs, $elMinsSpentInc, $_SESSION['user_id'] ?? null]);
                     }
                 }
             }
@@ -2374,6 +2500,15 @@ if ($action === 'reassign_element_worker') {
                     $baseDoc = generate_doc_number('PE-', 'production_entries', 'entry_number');
                     $entryNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', $baseDoc);
                     $estMins = (float)($op['estimated_minutes'] ?? 0.00);
+        if ($postedTimeMins !== null) {
+            $estMins = $postedTimeMins;
+        } elseif ($estMins <= 0 && !empty($prodElements)) {
+            $elSamTotal = 0.0;
+            foreach ($prodElements as $pelSam) {
+                $elSamTotal += (float)($pelSam['default_sam_minutes'] ?? 0) * (float)($pelSam['quantity'] ?: $pelSam['multiplier'] ?: 1.0);
+            }
+            if ($elSamTotal > 0) $estMins = round($elSamTotal, 2);
+        }
                     $minRate = (float)($newWorker['rate_per_minute'] ?? 2.50);
                     $effRate = ($rpp > 0 && $ppp > 0) ? round($rpp / $ppp, 2) : ((float)($newWorker['default_rate'] ?? 0) ?: (float)($op['default_rate'] ?? 0));
                     $noteStr = "Element Reassignment: {$elName} ({$pieces} pcs)";

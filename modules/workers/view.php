@@ -25,6 +25,17 @@ if (!$worker) {
 $pageTitle = $worker['name'] . " - Worker Profile";
 $activeNav = 'workers';
 
+// Delete Worker safely
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_worker') {
+    check_csrf();
+    $res = delete_worker_safely($db, $workerId);
+    set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
+    if ($res['ok']) {
+        redirect('modules/workers/index.php');
+    }
+    redirect("modules/workers/view.php?id=$workerId");
+}
+
 // Quick update minute rate
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_minute_rate') {
     check_csrf();
@@ -187,7 +198,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
                     </div>
 
-                    <div class="d-flex gap-2">
+                    <div class="d-flex gap-2 flex-wrap">
                         <a href="<?= BASE_URL ?>modules/workers/edit.php?id=<?= $worker['id'] ?>" class="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1 shadow-xs">
                             <i class="bi bi-pencil-square"></i>
                             <span>Edit Profile</span>
@@ -200,6 +211,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <i class="bi bi-printer"></i>
                             <span>Print Statement</span>
                         </a>
+                        <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Worker <?= clean($worker['name']) ?> (<?= clean($worker['code']) ?>)? This cannot be undone.');">
+                            <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                            <input type="hidden" name="action" value="delete_worker">
+                            <button type="submit" class="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1" title="Delete Worker">
+                                <i class="bi bi-trash"></i>
+                                <span>Delete</span>
+                            </button>
+                        </form>
                     </div>
                 </div>
 

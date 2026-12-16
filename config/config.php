@@ -644,11 +644,16 @@ function calculate_lot_element_requirements(array $productElements, int $totalPi
         $name = trim($pe['element_name'] ?? '');
         $qtyPerUnit = (float)($pe['quantity'] ?? 1.0);
         $isSleeve = (bool)preg_match('/(sleeve|بازو|bazu|aasteen|آستین)/iu', $name);
+        $isNeck = (bool)preg_match('/(neck|gala|collar|گلا)/iu', $name);
 
         if ($hasAnatomyVariants && $isSleeve) {
             $targetPieces = $sleevedQty;
             $batchCut = (int)round($qtyPerUnit * $sleevedQty);
             $calcNote = "For {$sleevedQty} sleeved pieces ({$qtyPerUnit} × {$sleevedQty} = {$batchCut})";
+        } elseif ($hasAnatomyVariants && $isNeck && $qtyPerUnit <= 1.0 && $sleevelessQty > 0) {
+            $targetPieces = $totalPieces;
+            $batchCut = (int)round(($qtyPerUnit * $sleevedQty) + (3.0 * $sleevelessQty));
+            $calcNote = "Sleeved ({$sleevedQty} × 1) + Sleeveless ({$sleevelessQty} × 3) = {$batchCut}";
         } else {
             $targetPieces = $totalPieces;
             $batchCut = (int)round($qtyPerUnit * $totalPieces);
@@ -1494,5 +1499,144 @@ function sync_lot_packing_inventory(PDO $db, int $lotId, ?int $preferredWhId = n
         'warehouse_name' => $whName,
         'deposited' => $deposited,
     ];
+}
+
+/**
+ * Safely delete a production lot when no dispatch, production, packing, or expense
+ * transactions block deletion; reverses any auto-issued raw material stock cleanly.
+ */
+function delete_lot_safely(PDO $db, int $lotId): array {
+    $lStmt = $db->prepare("SELECT * FROM lots WHERE id = ?");
+    $lStmt->execute([$lotId]);
+    $lot = $lStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        return ['ok' => false, 'message' => 'Lot not found.'];
+    }
+
+    $lotNum = $lot['lot_number'];
+    $chkDispatched = (int)$db->query("SELECT COUNT(*) FROM dispatch_items WHERE lot_id = " . (int)$lotId)->fetchColumn()
+        + (int)$db->query("SELECT COUNT(*) FROM dispatch_return_items WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    if ($chkDispatched > 0) {
+        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because customer dispatch/challan records exist."];
+    }
+
+    $chkProd = (int)$db->query("SELECT COUNT(*) FROM production_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $chkPack = (int)$db->query("SELECT COUNT(*) FROM packing_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    if ($chkProd > 0 || $chkPack > 0) {
+        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because production ($chkProd) or packing ($chkPack) entries exist. Delete/reverse those entries first."];
+    }
+
+    $chkStock = (int)$db->query("SELECT COUNT(*) FROM finished_goods_stock WHERE lot_id = " . (int)$lotId . " AND (current_stock > 0 OR dispatched_stock > 0)")->fetchColumn();
+    $chkExp = (int)$db->query("SELECT COUNT(*) FROM expenses WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    if ($chkStock > 0 || $chkExp > 0) {
+        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because finished goods stock or lot expenses exist."];
+    }
+
+    $db->beginTransaction();
+    try {
+        // Restore net raw material stock issued to this lot
+        $issStmt = $db->prepare("SELECT mii.material_id, SUM(mii.quantity) AS issued_qty
+                                 FROM material_issue_items mii
+                                 JOIN material_issues mi ON mii.issue_id = mi.id
+                                 WHERE mi.lot_id = ?
+                                 GROUP BY mii.material_id");
+        $issStmt->execute([$lotId]);
+        $retStmt = $db->prepare("SELECT mri.material_id, SUM(mri.quantity) AS returned_qty
+                                 FROM material_return_items mri
+                                 JOIN material_returns mr ON mri.return_id = mr.id
+                                 WHERE mr.lot_id = ?
+                                 GROUP BY mri.material_id");
+        $retStmt->execute([$lotId]);
+        $retMap = [];
+        foreach ($retStmt->fetchAll(PDO::FETCH_ASSOC) as $rr) {
+            $retMap[(int)$rr['material_id']] = (float)$rr['returned_qty'];
+        }
+        $restMatStmt = $db->prepare("UPDATE materials SET current_stock = current_stock + ? WHERE id = ?");
+        foreach ($issStmt->fetchAll(PDO::FETCH_ASSOC) as $ir) {
+            $matId = (int)$ir['material_id'];
+            $netOut = round((float)$ir['issued_qty'] - ($retMap[$matId] ?? 0.0), 4);
+            if ($netOut > 0) {
+                $restMatStmt->execute([$netOut, $matId]);
+            }
+        }
+
+        // Remove dependent rows safely
+        $db->prepare("DELETE mri FROM material_return_items mri JOIN material_returns mr ON mri.return_id = mr.id WHERE mr.lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM material_returns WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE mii FROM material_issue_items mii JOIN material_issues mi ON mii.issue_id = mi.id WHERE mi.lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM material_issues WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM inventory_transactions WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM stock_adjustments WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM finished_goods_stock WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM production_rejections WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM production_rework WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM worker_ledger WHERE lot_id = ?")->execute([$lotId]);
+        if ($db->query("SHOW TABLES LIKE 'production_adjustments'")->fetchColumn()) {
+            $db->prepare("DELETE FROM production_adjustments WHERE lot_id = ?")->execute([$lotId]);
+        }
+        $db->prepare("DELETE FROM lot_operator_element_entries WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM lot_workflow_steps WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM lot_status_history WHERE lot_id = ?")->execute([$lotId]);
+        $db->prepare("DELETE FROM lot_variants WHERE lot_id = ?")->execute([$lotId]);
+
+        $db->prepare("DELETE FROM lots WHERE id = ?")->execute([$lotId]);
+        log_audit('DELETE_LOT', 'lots', $lotId, $lot, null);
+
+        $db->commit();
+
+        if (!empty($lot['sketch_image']) && file_exists(__DIR__ . '/../' . $lot['sketch_image'])) {
+            @unlink(__DIR__ . '/../' . $lot['sketch_image']);
+        }
+
+        return ['ok' => true, 'message' => "Lot #$lotNum deleted successfully (and any allocated materials restored to stock)."];
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        return ['ok' => false, 'message' => "Failed to delete Lot #$lotNum: " . $e->getMessage()];
+    }
+}
+
+/**
+ * Safely delete an unused worker (or explain why ledger/production history protects deletion).
+ */
+function delete_worker_safely(PDO $db, int $workerId): array {
+    $wStmt = $db->prepare("SELECT * FROM workers WHERE id = ?");
+    $wStmt->execute([$workerId]);
+    $worker = $wStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$worker) {
+        return ['ok' => false, 'message' => 'Worker not found.'];
+    }
+
+    $wName = $worker['name'];
+    $chkProd = (int)$db->query("SELECT COUNT(*) FROM production_entries WHERE worker_id = " . (int)$workerId)->fetchColumn();
+    $chkPay = (int)$db->query("SELECT COUNT(*) FROM worker_payments WHERE worker_id = " . (int)$workerId)->fetchColumn();
+    $chkPack = (int)$db->query("SELECT COUNT(*) FROM packing_entries WHERE packing_worker_id = " . (int)$workerId)->fetchColumn();
+    $chkLedger = (int)$db->query("SELECT COUNT(*) FROM worker_ledger WHERE worker_id = " . (int)$workerId . " AND COALESCE(reference_type, '') != 'OPENING'")->fetchColumn();
+
+    if ($chkProd > 0 || $chkPay > 0 || $chkPack > 0 || $chkLedger > 0) {
+        return ['ok' => false, 'message' => "Cannot delete '$wName' because production entries, payments, or ledger records exist. Edit the worker and turn off 'Active Worker' to deactivate instead."];
+    }
+
+    $db->beginTransaction();
+    try {
+        $db->prepare("UPDATE lots SET operator_id = NULL WHERE operator_id = ?")->execute([$workerId]);
+        $db->prepare("UPDATE lots SET night_operator_id = NULL WHERE night_operator_id = ?")->execute([$workerId]);
+        $db->prepare("UPDATE lot_operator_element_entries SET operator1_id = NULL WHERE operator1_id = ?")->execute([$workerId]);
+        $db->prepare("UPDATE lot_operator_element_entries SET operator2_id = NULL WHERE operator2_id = ?")->execute([$workerId]);
+        $db->prepare("DELETE FROM worker_operations WHERE worker_id = ?")->execute([$workerId]);
+        $db->prepare("DELETE FROM operation_rates WHERE worker_id = ?")->execute([$workerId]);
+        $db->prepare("DELETE FROM worker_ledger WHERE worker_id = ?")->execute([$workerId]);
+        if ($db->query("SHOW TABLES LIKE 'worker_element_rates'")->fetchColumn()) {
+            $db->prepare("DELETE FROM worker_element_rates WHERE worker_id = ?")->execute([$workerId]);
+        }
+
+        $db->prepare("DELETE FROM workers WHERE id = ?")->execute([$workerId]);
+        log_audit('DELETE_WORKER', 'workers', $workerId, $worker, null);
+
+        $db->commit();
+        return ['ok' => true, 'message' => "Worker '$wName' ({$worker['code']}) deleted successfully."];
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        return ['ok' => false, 'message' => "Failed to delete worker '$wName': " . $e->getMessage()];
+    }
 }
 

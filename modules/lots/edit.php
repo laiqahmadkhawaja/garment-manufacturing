@@ -90,6 +90,31 @@ if (empty($operators)) {
     $operators = $db->query("SELECT id, code, name, worker_type FROM workers WHERE is_active = 1 ORDER BY name ASC")->fetchAll();
 }
 
+// Products, Colors, Sizes & Existing Variants for Full Lot Editing
+$products = $db->query("SELECT id, code, name FROM products WHERE is_active = 1 OR id = " . (int)$lot['product_id'] . " ORDER BY name ASC")->fetchAll();
+$colors = $db->query("SELECT id, color_code, name, hex_code FROM colors ORDER BY color_code ASC, name ASC")->fetchAll();
+$sizes = $db->query("SELECT id, code, name, sort_order FROM sizes ORDER BY sort_order ASC, id ASC")->fetchAll();
+
+$currentVariantsStmt = $db->prepare("SELECT lv.*, c.color_code AS c_code, c.name AS c_name, s.code AS s_code, s.name AS s_name FROM lot_variants lv LEFT JOIN colors c ON lv.color_id = c.id LEFT JOIN sizes s ON lv.size_id = s.id WHERE lv.lot_id = ? ORDER BY lv.id ASC");
+$currentVariantsStmt->execute([$lotId]);
+$currentVariants = $currentVariantsStmt->fetchAll();
+
+// Check if downstream production, packing, or dispatch work already exists
+$prodDoneStmt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ?");
+$prodDoneStmt->execute([$lotId]);
+$prodDoneQty = (int)$prodDoneStmt->fetchColumn();
+$packDoneStmt = $db->prepare("SELECT COALESCE(SUM(packed_qty), 0) FROM packing_entries WHERE lot_id = ?");
+$packDoneStmt->execute([$lotId]);
+$packDoneQty = (int)$packDoneStmt->fetchColumn();
+$dispDoneStmt = $db->prepare("SELECT COALESCE(SUM(quantity), 0) FROM dispatch_items WHERE lot_id = ?");
+$dispDoneStmt->execute([$lotId]);
+$dispDoneQty = (int)$dispDoneStmt->fetchColumn();
+$hasWorkStarted = ($prodDoneQty > 0 || $packDoneQty > 0 || $dispDoneQty > 0);
+
+$maxOpDoneStmt = $db->prepare("SELECT COALESCE(MAX(op_total), 0) FROM (SELECT SUM(good_qty) AS op_total FROM production_entries WHERE lot_id = ? GROUP BY operation_id) t");
+$maxOpDoneStmt->execute([$lotId]);
+$maxDoneQty = max((int)$maxOpDoneStmt->fetchColumn(), $packDoneQty, $dispDoneQty);
+
 // Existing anatomy breakdown
 $anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
 
@@ -126,6 +151,76 @@ $curScheme = $lotMeasurements['scheme'] ?? [
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     check_csrf();
+    $lotNumber = trim($_POST['lot_number'] ?? $lot['lot_number']);
+    $lotDate = !empty($_POST['lot_date']) ? trim($_POST['lot_date']) : $lot['lot_date'];
+    $productId = $hasWorkStarted ? (int)$lot['product_id'] : (int)($_POST['product_id'] ?? $lot['product_id']);
+    if ($lotNumber === '') {
+        set_flash('danger', 'Lot Number is required.');
+        redirect("modules/lots/edit.php?id=$lotId");
+    }
+    $dupStmt = $db->prepare("SELECT id FROM lots WHERE lot_number = ? AND id != ? LIMIT 1");
+    $dupStmt->execute([$lotNumber, $lotId]);
+    if ($dupStmt->fetch()) {
+        set_flash('danger', "Lot Number '{$lotNumber}' already exists on another lot.");
+        redirect("modules/lots/edit.php?id=$lotId");
+    }
+    if ($productId <= 0) {
+        $productId = (int)$lot['product_id'];
+    }
+
+    $variantItems = $_POST['variant_items'] ?? [];
+    $aggregatedVariants = [];
+    $uniqueColors = [];
+    $uniqueSizes = [];
+    $newTotalPieces = 0;
+
+    if (is_array($variantItems)) {
+        foreach ($variantItems as $row) {
+            $cid = (int)($row['color_id'] ?? 0);
+            $sid = (int)($row['size_id'] ?? 0);
+            $qty = (int)($row['quantity'] ?? 0);
+            if ($cid <= 0 || $sid <= 0 || $qty <= 0) {
+                continue;
+            }
+            $key = $cid . '_' . $sid;
+            if (!isset($aggregatedVariants[$key])) {
+                $cCode = trim((string)($row['color_code'] ?? ''));
+                if ($cCode === '') {
+                    foreach ($colors as $c) {
+                        if ((int)$c['id'] === $cid) {
+                            $cCode = $c['color_code'];
+                            break;
+                        }
+                    }
+                }
+                $aggregatedVariants[$key] = [
+                    'color_id'   => $cid,
+                    'color_code' => $cCode,
+                    'size_id'    => $sid,
+                    'quantity'   => 0,
+                ];
+            }
+            $aggregatedVariants[$key]['quantity'] += $qty;
+            $uniqueColors[$cid] = true;
+            $uniqueSizes[$sid] = true;
+            $newTotalPieces += $qty;
+        }
+    }
+
+    if ($newTotalPieces <= 0) {
+        set_flash('danger', 'Lot must have at least one Color & Size row with quantity greater than 0.');
+        redirect("modules/lots/edit.php?id=$lotId");
+    }
+    if ($newTotalPieces < $maxDoneQty) {
+        set_flash('danger', "Total pieces ({$newTotalPieces}) cannot be less than already produced, packed, or dispatched quantity ({$maxDoneQty}).");
+        redirect("modules/lots/edit.php?id=$lotId");
+    }
+
+    $newTotalColors = count($uniqueColors);
+    $newTotalSizes = count($uniqueSizes);
+    $newSizeMode = $newTotalSizes > 1 ? 'multi' : 'single';
+    $newSingleSizeId = $newTotalSizes === 1 ? (int)array_key_first($uniqueSizes) : null;
+
     $designNumber = trim($_POST['design_number'] ?? '');
     $supervisor = trim($_POST['supervisor_name'] ?? '');
     $machineName = trim($_POST['machine_name'] ?? 'CMS 430');
@@ -202,10 +297,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $db->beginTransaction();
     try {
-        $up = $db->prepare("UPDATE lots SET design_number = ?, supervisor_name = ?, expected_date = ?, instructions = ?, 
+        $up = $db->prepare("UPDATE lots SET lot_number = ?, lot_date = ?, product_id = ?, total_pieces = ?, total_colors = ?, total_sizes = ?, size_mode = ?, single_size_id = ?,
+                            design_number = ?, supervisor_name = ?, expected_date = ?, instructions = ?, 
                             shift_type = ?, machine_name = ?, operator_id = ?, night_operator_id = ?, sketch_image = ?, has_anatomy_variants = ?, anatomy_breakdown = ?, measurements_json = ? 
                             WHERE id = ?");
-        $up->execute([$designNumber ?: null, $supervisor, $expectedDate, $instructions, $shiftType, $machineName, $operatorId, $nightOperatorId, $sketchImagePath, $hasAnatomy, $anatomyBreakdown, $measurementsJson, $lotId]);
+        $up->execute([
+            $lotNumber, $lotDate, $productId, $newTotalPieces, $newTotalColors, $newTotalSizes, $newSizeMode, $newSingleSizeId,
+            $designNumber ?: null, $supervisor, $expectedDate, $instructions, $shiftType, $machineName, $operatorId, $nightOperatorId, $sketchImagePath, $hasAnatomy, $anatomyBreakdown, $measurementsJson, $lotId
+        ]);
+
+        $db->prepare("DELETE FROM lot_variants WHERE lot_id = ?")->execute([$lotId]);
+        $insVar = $db->prepare("INSERT INTO lot_variants (lot_id, color_id, color_code, size_id, quantity) VALUES (?, ?, ?, ?, ?)");
+        foreach ($aggregatedVariants as $v) {
+            $insVar->execute([$lotId, $v['color_id'], $v['color_code'], $v['size_id'], $v['quantity']]);
+        }
+
+        $db->prepare("UPDATE lot_operator_element_entries SET required_pieces = ? WHERE lot_id = ?")->execute([$newTotalPieces, $lotId]);
 
         log_audit('EDIT_LOT', 'lots', $lotId, [
             'design_number' => $lot['design_number'],
@@ -249,16 +356,202 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </a>
         </div>
 
-        <div class="card-modern shadow-sm" style="max-width: 800px;">
+        <div class="card-modern shadow-sm" style="max-width: 980px;">
             <div class="card-modern-header d-flex justify-content-between align-items-center">
                 <h6 class="fw-bold mb-0 text-dark">Lot Specifications (<?= clean($lot['product_name']) ?>)</h6>
-                <span class="badge bg-light text-primary border fw-bold"><?= number_format($lot['total_pieces']) ?> Total Pcs</span>
+                <span class="badge bg-light text-primary border fw-bold" id="headerTotalPcsBadge"><?= number_format($lot['total_pieces']) ?> Total Pcs</span>
             </div>
             <div class="card-modern-body">
                 <form method="POST" action="" enctype="multipart/form-data">
                     <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
 
                     <div class="row g-3">
+                        <div class="col-12 col-md-4">
+                            <label class="form-label fw-semibold">Lot Number <span class="text-danger">*</span></label>
+                            <input type="text" name="lot_number" class="form-control fw-bold" value="<?= clean($lot['lot_number']) ?>" required>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label fw-semibold">Lot Date <span class="text-danger">*</span></label>
+                            <input type="date" name="lot_date" class="form-control" value="<?= clean($lot['lot_date']) ?>" required>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label fw-semibold">Product <span class="text-danger">*</span></label>
+                            <?php if ($hasWorkStarted): ?>
+                            <select class="form-select bg-light" disabled title="Cannot change product after production/packing/dispatch has started">
+                                <?php foreach ($products as $p): ?>
+                                <option value="<?= $p['id'] ?>" <?= (int)$p['id'] === (int)$lot['product_id'] ? 'selected' : '' ?>><?= clean($p['name']) ?> (<?= clean($p['code']) ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                            <input type="hidden" name="product_id" value="<?= (int)$lot['product_id'] ?>">
+                            <?php else: ?>
+                            <select name="product_id" class="form-select" required>
+                                <?php foreach ($products as $p): ?>
+                                <option value="<?= $p['id'] ?>" <?= (int)$p['id'] === (int)$lot['product_id'] ? 'selected' : '' ?>><?= clean($p['name']) ?> (<?= clean($p['code']) ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                            <?php endif; ?>
+                        </div>
+
+                        <div class="col-12">
+                            <div class="border rounded p-3 bg-light">
+                                <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                                    <div>
+                                        <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-palette text-primary me-1"></i> Color & Size Quantities</h6>
+                                        <small class="text-muted">Edit colors, sizes, or piece counts.<?php if ($hasWorkStarted): ?> Minimum allowed total: <strong><?= number_format($maxDoneQty) ?> pcs</strong> (work already started).<?php endif; ?></small>
+                                    </div>
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span class="badge bg-primary fs-6" id="editVariantTotalBadge"><?= number_format($lot['total_pieces']) ?> pcs</span>
+                                        <button type="button" class="btn btn-sm btn-outline-primary" id="btnAddEditVariantRow">
+                                            <i class="bi bi-plus-lg"></i> Add Color / Size
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="table-responsive bg-white rounded border">
+                                    <table class="table table-sm align-middle mb-0" id="editVariantsTable">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th style="width: 38%;">Color / Shade</th>
+                                                <th style="width: 18%;">Code</th>
+                                                <th style="width: 24%;">Size</th>
+                                                <th style="width: 14%;">Pieces</th>
+                                                <th style="width: 6%;" class="text-end"></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="editVariantsBody">
+                                            <?php foreach ($currentVariants as $vIdx => $vRow): ?>
+                                            <tr class="edit-variant-row">
+                                                <td>
+                                                    <select name="variant_items[<?= $vIdx ?>][color_id]" class="form-select form-select-sm var-color-select" required>
+                                                        <option value="">-- Color --</option>
+                                                        <?php foreach ($colors as $c): ?>
+                                                        <option value="<?= $c['id'] ?>" data-code="<?= clean($c['color_code']) ?>" <?= (int)$c['id'] === (int)$vRow['color_id'] ? 'selected' : '' ?>>
+                                                            <?= clean($c['color_code']) ?> - <?= clean($c['name']) ?>
+                                                        </option>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                </td>
+                                                <td>
+                                                    <input type="text" name="variant_items[<?= $vIdx ?>][color_code]" class="form-control form-control-sm var-color-code bg-light" value="<?= clean($vRow['color_code'] ?: ($vRow['c_code'] ?? '')) ?>" readonly>
+                                                </td>
+                                                <td>
+                                                    <select name="variant_items[<?= $vIdx ?>][size_id]" class="form-select form-select-sm var-size-select" required>
+                                                        <option value="">-- Size --</option>
+                                                        <?php foreach ($sizes as $sz): ?>
+                                                        <option value="<?= $sz['id'] ?>" <?= (int)$sz['id'] === (int)$vRow['size_id'] ? 'selected' : '' ?>>
+                                                            <?= clean($sz['name']) ?> (<?= clean($sz['code']) ?>)
+                                                        </option>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                </td>
+                                                <td>
+                                                    <input type="number" name="variant_items[<?= $vIdx ?>][quantity]" class="form-control form-control-sm fw-bold var-qty-input" min="1" value="<?= (int)$vRow['quantity'] ?>" required>
+                                                </td>
+                                                <td class="text-end">
+                                                    <button type="button" class="btn btn-sm btn-outline-danger py-0 px-1 btn-remove-variant" title="Remove row">
+                                                        <i class="bi bi-x-lg"></i>
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                            <?php endforeach; ?>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                        <script>
+                        document.addEventListener('DOMContentLoaded', function() {
+                            const tbody = document.getElementById('editVariantsBody');
+                            const addBtn = document.getElementById('btnAddEditVariantRow');
+                            const totalBadge = document.getElementById('editVariantTotalBadge');
+                            const headerBadge = document.getElementById('headerTotalPcsBadge');
+                            const colorOptionsHtml = `<?php echo str_replace(["\n", "\r", "`"], ['', '', ''], implode('', array_map(function($c) {
+                                return '<option value="' . (int)$c['id'] . '" data-code="' . clean($c['color_code']) . '">' . clean($c['color_code']) . ' - ' . clean($c['name']) . '</option>';
+                            }, $colors))); ?>`;
+                            const sizeOptionsHtml = `<?php echo str_replace(["\n", "\r", "`"], ['', '', ''], implode('', array_map(function($s) {
+                                return '<option value="' . (int)$s['id'] . '">' . clean($s['name']) . ' (' . clean($s['code']) . ')</option>';
+                            }, $sizes))); ?>`;
+
+                            let nextIdx = <?= count($currentVariants) ?>;
+
+                            function recalcEditVariantTotals() {
+                                let sum = 0;
+                                tbody.querySelectorAll('.var-qty-input').forEach(inp => {
+                                    sum += Math.max(0, parseInt(inp.value, 10) || 0);
+                                });
+                                totalBadge.textContent = sum.toLocaleString() + ' pcs';
+                                if (headerBadge) headerBadge.textContent = sum.toLocaleString() + ' Total Pcs';
+                            }
+
+                            tbody.addEventListener('change', function(e) {
+                                if (e.target.classList.contains('var-color-select')) {
+                                    const opt = e.target.options[e.target.selectedIndex];
+                                    const codeInp = e.target.closest('tr').querySelector('.var-color-code');
+                                    if (codeInp) codeInp.value = opt ? (opt.getAttribute('data-code') || '') : '';
+                                }
+                                if (e.target.classList.contains('var-qty-input')) {
+                                    recalcEditVariantTotals();
+                                }
+                            });
+
+                            tbody.addEventListener('input', function(e) {
+                                if (e.target.classList.contains('var-qty-input')) {
+                                    recalcEditVariantTotals();
+                                }
+                            });
+
+                            tbody.addEventListener('click', function(e) {
+                                const rmBtn = e.target.closest('.btn-remove-variant');
+                                if (!rmBtn) return;
+                                if (tbody.querySelectorAll('.edit-variant-row').length <= 1) {
+                                    alert('At least one Color & Size row is required.');
+                                    return;
+                                }
+                                rmBtn.closest('tr').remove();
+                                recalcEditVariantTotals();
+                            });
+
+                            addBtn.addEventListener('click', function() {
+                                const idx = nextIdx++;
+                                const tr = document.createElement('tr');
+                                tr.className = 'edit-variant-row';
+                                tr.innerHTML = `
+                                    <td>
+                                        <select name="variant_items[${idx}][color_id]" class="form-select form-select-sm var-color-select" required>
+                                            <option value="">-- Color --</option>${colorOptionsHtml}
+                                        </select>
+                                    </td>
+                                    <td>
+                                        <input type="text" name="variant_items[${idx}][color_code]" class="form-control form-control-sm var-color-code bg-light" readonly>
+                                    </td>
+                                    <td>
+                                        <select name="variant_items[${idx}][size_id]" class="form-select form-select-sm var-size-select" required>
+                                            <option value="">-- Size --</option>${sizeOptionsHtml}
+                                        </select>
+                                    </td>
+                                    <td>
+                                        <input type="number" name="variant_items[${idx}][quantity]" class="form-control form-control-sm fw-bold var-qty-input" min="1" value="12" required>
+                                    </td>
+                                    <td class="text-end">
+                                        <button type="button" class="btn btn-sm btn-outline-danger py-0 px-1 btn-remove-variant" title="Remove row">
+                                            <i class="bi bi-x-lg"></i>
+                                        </button>
+                                    </td>`;
+                                tbody.appendChild(tr);
+                                recalcEditVariantTotals();
+                            });
+
+                            const shiftSel = document.getElementById('edit_shift_type');
+                            const nightWrap = document.getElementById('editNightOpContainer');
+                            if (shiftSel && nightWrap) {
+                                const syncNight = () => {
+                                    nightWrap.style.display = (shiftSel.value === 'Double Shift') ? '' : 'none';
+                                };
+                                shiftSel.addEventListener('change', syncNight);
+                                syncNight();
+                            }
+                        });
+                        </script>
+
                         <div class="col-12 col-md-6">
                             <label class="form-label fw-semibold">Design Number / Article Code</label>
                             <input type="text" name="design_number" class="form-control fw-bold text-primary" value="<?= clean($lot['design_number'] ?? '') ?>" placeholder="e.g. 904 or D-101 (Optional)">

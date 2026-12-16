@@ -7,9 +7,18 @@ require_once __DIR__ . '/../../config/auth.php';
 
 require_login();
 
+$db = get_db();
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_worker') {
+    check_csrf();
+    $delWorkerId = (int)($_POST['worker_id'] ?? 0);
+    $res = delete_worker_safely($db, $delWorkerId);
+    set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
+    redirect('modules/workers/index.php');
+}
+
 $pageTitle = 'Workers & Artisans';
 $activeNav = 'workers';
-$db = get_db();
 
 // Fetch workers with calculated earnings, payments and running balances
 $sql = "SELECT w.*, dep.name AS department_name,
@@ -133,19 +142,29 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             <?php endif; ?>
                                         </td>
                                         <td class="text-end">
-                                            <div class="btn-group">
-                                                <a href="<?= BASE_URL ?>modules/workers/view.php?id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Worker Profile & Ledger">
-                                                    <i class="bi bi-journal-text"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/workers/edit.php?id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Edit Worker Profile">
-                                                    <i class="bi bi-pencil-square"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/payments/create.php?worker_id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-success py-1 px-2" title="Record Payment">
-                                                    <i class="bi bi-cash"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/workers/statement.php?id=<?= $w['id'] ?>" target="_blank" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Print Worker Statement">
-                                                    <i class="bi bi-printer"></i>
-                                                </a>
+                                            <div class="d-inline-flex align-items-center gap-1">
+                                                <div class="btn-group">
+                                                    <a href="<?= BASE_URL ?>modules/workers/view.php?id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Worker Profile & Ledger">
+                                                        <i class="bi bi-journal-text"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/workers/edit.php?id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Edit Worker Profile">
+                                                        <i class="bi bi-pencil-square"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/payments/create.php?worker_id=<?= $w['id'] ?>" class="btn btn-sm btn-outline-success py-1 px-2" title="Record Payment">
+                                                        <i class="bi bi-cash"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/workers/statement.php?id=<?= $w['id'] ?>" target="_blank" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Print Worker Statement">
+                                                        <i class="bi bi-printer"></i>
+                                                    </a>
+                                                </div>
+                                                <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Worker <?= clean($w['name']) ?> (<?= clean($w['code']) ?>)? This cannot be undone.');">
+                                                    <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                                                    <input type="hidden" name="action" value="delete_worker">
+                                                    <input type="hidden" name="worker_id" value="<?= $w['id'] ?>">
+                                                    <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2" title="Delete Worker">
+                                                        <i class="bi bi-trash"></i>
+                                                    </button>
+                                                </form>
                                             </div>
                                         </td>
                                     </tr>

@@ -7,6 +7,14 @@ require_once __DIR__ . '/../../config/auth.php';
 
 require_login();
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_lot') {
+    check_csrf();
+    $delLotId = (int)($_POST['lot_id'] ?? 0);
+    $res = delete_lot_safely($db ?? get_db(), $delLotId);
+    set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
+    redirect('modules/lots/index.php');
+}
+
 $pageTitle = 'Production Lots';
 $activeNav = 'lots';
 $db = get_db();
@@ -203,19 +211,29 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             </span>
                                         </td>
                                         <td class="text-end">
-                                            <div class="btn-group">
-                                                <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Lot Details & Tracking">
-                                                    <i class="bi bi-eye"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-warning py-1 px-2" title="Enter Production Work">
-                                                    <i class="bi bi-lightning-charge"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/lots/print_job_sheet.php?id=<?= $l['id'] ?>" target="_blank" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Print Job Sheet">
-                                                    <i class="bi bi-printer"></i>
-                                                </a>
-                                                <a href="<?= BASE_URL ?>modules/lots/edit.php?id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Edit Lot / Add Design">
-                                                    <i class="bi bi-pencil"></i>
-                                                </a>
+                                            <div class="d-inline-flex align-items-center gap-1">
+                                                <div class="btn-group">
+                                                    <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Lot Details & Tracking">
+                                                        <i class="bi bi-eye"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-warning py-1 px-2" title="Enter Production Work">
+                                                        <i class="bi bi-lightning-charge"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/lots/print_job_sheet.php?id=<?= $l['id'] ?>" target="_blank" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Print Job Sheet">
+                                                        <i class="bi bi-printer"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/lots/edit.php?id=<?= $l['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Edit Lot (Qty, Colors, Design, Operators)">
+                                                        <i class="bi bi-pencil"></i> Edit
+                                                    </a>
+                                                </div>
+                                                <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Lot <?= clean($l['lot_number']) ?>? Any issued materials will be returned to stock. This cannot be undone.');">
+                                                    <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                                                    <input type="hidden" name="action" value="delete_lot">
+                                                    <input type="hidden" name="lot_id" value="<?= $l['id'] ?>">
+                                                    <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2" title="Delete Lot">
+                                                        <i class="bi bi-trash"></i>
+                                                    </button>
+                                                </form>
                                             </div>
                                         </td>
                                     </tr>
