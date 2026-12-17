@@ -50,11 +50,17 @@ $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.total_colors, l
                     WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
                     ORDER BY l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
 
-if ($preselectedLotId <= 0 && !empty($lots)) {
-    $preselectedLotId = (int)$lots[0]['id'];
-}
+$opOperatorId = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-OPERATOR' OR name LIKE '%Operator%' OR name LIKE '%Knitt%' ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();
 
-$workers = $db->query("SELECT w.id, w.code, w.name, w.worker_type, d.name AS department_name
+$workers = $db->query("SELECT w.id, w.code, w.name, w.worker_type, d.code AS dept_code, d.name AS department_name,
+                              CASE WHEN (
+                                  d.code = 'DEP-KNIT'
+                                  OR d.name LIKE '%Operator%'
+                                  OR d.name LIKE '%Knitt%'
+                                  OR w.worker_type LIKE '%Minute%'
+                                  OR w.worker_type LIKE '%Operator%'
+                                  OR EXISTS (SELECT 1 FROM worker_operations wo WHERE wo.worker_id = w.id AND wo.operation_id = " . (int)$opOperatorId . ")
+                              ) THEN 1 ELSE 0 END AS is_operator
                        FROM workers w
                        LEFT JOIN departments d ON w.department_id = d.id
                        WHERE w.is_active = 1

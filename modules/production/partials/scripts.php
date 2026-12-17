@@ -99,22 +99,29 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // =========================================================================
-    // TAB 1: OPERATOR / KNITTING (ELEMENT-WISE)
+    // TAB 1: OPERATOR / KNITTING (MULTI-LOT ELEMENT-WISE)
     // =========================================================================
     const knitLotSelect = document.getElementById('knitLotSelect');
-    const knitTbody = document.getElementById('knitElementsTbody');
-    const knitTfoot = document.getElementById('knitElementsTfoot');
+    const knitMultiLotContainer = document.getElementById('knitMultiLotContainer');
     const btnSaveKnitting = document.getElementById('btnSaveKnitting');
-    const btnAddCustomPart = document.getElementById('btnAddCustomPart');
     const knitAllowExtraChk = document.getElementById('knitAllowExtra');
+    const knitOnlyOpsChk = document.getElementById('knitOnlyOperators');
+    const knitShowCompletedChk = document.getElementById('knitShowCompleted');
+    let addPartTargetLotId = 0;
 
-    function buildWorkerOptions(selectedId, emptyLabel) {
-        let html = `<option value="">${esc(emptyLabel)}</option>`;
+    function buildOperatorOptions(selectedId, emptyLabel) {
+        const onlyOps = !!knitOnlyOpsChk?.checked;
+        const opPool = ALL_WORKERS.filter(w => parseInt(w.is_operator, 10) === 1);
         const sel = parseInt(selectedId, 10) || 0;
-        ALL_WORKERS.forEach(w => {
+        let pool = (onlyOps && opPool.length > 0) ? opPool.slice() : ALL_WORKERS.slice();
+        if (sel > 0 && !pool.some(w => parseInt(w.id, 10) === sel)) {
+            const extraW = ALL_WORKERS.find(w => parseInt(w.id, 10) === sel);
+            if (extraW) pool.unshift(extraW);
+        }
+        let html = `<option value="">${esc(emptyLabel)}</option>`;
+        pool.forEach(w => {
             const wId = parseInt(w.id, 10);
-            const isOp = (String(w.department_name || '').toLowerCase().includes('knit') || String(w.department_name || '').toLowerCase().includes('operat') || String(w.worker_type || '').toLowerCase().includes('minute'));
-            html += `<option value="${wId}" ${wId === sel ? 'selected' : ''}>${esc(w.name)}${isOp ? ' ★' : ''}</option>`;
+            html += `<option value="${wId}" ${wId === sel ? 'selected' : ''}>${esc(w.name)}</option>`;
         });
         return html;
     }
@@ -204,118 +211,171 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function updateKnittingFooter() {
-        let totSh1 = 0, totSh2 = 0, totAmt = 0, hasOver = false;
-        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
-            if (tr.dataset.overLimit === '1') hasOver = true;
-            totSh1 += Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
-            totSh2 += Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
-            totAmt += (parseFloat(tr.dataset.calcSh1Amt || 0) + parseFloat(tr.dataset.calcSh2Amt || 0) + parseFloat(tr.dataset.calcDiffAmt || 0));
+        let globalSh1 = 0, globalSh2 = 0, globalAmt = 0, hasOver = false;
+        knitMultiLotContainer.querySelectorAll('.knit-lot-card').forEach(card => {
+            let lotSh1 = 0, lotSh2 = 0, lotAmt = 0;
+            card.querySelectorAll('tr.knit-row').forEach(tr => {
+                if (tr.dataset.overLimit === '1') hasOver = true;
+                lotSh1 += Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
+                lotSh2 += Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
+                lotAmt += (parseFloat(tr.dataset.calcSh1Amt || 0) + parseFloat(tr.dataset.calcSh2Amt || 0) + parseFloat(tr.dataset.calcDiffAmt || 0));
+            });
+            const f1 = card.querySelector('.knit-lot-sh1');
+            const f2 = card.querySelector('.knit-lot-sh2');
+            const fa = card.querySelector('.knit-lot-amt');
+            if (f1) f1.textContent = `${lotSh1} pcs`;
+            if (f2) f2.textContent = `${lotSh2} pcs`;
+            if (fa) fa.textContent = `Rs. ${lotAmt.toFixed(2)}`;
+            globalSh1 += lotSh1;
+            globalSh2 += lotSh2;
+            globalAmt += lotAmt;
         });
-        document.getElementById('knitFootSh1Pcs').textContent = `${totSh1} pcs`;
-        document.getElementById('knitFootSh2Pcs').textContent = `${totSh2} pcs`;
-        document.getElementById('knitFootTotalLabour').textContent = `Rs. ${totAmt.toFixed(2)}`;
+
+        document.getElementById('knitGlobalSummaryBadge').textContent = `Sh1: ${globalSh1} pcs | Sh2: ${globalSh2} pcs | Rs. ${globalAmt.toFixed(2)}`;
         if (currentKnitData) {
-            btnSaveKnitting.disabled = hasOver;
+            btnSaveKnitting.disabled = hasOver || (currentKnitData.lots_data || []).length === 0;
         }
     }
 
     function recalcAllKnittingRows() {
-        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+        knitMultiLotContainer.querySelectorAll('tr.knit-row').forEach(tr => {
             applyKnitRowLockState(tr);
             calcRowPreview(tr);
         });
     }
 
     knitAllowExtraChk?.addEventListener('change', recalcAllKnittingRows);
+    knitOnlyOpsChk?.addEventListener('change', () => {
+        knitMultiLotContainer.querySelectorAll('tr.knit-row').forEach(tr => {
+            const s1 = tr.querySelector('.k-sh1-worker');
+            const s2 = tr.querySelector('.k-sh2-worker');
+            const v1 = s1.value, v2 = s2.value;
+            s1.innerHTML = buildOperatorOptions(v1, '-- Select Op --');
+            s2.innerHTML = buildOperatorOptions(v2, '-- Optional --');
+        });
+    });
 
-    async function loadLotKnitting(lotId) {
-        if (!lotId) {
-            document.getElementById('knitLotBanner').classList.add('d-none');
-            knitTfoot.style.display = 'none';
-            btnSaveKnitting.disabled = true;
-            btnAddCustomPart.disabled = true;
-            knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-5 text-muted">Select a Lot above to load its parts.</td></tr>`;
-            document.getElementById('knitHistoryTbody').innerHTML = `<tr><td colspan="10" class="text-center py-3 text-muted">Select a lot to view saved knitting entries.</td></tr>`;
-            return;
-        }
+    async function loadKnittingSheet() {
+        const lotId = parseInt(knitLotSelect?.value || '0', 10) || 0;
+        const incComp = knitShowCompletedChk?.checked ? 1 : 0;
 
-        knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4"><div class="spinner-border spinner-border-sm text-primary me-2"></div>Loading lot parts...</td></tr>`;
+        knitMultiLotContainer.innerHTML = `
+            <div class="card-modern shadow-sm text-center py-5 text-muted">
+                <div class="spinner-border spinner-border-sm text-primary me-2"></div>Loading lots &amp; parts...
+            </div>`;
         try {
-            const data = await apiGet({ action: 'get_lot_knitting', lot_id: lotId });
+            const data = await apiGet({ action: 'get_knitting_sheet', lot_id: lotId, include_completed: incComp });
             currentKnitData = data;
             rateSettings = data.rate_settings;
             syncRateBadges();
 
-            const lot = data.lot;
-            document.getElementById('knitLotBanner').classList.remove('d-none');
-            document.getElementById('knitBannerLotNum').textContent = `LOT #${lot.lot_number}`;
-            document.getElementById('knitBannerProduct').textContent = lot.product_name + (lot.design_number ? ` (#${lot.design_number})` : '');
-            document.getElementById('knitBannerSize').textContent = lot.single_size_name || 'Standard Size';
-            document.getElementById('knitBannerQty').textContent = `${lot.total_pieces} pcs`;
-            document.getElementById('knitBannerColors').textContent = `${lot.total_colors || 0} colors`;
-
-            btnSaveKnitting.disabled = false;
-            btnAddCustomPart.disabled = false;
-
-            const elements = data.elements || [];
-            if (elements.length === 0) {
-                knitTfoot.style.display = 'none';
-                knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4 text-muted">No parts configured for this product yet. Click <strong>+ Add Part</strong> to add Front, Back, Bazo, etc.</td></tr>`;
+            const lotsData = data.lots_data || [];
+            if (lotsData.length === 0) {
+                btnSaveKnitting.disabled = true;
+                knitMultiLotContainer.innerHTML = `
+                    <div class="card-modern shadow-sm text-center py-5 text-muted">
+                        <i class="bi bi-check-circle-fill text-success fs-2 d-block mb-2"></i>
+                        <div class="fw-bold text-dark">All active lots are completed for knitting!</div>
+                        <div class="small">Tick <strong>Show Done Lots</strong> above or select a specific Lot to view completed entries.</div>
+                    </div>`;
             } else {
-                knitTfoot.style.display = '';
-                knitTbody.innerHTML = elements.map(el => {
-                    const pend = Math.max(0, (parseInt(el.target_qty, 10) || 0) - (parseInt(el.total_done, 10) || 0));
-                    const isDone = (parseInt(el.target_qty, 10) > 0 && pend === 0);
-                    const tag = el.is_custom
-                        ? '<span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size:0.65rem;">Custom</span>'
-                        : (el.source_tag === 'Design' ? '<span class="badge bg-primary-subtle text-primary border ms-1" style="font-size:0.65rem;">Design</span>' : '');
+                knitMultiLotContainer.innerHTML = lotsData.map(item => {
+                    const lot = item.lot;
+                    const elements = item.elements || [];
                     return `
-                    <tr class="knit-row ${isDone ? 'table-success bg-opacity-25' : ''}"
-                        data-loe-id="${el.loe_id || 0}"
-                        data-el-id="${el.element_id || ''}"
-                        data-el-name="${esc(el.element_name)}"
-                        data-done="${el.total_done || 0}"
-                        data-prev-sh2="${el.sh2_done || 0}"
-                        data-prior-single-mins="${el.prior_single_mins || 0}"
-                        data-prior-single-rate="${el.prior_single_rate || 0}">
-                        <td class="fw-bold text-dark">
-                            ${esc(el.element_name)} ${tag}
-                        </td>
-                        <td>
-                            <input type="number" class="form-control form-control-sm text-center fw-semibold k-target" min="0" value="${el.target_qty}">
-                        </td>
-                        <td class="text-center">
-                            <div class="fw-bold ${isDone ? 'text-success' : 'text-dark'}">${el.total_done} done</div>
-                            <span class="badge ${isDone ? 'bg-success' : 'bg-warning-subtle text-warning-emphasis border'}" style="font-size:0.7rem;">
-                                ${isDone ? 'COMPLETE' : `${pend} pending`}
-                            </span>
-                            ${(el.sh1_done > 0 || el.sh2_done > 0) ? `<div class="text-muted" style="font-size:0.65rem;">☀️${el.sh1_done} | 🌙${el.sh2_done}</div>` : ''}
-                        </td>
-                        <td>
-                            <input type="number" class="form-control form-control-sm text-center fw-bold k-time" min="0" step="0.1" value="${el.time_minutes > 0 ? el.time_minutes : ''}" placeholder="min">
-                        </td>
-                        <td class="bg-warning bg-opacity-10">
-                            <select class="form-select form-select-sm k-sh1-worker">${buildWorkerOptions(el.sh1_worker_id, '-- Select Op --')}</select>
-                        </td>
-                        <td class="bg-warning bg-opacity-10">
-                            <div class="input-group input-group-sm">
-                                <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh1-qty" min="0" value="0" data-pending="${pend}" onfocus="this.select()">
-                                <button type="button" class="btn btn-outline-secondary px-1 k-fill-pend" title="Fill remaining (${pend})"><i class="bi bi-arrow-down-short"></i></button>
+                    <div class="card-modern shadow-sm mb-3 knit-lot-card ${item.is_complete ? 'border-success-subtle' : ''}" data-lot-id="${lot.id}">
+                        <div class="card-modern-header py-2 px-3 bg-light d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <div class="d-flex flex-wrap align-items-center gap-2">
+                                <span class="fw-bold fs-6 text-primary">LOT #${esc(lot.lot_number)}</span>
+                                <span class="badge bg-white text-dark border fw-semibold">${esc(lot.product_name)}${lot.design_number ? ' (#' + esc(lot.design_number) + ')' : ''}</span>
+                                <span class="badge bg-secondary-subtle text-secondary border">${esc(lot.single_size_name || 'Standard')}</span>
+                                <span class="badge bg-dark">${lot.total_pieces} pcs</span>
+                                <span class="badge bg-info-subtle text-info-emphasis border">${lot.total_colors || 0} colors</span>
+                                ${item.is_complete ? '<span class="badge bg-success">COMPLETE</span>' : ''}
                             </div>
-                        </td>
-                        <td class="bg-primary bg-opacity-10">
-                            <select class="form-select form-select-sm k-sh2-worker">${buildWorkerOptions(el.sh2_worker_id, '-- Optional --')}</select>
-                        </td>
-                        <td class="bg-primary bg-opacity-10">
-                            <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh2-qty" min="0" value="0" onfocus="this.select()">
-                        </td>
-                        <td class="text-end k-labour-cell">
-                            <span class="text-muted small">—</span>
-                        </td>
-                    </tr>`;
+                            <div class="d-flex align-items-center gap-2">
+                                <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2 btn-lot-fill-pend" data-lot-id="${lot.id}" title="Fill remaining pending into Sh1 for this lot">
+                                    <i class="bi bi-magic me-1"></i>Fill Pending
+                                </button>
+                                <button type="button" class="btn btn-xs btn-outline-primary py-1 px-2 btn-lot-add-part" data-lot-id="${lot.id}" data-total="${lot.total_pieces}">
+                                    <i class="bi bi-plus-circle me-1"></i>Add Part
+                                </button>
+                            </div>
+                        </div>
+                        <div class="card-modern-body p-0">
+                            <div class="table-responsive">
+                                <table class="table table-bordered table-hover align-middle mb-0" style="font-size: 0.83rem;">
+                                    <thead class="table-light text-center">
+                                        <tr>
+                                            <th class="text-start" style="min-width: 140px;">Part / Element</th>
+                                            <th style="width: 85px;">Target</th>
+                                            <th style="width: 110px;">Done / Pend</th>
+                                            <th style="width: 90px;">Time (m)</th>
+                                            <th style="min-width: 155px;" class="bg-warning bg-opacity-10">☀️ Sh1 Operator</th>
+                                            <th style="width: 105px;" class="bg-warning bg-opacity-10">☀️ Sh1 Qty</th>
+                                            <th style="min-width: 155px;" class="bg-primary bg-opacity-10">🌙 Sh2 Operator</th>
+                                            <th style="width: 90px;" class="bg-primary bg-opacity-10">🌙 Sh2 Qty</th>
+                                            <th class="text-end" style="min-width: 145px;">Rate &amp; Labour</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${elements.length === 0 ? `
+                                            <tr><td colspan="9" class="text-center py-3 text-muted">No parts configured yet. Click <strong>+ Add Part</strong> to add Front, Back, Bazo, etc.</td></tr>
+                                        ` : elements.map(el => {
+                                            const pend = Math.max(0, (parseInt(el.target_qty, 10) || 0) - (parseInt(el.total_done, 10) || 0));
+                                            const isDone = (parseInt(el.target_qty, 10) > 0 && pend === 0);
+                                            const tag = el.is_custom
+                                                ? '<span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size:0.65rem;">Custom</span>'
+                                                : (el.source_tag === 'Design' ? '<span class="badge bg-primary-subtle text-primary border ms-1" style="font-size:0.65rem;">Design</span>' : '');
+                                            return `
+                                            <tr class="knit-row ${isDone ? 'table-success bg-opacity-25' : ''}"
+                                                data-loe-id="${el.loe_id || 0}"
+                                                data-el-id="${el.element_id || ''}"
+                                                data-el-name="${esc(el.element_name)}"
+                                                data-done="${el.total_done || 0}"
+                                                data-prev-sh2="${el.sh2_done || 0}"
+                                                data-prior-single-mins="${el.prior_single_mins || 0}"
+                                                data-prior-single-rate="${el.prior_single_rate || 0}">
+                                                <td class="fw-bold text-dark">${esc(el.element_name)} ${tag}</td>
+                                                <td><input type="number" class="form-control form-control-sm text-center fw-semibold k-target" min="0" value="${el.target_qty}"></td>
+                                                <td class="text-center">
+                                                    <div class="fw-bold ${isDone ? 'text-success' : 'text-dark'}">${el.total_done} done</div>
+                                                    <span class="badge ${isDone ? 'bg-success' : 'bg-warning-subtle text-warning-emphasis border'}" style="font-size:0.7rem;">
+                                                        ${isDone ? 'COMPLETE' : `${pend} pending`}
+                                                    </span>
+                                                    ${(el.sh1_done > 0 || el.sh2_done > 0) ? `<div class="text-muted" style="font-size:0.65rem;">☀️${el.sh1_done} | 🌙${el.sh2_done}</div>` : ''}
+                                                </td>
+                                                <td><input type="number" class="form-control form-control-sm text-center fw-bold k-time" min="0" step="0.1" value="${el.time_minutes > 0 ? el.time_minutes : ''}" placeholder="min"></td>
+                                                <td class="bg-warning bg-opacity-10"><select class="form-select form-select-sm k-sh1-worker">${buildOperatorOptions(el.sh1_worker_id, '-- Select Op --')}</select></td>
+                                                <td class="bg-warning bg-opacity-10">
+                                                    <div class="input-group input-group-sm">
+                                                        <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh1-qty" min="0" value="0" data-pending="${pend}" onfocus="this.select()">
+                                                        <button type="button" class="btn btn-outline-secondary px-1 k-fill-pend" title="Fill remaining (${pend})"><i class="bi bi-arrow-down-short"></i></button>
+                                                    </div>
+                                                </td>
+                                                <td class="bg-primary bg-opacity-10"><select class="form-select form-select-sm k-sh2-worker">${buildOperatorOptions(el.sh2_worker_id, '-- Optional --')}</select></td>
+                                                <td class="bg-primary bg-opacity-10"><input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh2-qty" min="0" value="0" onfocus="this.select()"></td>
+                                                <td class="text-end k-labour-cell"><span class="text-muted small">—</span></td>
+                                            </tr>`;
+                                        }).join('')}
+                                    </tbody>
+                                    ${elements.length > 0 ? `
+                                    <tfoot class="table-light fw-bold">
+                                        <tr>
+                                            <td colspan="5" class="text-end text-muted small">Lot #${esc(lot.lot_number)} Summary:</td>
+                                            <td class="text-center text-primary knit-lot-sh1">0 pcs</td>
+                                            <td class="text-end text-muted small">Sh2:</td>
+                                            <td class="text-center text-primary knit-lot-sh2">0 pcs</td>
+                                            <td class="text-end text-success knit-lot-amt">Rs. 0.00</td>
+                                        </tr>
+                                    </tfoot>` : ''}
+                                </table>
+                            </div>
+                        </div>
+                    </div>`;
                 }).join('');
 
-                knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+                knitMultiLotContainer.querySelectorAll('tr.knit-row').forEach(tr => {
                     applyKnitRowLockState(tr);
                     tr.querySelector('.k-target')?.addEventListener('input', () => {
                         applyKnitRowLockState(tr);
@@ -332,6 +392,33 @@ document.addEventListener('DOMContentLoaded', function() {
                         }
                     });
                 });
+
+                knitMultiLotContainer.querySelectorAll('.btn-lot-fill-pend').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const card = btn.closest('.knit-lot-card');
+                        card?.querySelectorAll('tr.knit-row').forEach(tr => {
+                            const inp = tr.querySelector('.k-sh1-qty');
+                            if (inp && !inp.disabled) {
+                                const pend = parseInt(inp.dataset.pending || '0', 10);
+                                if ((parseInt(inp.value, 10) || 0) === 0 && pend > 0) {
+                                    inp.value = pend;
+                                    calcRowPreview(tr);
+                                }
+                            }
+                        });
+                    });
+                });
+
+                knitMultiLotContainer.querySelectorAll('.btn-lot-add-part').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        addPartTargetLotId = parseInt(btn.dataset.lotId, 10) || 0;
+                        document.getElementById('newPartTarget').value = btn.dataset.total || 0;
+                        document.getElementById('newPartName').value = '';
+                        document.getElementById('newPartTime').value = '0';
+                        new bootstrap.Modal(document.getElementById('addCustomPartModal')).show();
+                    });
+                });
+
                 updateKnittingFooter();
             }
 
@@ -340,12 +427,13 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('knitHistCount').textContent = `${hist.length} entries`;
             const hTbody = document.getElementById('knitHistoryTbody');
             if (hist.length === 0) {
-                hTbody.innerHTML = `<tr><td colspan="10" class="text-center py-3 text-muted">No knitting entries saved yet for this lot.</td></tr>`;
+                hTbody.innerHTML = `<tr><td colspan="11" class="text-center py-3 text-muted">No knitting entries saved yet.</td></tr>`;
             } else {
                 hTbody.innerHTML = hist.map(e => `
                     <tr>
                         <td class="fw-bold text-primary">${esc(e.entry_number)}</td>
                         <td>${esc(e.entry_date)}</td>
+                        <td class="fw-semibold">#${esc(e.lot_number)}</td>
                         <td class="fw-semibold">${esc(e.element_label)}</td>
                         <td>${esc(e.worker_name)}</td>
                         <td><span class="badge ${e.shift === 'Night Shift' ? 'bg-primary-subtle text-primary' : 'bg-warning-subtle text-warning-emphasis'} border">${e.shift === 'Night Shift' ? '🌙 Sh2' : '☀️ Sh1'}</span></td>
@@ -361,39 +449,19 @@ document.addEventListener('DOMContentLoaded', function() {
                 `).join('');
             }
         } catch (err) {
-            knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4 text-danger">${esc(err.message)}</td></tr>`;
+            knitMultiLotContainer.innerHTML = `<div class="alert alert-danger py-3">${esc(err.message)}</div>`;
         }
     }
 
-    knitLotSelect?.addEventListener('change', () => loadLotKnitting(knitLotSelect.value));
-
-    document.getElementById('btnKnitFillAllPending')?.addEventListener('click', () => {
-        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
-            const inp = tr.querySelector('.k-sh1-qty');
-            if (inp.disabled) return;
-            const pend = parseInt(inp.dataset.pending || '0', 10);
-            if ((parseInt(inp.value, 10) || 0) === 0 && pend > 0) {
-                inp.value = pend;
-                calcRowPreview(tr);
-            }
-        });
-    });
-
-    document.getElementById('btnAddCustomPart')?.addEventListener('click', () => {
-        if (currentKnitData?.lot) {
-            document.getElementById('newPartTarget').value = currentKnitData.lot.total_pieces || 0;
-        }
-        document.getElementById('newPartName').value = '';
-        document.getElementById('newPartTime').value = '0';
-        new bootstrap.Modal(document.getElementById('addCustomPartModal')).show();
-    });
+    knitLotSelect?.addEventListener('change', loadKnittingSheet);
+    knitShowCompletedChk?.addEventListener('change', loadKnittingSheet);
 
     document.getElementById('btnConfirmAddPart')?.addEventListener('click', async function() {
-        const lotId = knitLotSelect.value;
+        const lotId = addPartTargetLotId || parseInt(knitLotSelect.value, 10) || 0;
         const name = document.getElementById('newPartName').value.trim();
         const target = document.getElementById('newPartTarget').value;
         const time = document.getElementById('newPartTime').value;
-        if (!name) {
+        if (!lotId || !name) {
             showAlert('danger', 'Please enter a part name.');
             return;
         }
@@ -401,42 +469,53 @@ document.addEventListener('DOMContentLoaded', function() {
             const res = await apiPost('add_lot_element', { lot_id: lotId, element_name: name, target_qty: target, time_minutes: time });
             bootstrap.Modal.getInstance(document.getElementById('addCustomPartModal'))?.hide();
             showAlert('success', res.message);
-            await loadLotKnitting(lotId);
+            await loadKnittingSheet();
         } catch (err) {
             showAlert('danger', err.message);
         }
     });
 
     btnSaveKnitting?.addEventListener('click', async function() {
-        const lotId = knitLotSelect.value;
         const entryDate = document.getElementById('knitDate').value;
-        if (!lotId) return;
+        const lotsPayload = [];
+        let hasAnyQty = false;
 
-        const rows = [];
-        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
-            rows.push({
-                loe_id: parseInt(tr.dataset.loeId || '0', 10),
-                element_id: tr.dataset.elId ? parseInt(tr.dataset.elId, 10) : null,
-                element_name: tr.dataset.elName,
-                target_qty: parseInt(tr.querySelector('.k-target').value, 10) || 0,
-                time_minutes: parseFloat(tr.querySelector('.k-time').value) || 0,
-                sh1_worker_id: parseInt(tr.querySelector('.k-sh1-worker').value, 10) || 0,
-                sh1_qty: parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0,
-                sh2_worker_id: parseInt(tr.querySelector('.k-sh2-worker').value, 10) || 0,
-                sh2_qty: parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0
+        knitMultiLotContainer.querySelectorAll('.knit-lot-card').forEach(card => {
+            const lid = parseInt(card.dataset.lotId, 10) || 0;
+            if (!lid) return;
+            const rows = [];
+            card.querySelectorAll('tr.knit-row').forEach(tr => {
+                const sh1Qty = parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0;
+                const sh2Qty = parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0;
+                if (sh1Qty > 0 || sh2Qty > 0) hasAnyQty = true;
+                rows.push({
+                    loe_id: parseInt(tr.dataset.loeId || '0', 10),
+                    element_id: tr.dataset.elId ? parseInt(tr.dataset.elId, 10) : null,
+                    element_name: tr.dataset.elName,
+                    target_qty: parseInt(tr.querySelector('.k-target').value, 10) || 0,
+                    time_minutes: parseFloat(tr.querySelector('.k-time').value) || 0,
+                    sh1_worker_id: parseInt(tr.querySelector('.k-sh1-worker').value, 10) || 0,
+                    sh1_qty: sh1Qty,
+                    sh2_worker_id: parseInt(tr.querySelector('.k-sh2-worker').value, 10) || 0,
+                    sh2_qty: sh2Qty
+                });
             });
+            if (rows.length > 0) {
+                lotsPayload.push({ lot_id: lid, rows });
+            }
         });
+
+        if (lotsPayload.length === 0) return;
 
         btnSaveKnitting.disabled = true;
         try {
             const res = await apiPost('save_knitting_entries', {
-                lot_id: lotId,
                 entry_date: entryDate,
                 allow_extra: knitAllowExtraChk?.checked ? 1 : 0,
-                rows
+                lots: lotsPayload
             });
             showAlert('success', res.message);
-            await loadLotKnitting(lotId);
+            await loadKnittingSheet();
         } catch (err) {
             showAlert('danger', err.message);
             btnSaveKnitting.disabled = false;
@@ -1172,7 +1251,7 @@ document.addEventListener('DOMContentLoaded', function() {
         try {
             const res = await apiPost('delete_entry', { entry_id: entryId });
             showAlert('success', res.message);
-            if (src === 'knit') await loadLotKnitting(knitLotSelect.value);
+            if (src === 'knit') await loadKnittingSheet();
             else if (src === 'gen') await loadGeneralWork(false);
             else if (src === 'press') await loadPanelPress();
         } catch (err) {
@@ -1183,6 +1262,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // =========================================================================
     // TAB SWITCHING & INITIAL LOAD
     // =========================================================================
+    document.getElementById('tabBtnOperator')?.addEventListener('shown.bs.tab', () => {
+        if (!currentKnitData) loadKnittingSheet();
+    });
     document.getElementById('tabBtnGeneral')?.addEventListener('shown.bs.tab', () => {
         if (!genState.loaded) loadGeneralWork(true);
     });
@@ -1194,8 +1276,8 @@ document.addEventListener('DOMContentLoaded', function() {
         loadGeneralWork(true);
     } else if (INITIAL_TAB === 'press') {
         loadPanelPress();
-    } else if (knitLotSelect && knitLotSelect.value) {
-        loadLotKnitting(knitLotSelect.value);
+    } else {
+        loadKnittingSheet();
     }
 });
 </script>

@@ -80,31 +80,10 @@ if ($action === 'save_settings') {
 }
 
 // =============================================================================
-// 2. TAB 1: OPERATOR / KNITTING (GET LOT ELEMENTS & SAVED ENTRIES)
+// 2. TAB 1: OPERATOR / KNITTING (SINGLE & MULTI-LOT SHEET + SAVED ENTRIES)
 // =============================================================================
-if ($action === 'get_lot_knitting') {
-    $lotId = (int)($_GET['lot_id'] ?? 0);
-    if ($lotId <= 0) {
-        json_response(['status' => 'error', 'message' => 'Please select a lot.'], 400);
-    }
-
-    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name, d.design_number, sz.name AS single_size_name,
-                                    w1.name AS default_op1_name, w2.name AS default_op2_name
-                             FROM lots l
-                             JOIN products p ON l.product_id = p.id
-                             LEFT JOIN designs d ON l.design_id = d.id
-                             LEFT JOIN sizes sz ON l.single_size_id = sz.id
-                             LEFT JOIN workers w1 ON l.operator_id = w1.id
-                             LEFT JOIN workers w2 ON l.night_operator_id = w2.id
-                             WHERE l.id = ?");
-    $lotStmt->execute([$lotId]);
-    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
-    if (!$lot) {
-        json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
-    }
-
-    $opId = resolve_operator_operation_id($db);
-    $rateSettings = get_knitting_rate_settings($db);
+function build_lot_knitting_elements(PDO $db, array $lot, int $opId, array $rateSettings): array {
+    $lotId = (int)$lot['id'];
 
     // Fetch product elements for this lot's product
     $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
@@ -290,7 +269,105 @@ if ($action === 'get_lot_knitting') {
         ];
     }
 
-    // Fetch saved knitting production entries for this lot
+    return $elements;
+}
+
+if ($action === 'get_knitting_sheet') {
+    $lotFilter = (int)($_GET['lot_id'] ?? 0);
+    $includeCompleted = !empty($_GET['include_completed']);
+    $opId = resolve_operator_operation_id($db);
+    $rateSettings = get_knitting_rate_settings($db);
+
+    $lotSql = "SELECT l.*, p.name AS product_name, d.design_number, sz.name AS single_size_name
+               FROM lots l
+               JOIN products p ON l.product_id = p.id
+               LEFT JOIN designs d ON l.design_id = d.id
+               LEFT JOIN sizes sz ON l.single_size_id = sz.id
+               WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')";
+    $lotParams = [];
+    if ($lotFilter > 0) {
+        $lotSql .= " AND l.id = ?";
+        $lotParams[] = $lotFilter;
+    }
+    $lotSql .= " ORDER BY l.id DESC";
+    $lStmt = $db->prepare($lotSql);
+    $lStmt->execute($lotParams);
+    $activeLots = $lStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $lotsData = [];
+    foreach ($activeLots as $lot) {
+        $elements = build_lot_knitting_elements($db, $lot, $opId, $rateSettings);
+        $hasPending = empty($elements);
+        foreach ($elements as $el) {
+            if ((int)$el['pending'] > 0 || (int)$el['target_qty'] === 0) {
+                $hasPending = true;
+                break;
+            }
+        }
+        if ($lotFilter <= 0 && !$includeCompleted && !$hasPending) {
+            continue;
+        }
+        $lotsData[] = [
+            'lot'         => $lot,
+            'elements'    => $elements,
+            'is_complete' => !$hasPending,
+        ];
+    }
+
+    $histSql = "SELECT pe.id, pe.entry_number, pe.entry_date, pe.lot_id, l.lot_number, pe.element_id,
+                       COALESCE(pe.element_name, pel.element_name, 'Whole Lot') AS element_label,
+                       pe.worker_id, w.name AS worker_name, pe.shift,
+                       pe.good_qty, pe.minutes_per_piece, pe.worker_minute_rate, pe.rate,
+                       pe.total_minutes, pe.labour_amount, pe.notes
+                FROM production_entries pe
+                JOIN lots l ON pe.lot_id = l.id
+                JOIN workers w ON pe.worker_id = w.id
+                LEFT JOIN product_elements pel ON pe.element_id = pel.id
+                WHERE pe.operation_id = ?";
+    $histParams = [$opId];
+    if ($lotFilter > 0) {
+        $histSql .= " AND pe.lot_id = ?";
+        $histParams[] = $lotFilter;
+    }
+    $histSql .= " ORDER BY pe.id DESC LIMIT 40";
+    $histStmt = $db->prepare($histSql);
+    $histStmt->execute($histParams);
+    $savedEntries = $histStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    json_response([
+        'status'        => 'success',
+        'operation_id'  => $opId,
+        'rate_settings' => $rateSettings,
+        'lots_data'     => $lotsData,
+        'saved_entries' => $savedEntries,
+    ]);
+}
+
+if ($action === 'get_lot_knitting') {
+    $lotId = (int)($_GET['lot_id'] ?? 0);
+    if ($lotId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select a lot.'], 400);
+    }
+
+    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name, d.design_number, sz.name AS single_size_name,
+                                    w1.name AS default_op1_name, w2.name AS default_op2_name
+                             FROM lots l
+                             JOIN products p ON l.product_id = p.id
+                             LEFT JOIN designs d ON l.design_id = d.id
+                             LEFT JOIN sizes sz ON l.single_size_id = sz.id
+                             LEFT JOIN workers w1 ON l.operator_id = w1.id
+                             LEFT JOIN workers w2 ON l.night_operator_id = w2.id
+                             WHERE l.id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
+    }
+
+    $opId = resolve_operator_operation_id($db);
+    $rateSettings = get_knitting_rate_settings($db);
+    $elements = build_lot_knitting_elements($db, $lot, $opId, $rateSettings);
+
     $histStmt = $db->prepare("SELECT pe.id, pe.entry_number, pe.entry_date, pe.element_id,
                                      COALESCE(pe.element_name, pel.element_name, 'Whole Lot') AS element_label,
                                      pe.worker_id, w.name AS worker_name, pe.shift,
@@ -345,28 +422,39 @@ if ($action === 'add_lot_element') {
 }
 
 if ($action === 'save_knitting_entries') {
-    $lotId     = (int)($postData['lot_id'] ?? 0);
     $entryDate = trim((string)($postData['entry_date'] ?? date('Y-m-d')));
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $entryDate)) {
         $entryDate = date('Y-m-d');
     }
-    $rows = $postData['rows'] ?? [];
-    if (is_string($rows)) {
-        $rows = json_decode($rows, true) ?: [];
+    $allowExtraKnit = !empty($postData['allow_extra']);
+
+    // Normalize single-lot {lot_id, rows} and multi-lot {lots: [{lot_id, rows}, ...]} payloads
+    $lotPayloads = [];
+    if (!empty($postData['lots'])) {
+        $lotsArr = is_string($postData['lots']) ? (json_decode($postData['lots'], true) ?: []) : $postData['lots'];
+        if (is_array($lotsArr)) {
+            foreach ($lotsArr as $lp) {
+                $lid = (int)($lp['lot_id'] ?? 0);
+                $rws = $lp['rows'] ?? [];
+                if (is_string($rws)) $rws = json_decode($rws, true) ?: [];
+                if ($lid > 0 && is_array($rws) && !empty($rws)) {
+                    $lotPayloads[] = ['lot_id' => $lid, 'rows' => $rws];
+                }
+            }
+        }
+    } else {
+        $lotId = (int)($postData['lot_id'] ?? 0);
+        $rows = $postData['rows'] ?? [];
+        if (is_string($rows)) {
+            $rows = json_decode($rows, true) ?: [];
+        }
+        if ($lotId > 0 && is_array($rows) && !empty($rows)) {
+            $lotPayloads[] = ['lot_id' => $lotId, 'rows' => $rows];
+        }
     }
 
-    if ($lotId <= 0 || !is_array($rows) || empty($rows)) {
-        json_response(['status' => 'error', 'message' => 'Please select a lot and enter at least one element row.'], 400);
-    }
-
-    $lotStmt = $db->prepare("SELECT * FROM lots WHERE id = ?");
-    $lotStmt->execute([$lotId]);
-    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
-    if (!$lot) {
-        json_response(['status' => 'error', 'message' => 'Selected lot not found.'], 404);
-    }
-    if (in_array($lot['status'], ['Closed', 'Cancelled', 'Delivered'], true)) {
-        json_response(['status' => 'error', 'message' => "Lot #{$lot['lot_number']} is {$lot['status']} and locked."], 400);
+    if (empty($lotPayloads)) {
+        json_response(['status' => 'error', 'message' => 'Please enter knitting pieces for at least one lot/part.'], 400);
     }
 
     $opId = resolve_operator_operation_id($db);
@@ -377,6 +465,9 @@ if ($action === 'save_knitting_entries') {
         $savedEntryCount = 0;
         $totalLabourCredited = 0.00;
         $metaUpdatedCount = 0;
+        $touchedLotNumbers = [];
+
+        $lotFetchStmt = $db->prepare("SELECT * FROM lots WHERE id = ?");
 
         $insPe = $db->prepare("INSERT INTO production_entries
             (entry_number, entry_date, lot_id, operation_id, element_id, element_name, worker_id, shift, color_id, size_id,
@@ -388,205 +479,222 @@ if ($action === 'save_knitting_entries') {
             (worker_id, transaction_date, transaction_type, reference_type, reference_id, lot_id, operation_id, debit, credit, running_balance, description, created_by)
             VALUES (?, ?, 'Labour', 'PRODUCTION_ENTRY', ?, ?, ?, 0.00, ?, ?, ?, ?)");
 
-        foreach ($rows as $row) {
-            $loeId      = (int)($row['loe_id'] ?? 0);
-            $elementId  = !empty($row['element_id']) ? (int)$row['element_id'] : null;
-            $elName     = trim((string)($row['element_name'] ?? 'Part'));
-            $targetQty  = max(0, (int)($row['target_qty'] ?? 0));
-            $timeMins   = max(0.0, (float)($row['time_minutes'] ?? 0.0));
-            $sh1WId     = (int)($row['sh1_worker_id'] ?? 0);
-            $sh1Qty     = max(0, (int)($row['sh1_qty'] ?? 0));
-            $sh2WId     = (int)($row['sh2_worker_id'] ?? 0);
-            $sh2Qty     = max(0, (int)($row['sh2_qty'] ?? 0));
+        foreach ($lotPayloads as $lp) {
+            $lotId = (int)$lp['lot_id'];
+            $rows  = $lp['rows'];
 
-            if ($sh1Qty > 0 && $sh1WId <= 0) {
-                throw new Exception("Please select Shift 1 Operator for '$elName' ($sh1Qty pcs).");
+            $lotFetchStmt->execute([$lotId]);
+            $lot = $lotFetchStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lot) {
+                throw new Exception("Lot ID #$lotId not found.");
             }
-            if ($sh2Qty > 0 && $sh2WId <= 0) {
-                throw new Exception("Please select Shift 2 Operator for '$elName' ($sh2Qty pcs).");
-            }
-            if (($sh1Qty > 0 || $sh2Qty > 0) && $timeMins <= 0) {
-                throw new Exception("Please enter Time (minutes/pc) for '$elName'.");
+            if (in_array($lot['status'], ['Closed', 'Cancelled', 'Delivered'], true)) {
+                throw new Exception("Lot #{$lot['lot_number']} is {$lot['status']} and locked.");
             }
 
-            // Load or create lot_operator_element_entries row
-            $existing = null;
-            if ($loeId > 0) {
-                $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE id = ? AND lot_id = ?");
-                $s->execute([$loeId, $lotId]);
-                $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-            } elseif ($elementId !== null) {
-                $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ? LIMIT 1");
-                $s->execute([$lotId, $elementId]);
-                $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-            } elseif ($elName !== '') {
-                $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND LOWER(custom_element_name) = LOWER(?) LIMIT 1");
-                $s->execute([$lotId, $elName]);
-                $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-            }
+            $lotSavedCount = 0;
+            foreach ($rows as $row) {
+                $loeId      = (int)($row['loe_id'] ?? 0);
+                $elementId  = !empty($row['element_id']) ? (int)$row['element_id'] : null;
+                $elName     = trim((string)($row['element_name'] ?? 'Part'));
+                $targetQty  = max(0, (int)($row['target_qty'] ?? 0));
+                $timeMins   = max(0.0, (float)($row['time_minutes'] ?? 0.0));
+                $sh1WId     = (int)($row['sh1_worker_id'] ?? 0);
+                $sh1Qty     = max(0, (int)($row['sh1_qty'] ?? 0));
+                $sh2WId     = (int)($row['sh2_worker_id'] ?? 0);
+                $sh2Qty     = max(0, (int)($row['sh2_qty'] ?? 0));
 
-            $prevSh1 = $existing ? (int)$existing['operator1_pieces'] : 0;
-            $prevSh2 = $existing ? (int)$existing['operator2_pieces'] : 0;
-            $prevTotal = $prevSh1 + $prevSh2;
-            $allowExtraKnit = !empty($postData['allow_extra']);
-
-            if (!$allowExtraKnit && ($sh1Qty + $sh2Qty) > 0 && $targetQty > 0 && ($prevTotal + $sh1Qty + $sh2Qty) > $targetQty) {
-                $rem = max(0, $targetQty - $prevTotal);
-                throw new Exception("Part '$elName': Entered (" . ($sh1Qty + $sh2Qty) . ") + Already Done ($prevTotal) = " . ($prevTotal + $sh1Qty + $sh2Qty) . " exceeds Target Qty ($targetQty). Remaining: $rem pcs.");
-            }
-
-            $calc = calculate_knitting_shift_labour($sh1Qty, $sh2Qty, $timeMins, $rateSettings, $prevSh2);
-
-            // Insert Shift 1 entry
-            if ($sh1Qty > 0) {
-                $docNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
-                $totMins = round($sh1Qty * $timeMins, 2);
-                $shiftLabel = $calc['is_double_bonus'] ? 'Double Shift' : 'Single Shift';
-                $noteTxt = "[$elName] Sh1: {$sh1Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh1_min_rate'], 2) . "/m ($shiftLabel)";
-
-                $insPe->execute([
-                    $docNum, $entryDate, $lotId, $opId, $elementId, $elName, $sh1WId, 'Day Shift',
-                    $lot['single_size_id'] ?: null,
-                    $sh1Qty, $sh1Qty, $calc['sh1_piece_rate'], $timeMins, $calc['sh1_min_rate'],
-                    $totMins, $calc['sh1_amount'], $noteTxt, $_SESSION['user_id'] ?? null
-                ]);
-                $peId = (int)$db->lastInsertId();
-
-                if ($calc['sh1_amount'] > 0) {
-                    $lastBal = get_worker_ledger_last_balance($db, $sh1WId);
-                    $newBal = round($lastBal + $calc['sh1_amount'], 2);
-                    $ledgerDesc = "Lot #{$lot['lot_number']} Knitting [$elName] Sh1: {$sh1Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh1_min_rate'], 2) . "/m";
-                    $insLedger->execute([$sh1WId, $entryDate, $peId, $lotId, $opId, $calc['sh1_amount'], $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null]);
-                    $totalLabourCredited += $calc['sh1_amount'];
+                if ($sh1Qty > 0 && $sh1WId <= 0) {
+                    throw new Exception("Lot #{$lot['lot_number']} '$elName': Please select Shift 1 Operator ($sh1Qty pcs).");
                 }
-                $savedEntryCount++;
-            }
-
-            // Insert Shift 2 entry
-            if ($sh2Qty > 0) {
-                $docNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
-                $totMins = round($sh2Qty * $timeMins, 2);
-                $noteTxt = "[$elName] Sh2: {$sh2Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh2_min_rate'], 2) . "/m (Double Shift)";
-
-                $insPe->execute([
-                    $docNum, $entryDate, $lotId, $opId, $elementId, $elName, $sh2WId, 'Night Shift',
-                    $lot['single_size_id'] ?: null,
-                    $sh2Qty, $sh2Qty, $calc['sh2_piece_rate'], $timeMins, $calc['sh2_min_rate'],
-                    $totMins, $calc['sh2_amount'], $noteTxt, $_SESSION['user_id'] ?? null
-                ]);
-                $peId = (int)$db->lastInsertId();
-
-                if ($calc['sh2_amount'] > 0) {
-                    $lastBal = get_worker_ledger_last_balance($db, $sh2WId);
-                    $newBal = round($lastBal + $calc['sh2_amount'], 2);
-                    $ledgerDesc = "Lot #{$lot['lot_number']} Knitting [$elName] Sh2: {$sh2Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh2_min_rate'], 2) . "/m";
-                    $insLedger->execute([$sh2WId, $entryDate, $peId, $lotId, $opId, $calc['sh2_amount'], $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null]);
-                    $totalLabourCredited += $calc['sh2_amount'];
+                if ($sh2Qty > 0 && $sh2WId <= 0) {
+                    throw new Exception("Lot #{$lot['lot_number']} '$elName': Please select Shift 2 Operator ($sh2Qty pcs).");
                 }
-                $savedEntryCount++;
+                if (($sh1Qty > 0 || $sh2Qty > 0) && $timeMins <= 0) {
+                    throw new Exception("Lot #{$lot['lot_number']} '$elName': Please enter Time (minutes/pc).");
+                }
 
-                // Check incremental Rate Difference on earlier Sh1 entries for this element if cumulative Sh2 just crossed threshold
-                if ($prevSh2 <= $rateSettings['double_threshold'] && ($prevSh2 + $sh2Qty) > $rateSettings['double_threshold']) {
-                    if ($elementId !== null) {
-                        $priorStmt = $db->prepare("SELECT id, worker_id, total_minutes, worker_minute_rate FROM production_entries
-                                                   WHERE lot_id = ? AND operation_id = ? AND element_id = ? AND shift = 'Day Shift'
-                                                     AND good_qty > 0 AND worker_minute_rate > 0 AND worker_minute_rate < ?");
-                        $priorStmt->execute([$lotId, $opId, $elementId, $rateSettings['double_min_rate']]);
-                    } else {
-                        $priorStmt = $db->prepare("SELECT id, worker_id, total_minutes, worker_minute_rate FROM production_entries
-                                                   WHERE lot_id = ? AND operation_id = ? AND element_id IS NULL AND element_name = ? AND shift = 'Day Shift'
-                                                     AND good_qty > 0 AND worker_minute_rate > 0 AND worker_minute_rate < ?");
-                        $priorStmt->execute([$lotId, $opId, $elName, $rateSettings['double_min_rate']]);
+                // Load or create lot_operator_element_entries row
+                $existing = null;
+                if ($loeId > 0) {
+                    $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE id = ? AND lot_id = ?");
+                    $s->execute([$loeId, $lotId]);
+                    $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
+                } elseif ($elementId !== null) {
+                    $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ? LIMIT 1");
+                    $s->execute([$lotId, $elementId]);
+                    $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
+                } elseif ($elName !== '') {
+                    $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND LOWER(custom_element_name) = LOWER(?) LIMIT 1");
+                    $s->execute([$lotId, $elName]);
+                    $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
+                }
+
+                $prevSh1 = $existing ? (int)$existing['operator1_pieces'] : 0;
+                $prevSh2 = $existing ? (int)$existing['operator2_pieces'] : 0;
+                $prevTotal = $prevSh1 + $prevSh2;
+
+                if (!$allowExtraKnit && ($sh1Qty + $sh2Qty) > 0 && $targetQty > 0 && ($prevTotal + $sh1Qty + $sh2Qty) > $targetQty) {
+                    $rem = max(0, $targetQty - $prevTotal);
+                    throw new Exception("Lot #{$lot['lot_number']} '$elName': Entered (" . ($sh1Qty + $sh2Qty) . ") + Done ($prevTotal) = " . ($prevTotal + $sh1Qty + $sh2Qty) . " exceeds Target ($targetQty). Remaining: $rem pcs.");
+                }
+
+                $calc = calculate_knitting_shift_labour($sh1Qty, $sh2Qty, $timeMins, $rateSettings, $prevSh2);
+
+                // Insert Shift 1 entry
+                if ($sh1Qty > 0) {
+                    $docNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
+                    $totMins = round($sh1Qty * $timeMins, 2);
+                    $shiftLabel = $calc['is_double_bonus'] ? 'Double Shift' : 'Single Shift';
+                    $noteTxt = "[$elName] Sh1: {$sh1Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh1_min_rate'], 2) . "/m ($shiftLabel)";
+
+                    $insPe->execute([
+                        $docNum, $entryDate, $lotId, $opId, $elementId, $elName, $sh1WId, 'Day Shift',
+                        $lot['single_size_id'] ?: null,
+                        $sh1Qty, $sh1Qty, $calc['sh1_piece_rate'], $timeMins, $calc['sh1_min_rate'],
+                        $totMins, $calc['sh1_amount'], $noteTxt, $_SESSION['user_id'] ?? null
+                    ]);
+                    $peId = (int)$db->lastInsertId();
+
+                    if ($calc['sh1_amount'] > 0) {
+                        $lastBal = get_worker_ledger_last_balance($db, $sh1WId);
+                        $newBal = round($lastBal + $calc['sh1_amount'], 2);
+                        $ledgerDesc = "Lot #{$lot['lot_number']} Knitting [$elName] Sh1: {$sh1Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh1_min_rate'], 2) . "/m";
+                        $insLedger->execute([$sh1WId, $entryDate, $peId, $lotId, $opId, $calc['sh1_amount'], $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null]);
+                        $totalLabourCredited += $calc['sh1_amount'];
                     }
-                    $priorRows = $priorStmt->fetchAll(PDO::FETCH_ASSOC);
-                    $updPrior = $db->prepare("UPDATE production_entries SET worker_minute_rate = ? WHERE id = ?");
-                    foreach ($priorRows as $pr) {
-                        $rateDiffPerMin = max(0.0, (float)$rateSettings['double_min_rate'] - (float)$pr['worker_minute_rate']);
-                        $diffAmt = round((float)$pr['total_minutes'] * $rateDiffPerMin, 2);
-                        if ($diffAmt > 0) {
-                            $diffDoc = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
-                            $diffNote = "[$elName] Rate Difference (+Rs." . number_format($rateDiffPerMin, 2) . "/m on {$pr['total_minutes']}m for Double Shift Sh2 > {$rateSettings['double_threshold']})";
-                            $insPe->execute([
-                                $diffDoc, $entryDate, $lotId, $opId, $elementId, $elName, (int)$pr['worker_id'], 'Day Shift',
-                                $lot['single_size_id'] ?: null,
-                                0, 0, 0.0000, 0.00, $rateSettings['double_min_rate'],
-                                0.00, $diffAmt, $diffNote, $_SESSION['user_id'] ?? null
-                            ]);
-                            $diffPeId = (int)$db->lastInsertId();
-                            $lastBal = get_worker_ledger_last_balance($db, (int)$pr['worker_id']);
-                            $newBal = round($lastBal + $diffAmt, 2);
-                            $insLedger->execute([(int)$pr['worker_id'], $entryDate, $diffPeId, $lotId, $opId, $diffAmt, $newBal, "Lot #{$lot['lot_number']} $diffNote", $_SESSION['user_id'] ?? null]);
-                            $totalLabourCredited += $diffAmt;
-                            $savedEntryCount++;
+                    $savedEntryCount++;
+                    $lotSavedCount++;
+                }
+
+                // Insert Shift 2 entry
+                if ($sh2Qty > 0) {
+                    $docNum = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
+                    $totMins = round($sh2Qty * $timeMins, 2);
+                    $noteTxt = "[$elName] Sh2: {$sh2Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh2_min_rate'], 2) . "/m (Double Shift)";
+
+                    $insPe->execute([
+                        $docNum, $entryDate, $lotId, $opId, $elementId, $elName, $sh2WId, 'Night Shift',
+                        $lot['single_size_id'] ?: null,
+                        $sh2Qty, $sh2Qty, $calc['sh2_piece_rate'], $timeMins, $calc['sh2_min_rate'],
+                        $totMins, $calc['sh2_amount'], $noteTxt, $_SESSION['user_id'] ?? null
+                    ]);
+                    $peId = (int)$db->lastInsertId();
+
+                    if ($calc['sh2_amount'] > 0) {
+                        $lastBal = get_worker_ledger_last_balance($db, $sh2WId);
+                        $newBal = round($lastBal + $calc['sh2_amount'], 2);
+                        $ledgerDesc = "Lot #{$lot['lot_number']} Knitting [$elName] Sh2: {$sh2Qty} pcs @ {$timeMins}m x Rs." . number_format($calc['sh2_min_rate'], 2) . "/m";
+                        $insLedger->execute([$sh2WId, $entryDate, $peId, $lotId, $opId, $calc['sh2_amount'], $newBal, $ledgerDesc, $_SESSION['user_id'] ?? null]);
+                        $totalLabourCredited += $calc['sh2_amount'];
+                    }
+                    $savedEntryCount++;
+                    $lotSavedCount++;
+
+                    // Check incremental Rate Difference on earlier Sh1 entries
+                    if ($prevSh2 <= $rateSettings['double_threshold'] && ($prevSh2 + $sh2Qty) > $rateSettings['double_threshold']) {
+                        if ($elementId !== null) {
+                            $priorStmt = $db->prepare("SELECT id, worker_id, total_minutes, worker_minute_rate FROM production_entries
+                                                       WHERE lot_id = ? AND operation_id = ? AND element_id = ? AND shift = 'Day Shift'
+                                                         AND good_qty > 0 AND worker_minute_rate > 0 AND worker_minute_rate < ?");
+                            $priorStmt->execute([$lotId, $opId, $elementId, $rateSettings['double_min_rate']]);
+                        } else {
+                            $priorStmt = $db->prepare("SELECT id, worker_id, total_minutes, worker_minute_rate FROM production_entries
+                                                       WHERE lot_id = ? AND operation_id = ? AND element_id IS NULL AND element_name = ? AND shift = 'Day Shift'
+                                                         AND good_qty > 0 AND worker_minute_rate > 0 AND worker_minute_rate < ?");
+                            $priorStmt->execute([$lotId, $opId, $elName, $rateSettings['double_min_rate']]);
                         }
-                        $updPrior->execute([$rateSettings['double_min_rate'], (int)$pr['id']]);
+                        $priorRows = $priorStmt->fetchAll(PDO::FETCH_ASSOC);
+                        $updPrior = $db->prepare("UPDATE production_entries SET worker_minute_rate = ? WHERE id = ?");
+                        foreach ($priorRows as $pr) {
+                            $rateDiffPerMin = max(0.0, (float)$rateSettings['double_min_rate'] - (float)$pr['worker_minute_rate']);
+                            $diffAmt = round((float)$pr['total_minutes'] * $rateDiffPerMin, 2);
+                            if ($diffAmt > 0) {
+                                $diffDoc = ensure_unique_doc_number($db, 'production_entries', 'entry_number', generate_doc_number('PE-', 'production_entries', 'entry_number'));
+                                $diffNote = "[$elName] Rate Difference (+Rs." . number_format($rateDiffPerMin, 2) . "/m on {$pr['total_minutes']}m for Double Shift Sh2 > {$rateSettings['double_threshold']})";
+                                $insPe->execute([
+                                    $diffDoc, $entryDate, $lotId, $opId, $elementId, $elName, (int)$pr['worker_id'], 'Day Shift',
+                                    $lot['single_size_id'] ?: null,
+                                    0, 0, 0.0000, 0.00, $rateSettings['double_min_rate'],
+                                    0.00, $diffAmt, $diffNote, $_SESSION['user_id'] ?? null
+                                ]);
+                                $diffPeId = (int)$db->lastInsertId();
+                                $lastBal = get_worker_ledger_last_balance($db, (int)$pr['worker_id']);
+                                $newBal = round($lastBal + $diffAmt, 2);
+                                $insLedger->execute([(int)$pr['worker_id'], $entryDate, $diffPeId, $lotId, $opId, $diffAmt, $newBal, "Lot #{$lot['lot_number']} $diffNote", $_SESSION['user_id'] ?? null]);
+                                $totalLabourCredited += $diffAmt;
+                                $savedEntryCount++;
+                                $lotSavedCount++;
+                            }
+                            $updPrior->execute([$rateSettings['double_min_rate'], (int)$pr['id']]);
+                        }
                     }
                 }
+
+                // Upsert lot_operator_element_entries
+                $newSh1 = $prevSh1 + $sh1Qty;
+                $newSh2 = $prevSh2 + $sh2Qty;
+                $newTot = $newSh1 + $newSh2;
+                $saveOp1 = ($sh1WId > 0) ? $sh1WId : ($existing['operator1_id'] ?? null);
+                $saveOp2 = ($sh2WId > 0) ? $sh2WId : ($existing['operator2_id'] ?? null);
+                $addMins = round(($sh1Qty + $sh2Qty) * $timeMins, 2);
+
+                if ($existing) {
+                    $newSpent = round((float)$existing['minutes_spent'] + $addMins, 2);
+                    $db->prepare("UPDATE lot_operator_element_entries
+                                  SET entry_date = ?, operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?,
+                                      total_pieces = ?, required_pieces = ?, minutes_spent = ?, time_minutes = ?,
+                                      shift1_rate = ?, shift2_rate = ?
+                                  WHERE id = ?")
+                       ->execute([
+                           $entryDate, $saveOp1, $newSh1, $saveOp2, $newSh2,
+                           $newTot, $targetQty, $newSpent, $timeMins,
+                           $calc['sh1_min_rate'], $calc['sh2_min_rate'], $existing['id']
+                       ]);
+                } else {
+                    $db->prepare("INSERT INTO lot_operator_element_entries
+                        (lot_id, element_id, custom_element_name, entry_date, operator1_id, operator1_pieces, operator2_id, operator2_pieces,
+                         total_pieces, required_pieces, minutes_spent, time_minutes, shift1_rate, shift2_rate, created_by)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                       ->execute([
+                           $lotId, $elementId, ($elementId === null ? $elName : null), $entryDate,
+                           $saveOp1, $newSh1, $saveOp2, $newSh2,
+                           $newTot, $targetQty, $addMins, $timeMins,
+                           $calc['sh1_min_rate'], $calc['sh2_min_rate'], $_SESSION['user_id'] ?? null
+                       ]);
+                }
+                $metaUpdatedCount++;
             }
 
-            // Upsert lot_operator_element_entries
-            $newSh1 = $prevSh1 + $sh1Qty;
-            $newSh2 = $prevSh2 + $sh2Qty;
-            $newTot = $newSh1 + $newSh2;
-            $saveOp1 = ($sh1WId > 0) ? $sh1WId : ($existing['operator1_id'] ?? null);
-            $saveOp2 = ($sh2WId > 0) ? $sh2WId : ($existing['operator2_id'] ?? null);
-            $addMins = round(($sh1Qty + $sh2Qty) * $timeMins, 2);
+            if ($lotSavedCount > 0) {
+                $touchedLotNumbers[] = '#' . $lot['lot_number'];
+                if ($lot['status'] === 'Draft') {
+                    $db->prepare("UPDATE lots SET status = 'In Production' WHERE id = ?")->execute([$lotId]);
+                    $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, 'Draft', 'In Production', 'Knitting entries recorded', ?)")
+                       ->execute([$lotId, $_SESSION['user_id'] ?? null]);
+                }
 
-            if ($existing) {
-                $newSpent = round((float)$existing['minutes_spent'] + $addMins, 2);
-                $db->prepare("UPDATE lot_operator_element_entries
-                              SET entry_date = ?, operator1_id = ?, operator1_pieces = ?, operator2_id = ?, operator2_pieces = ?,
-                                  total_pieces = ?, required_pieces = ?, minutes_spent = ?, time_minutes = ?,
-                                  shift1_rate = ?, shift2_rate = ?
-                              WHERE id = ?")
-                   ->execute([
-                       $entryDate, $saveOp1, $newSh1, $saveOp2, $newSh2,
-                       $newTot, $targetQty, $newSpent, $timeMins,
-                       $calc['sh1_min_rate'], $calc['sh2_min_rate'], $existing['id']
-                   ]);
-            } else {
-                $db->prepare("INSERT INTO lot_operator_element_entries
-                    (lot_id, element_id, custom_element_name, entry_date, operator1_id, operator1_pieces, operator2_id, operator2_pieces,
-                     total_pieces, required_pieces, minutes_spent, time_minutes, shift1_rate, shift2_rate, created_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                   ->execute([
-                       $lotId, $elementId, ($elementId === null ? $elName : null), $entryDate,
-                       $saveOp1, $newSh1, $saveOp2, $newSh2,
-                       $newTot, $targetQty, $addMins, $timeMins,
-                       $calc['sh1_min_rate'], $calc['sh2_min_rate'], $_SESSION['user_id'] ?? null
-                   ]);
+                $remStmt = $db->prepare("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = ? AND required_pieces > 0 AND total_pieces < required_pieces");
+                $remStmt->execute([$lotId]);
+                $remCnt = (int)$remStmt->fetchColumn();
+                $stepStatus = ($remCnt === 0) ? 'Completed' : 'In Progress';
+                $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
+                   ->execute([$stepStatus, $lotId, $opId]);
             }
-            $metaUpdatedCount++;
-        }
-
-        // Update Lot status if Draft and pieces recorded
-        if ($savedEntryCount > 0 && $lot['status'] === 'Draft') {
-            $db->prepare("UPDATE lots SET status = 'In Production' WHERE id = ?")->execute([$lotId]);
-            $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, 'Draft', 'In Production', 'Knitting entries recorded', ?)")
-               ->execute([$lotId, $_SESSION['user_id'] ?? null]);
-        }
-
-        // Update workflow step status for OP-OPERATOR
-        if ($savedEntryCount > 0) {
-            $remStmt = $db->prepare("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = ? AND required_pieces > 0 AND total_pieces < required_pieces");
-            $remStmt->execute([$lotId]);
-            $remCnt = (int)$remStmt->fetchColumn();
-            $stepStatus = ($remCnt === 0) ? 'Completed' : 'In Progress';
-            $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
-               ->execute([$stepStatus, $lotId, $opId]);
         }
 
         $db->commit();
 
+        $lotsTxt = !empty($touchedLotNumbers) ? implode(', ', array_unique($touchedLotNumbers)) : '';
         $msg = $savedEntryCount > 0
-            ? "Saved $savedEntryCount knitting entry(s) on Lot #{$lot['lot_number']} (Total Labour: Rs. " . number_format($totalLabourCredited, 2) . ")."
-            : "Updated element targets & machine times for Lot #{$lot['lot_number']}.";
+            ? "Saved $savedEntryCount knitting entry(s) on Lot(s) $lotsTxt (Total Labour: Rs. " . number_format($totalLabourCredited, 2) . ")."
+            : "Updated element targets & machine times.";
 
         json_response([
-            'status'       => 'success',
-            'message'      => $msg,
-            'entries_saved'=> $savedEntryCount,
-            'total_labour' => round($totalLabourCredited, 2),
+            'status'        => 'success',
+            'message'       => $msg,
+            'entries_saved' => $savedEntryCount,
+            'total_labour'  => round($totalLabourCredited, 2),
         ]);
     } catch (Throwable $e) {
         if ($db->inTransaction()) {
