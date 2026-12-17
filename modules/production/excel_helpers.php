@@ -60,11 +60,16 @@ if (!function_exists('ensure_production_excel_schema')) {
             'time_minutes'        => "DECIMAL(8,2) NOT NULL DEFAULT 0.00 AFTER `minutes_spent`",
             'shift1_rate'         => "DECIMAL(8,4) NOT NULL DEFAULT 0.9000 AFTER `time_minutes`",
             'shift2_rate'         => "DECIMAL(8,4) NOT NULL DEFAULT 0.9500 AFTER `shift1_rate`",
+            'press_divisor'       => "DECIMAL(6,2) NULL DEFAULT NULL",
         ];
         foreach ($loeCols as $col => $def) {
             if (!$colExists('lot_operator_element_entries', $col)) {
                 $db->exec("ALTER TABLE `lot_operator_element_entries` ADD COLUMN `$col` $def");
             }
+        }
+
+        if (!$colExists('product_elements', 'press_divisor')) {
+            $db->exec("ALTER TABLE `product_elements` ADD COLUMN `press_divisor` DECIMAL(6,2) NULL DEFAULT NULL");
         }
 
         // 3. Default Excel rate settings in system_settings (insert only if absent)

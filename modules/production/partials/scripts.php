@@ -297,7 +297,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                 <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2 btn-lot-fill-pend" data-lot-id="${lot.id}" title="Fill remaining pending into Sh1 for this lot">
                                     <i class="bi bi-magic me-1"></i>Fill Pending
                                 </button>
-                                <button type="button" class="btn btn-xs btn-outline-primary py-1 px-2 btn-lot-add-part" data-lot-id="${lot.id}" data-total="${lot.total_pieces}">
+                                <button type="button" class="btn btn-xs btn-outline-primary py-1 px-2 btn-lot-add-part" data-lot-id="${lot.id}" data-lot-number="${esc(lot.lot_number)}" data-product-name="${esc(lot.product_name)}" data-total="${lot.total_pieces}">
                                     <i class="bi bi-plus-circle me-1"></i>Add Part
                                 </button>
                             </div>
@@ -411,11 +411,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 knitMultiLotContainer.querySelectorAll('.btn-lot-add-part').forEach(btn => {
                     btn.addEventListener('click', () => {
-                        addPartTargetLotId = parseInt(btn.dataset.lotId, 10) || 0;
-                        document.getElementById('newPartTarget').value = btn.dataset.total || 0;
-                        document.getElementById('newPartName').value = '';
-                        document.getElementById('newPartTime').value = '0';
-                        new bootstrap.Modal(document.getElementById('addCustomPartModal')).show();
+                        openAddPartModal({
+                            mode: 'knit',
+                            lotId: parseInt(btn.dataset.lotId, 10) || 0,
+                            lotNumber: btn.dataset.lotNumber || '',
+                            productName: btn.dataset.productName || '',
+                            defaultTarget: parseInt(btn.dataset.total || '0', 10) || 0
+                        });
                     });
                 });
 
@@ -456,24 +458,137 @@ document.addEventListener('DOMContentLoaded', function() {
     knitLotSelect?.addEventListener('change', loadKnittingSheet);
     knitShowCompletedChk?.addEventListener('change', loadKnittingSheet);
 
-    document.getElementById('btnConfirmAddPart')?.addEventListener('click', async function() {
-        const lotId = addPartTargetLotId || parseInt(knitLotSelect.value, 10) || 0;
+    let pendingNewPartCtx = null;
+
+    function openAddPartModal({ mode, lotId, lotNumber, productName, defaultTarget = 0 }) {
+        addPartTargetLotId = lotId;
+        pendingNewPartCtx = { mode, lotId, lotNumber, productName, targetQty: defaultTarget, timeMinutes: 0, pressDivisor: 2.5 };
+
+        const ctxLbl = document.getElementById('addPartContextLabel');
+        if (ctxLbl) {
+            ctxLbl.innerHTML = `Lot <strong>#${esc(lotNumber)}</strong> &bull; Product: <strong>${esc(productName)}</strong>`;
+        }
+        document.getElementById('newPartName').value = '';
+        document.getElementById('newPartTarget').value = defaultTarget || 0;
+        document.getElementById('newPartTime').value = '0';
+        const divInp = document.getElementById('newPartDivisor');
+        if (divInp) {
+            divInp.value = '2.5';
+            delete divInp.dataset.manualDiv;
+        }
+
+        const knitFields = document.getElementById('newPartKnitFields');
+        const pressFields = document.getElementById('newPartPressFields');
+        if (mode === 'press') {
+            knitFields?.classList.add('d-none');
+            pressFields?.classList.remove('d-none');
+        } else {
+            knitFields?.classList.remove('d-none');
+            pressFields?.classList.add('d-none');
+        }
+
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('addCustomPartModal')).show();
+        setTimeout(() => document.getElementById('newPartName')?.focus(), 200);
+    }
+
+    document.getElementById('newPartDivisor')?.addEventListener('input', function() {
+        this.dataset.manualDiv = '1';
+    });
+    document.getElementById('newPartName')?.addEventListener('input', function() {
+        const divInp = document.getElementById('newPartDivisor');
+        if (divInp && !divInp.dataset.manualDiv) {
+            divInp.value = inferPressDivisor(this.value);
+        }
+    });
+
+    document.getElementById('btnConfirmAddPart')?.addEventListener('click', function() {
+        const ctx = pendingNewPartCtx || { mode: 'knit', lotId: addPartTargetLotId || parseInt(knitLotSelect.value, 10) || 0, lotNumber: '', productName: 'this product' };
+        const lotId = ctx.lotId || 0;
         const name = document.getElementById('newPartName').value.trim();
-        const target = document.getElementById('newPartTarget').value;
-        const time = document.getElementById('newPartTime').value;
+        const target = parseInt(document.getElementById('newPartTarget').value, 10) || 0;
+        const time = parseFloat(document.getElementById('newPartTime').value) || 0;
+        const pressDiv = parseFloat(document.getElementById('newPartDivisor')?.value) || inferPressDivisor(name);
+
         if (!lotId || !name) {
             showAlert('danger', 'Please enter a part name.');
             return;
         }
+
+        pendingNewPartCtx = Object.assign({}, ctx, {
+            elementName: name,
+            targetQty: target,
+            timeMinutes: time,
+            pressDivisor: pressDiv
+        });
+
+        document.getElementById('scopePartNameLbl').textContent = name;
+        document.getElementById('scopeProductLbl').textContent = ctx.productName || 'this Product';
+        document.getElementById('scopeLotLbl').textContent = ctx.lotNumber ? `Lot #${ctx.lotNumber}` : 'this Lot';
+
+        bootstrap.Modal.getInstance(document.getElementById('addCustomPartModal'))?.hide();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('confirmPartScopeModal')).show();
+    });
+
+    document.getElementById('btnScopeBack')?.addEventListener('click', function() {
+        bootstrap.Modal.getInstance(document.getElementById('confirmPartScopeModal'))?.hide();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('addCustomPartModal')).show();
+    });
+
+    async function submitAddPartWithScope(savePermanent) {
+        const ctx = pendingNewPartCtx;
+        if (!ctx || !ctx.lotId || !ctx.elementName) return;
+
+        const btnYes = document.getElementById('btnScopeSavePermanent');
+        const btnNo = document.getElementById('btnScopeOnlyLot');
+        if (btnYes) btnYes.disabled = true;
+        if (btnNo) btnNo.disabled = true;
+
         try {
-            const res = await apiPost('add_lot_element', { lot_id: lotId, element_name: name, target_qty: target, time_minutes: time });
-            bootstrap.Modal.getInstance(document.getElementById('addCustomPartModal'))?.hide();
+            const res = await apiPost('add_lot_element', {
+                lot_id: ctx.lotId,
+                element_name: ctx.elementName,
+                target_qty: ctx.targetQty,
+                time_minutes: ctx.timeMinutes,
+                press_divisor: ctx.pressDivisor,
+                save_permanent: savePermanent ? 1 : 0
+            });
+            bootstrap.Modal.getInstance(document.getElementById('confirmPartScopeModal'))?.hide();
             showAlert('success', res.message);
-            await loadKnittingSheet();
+
+            if (ctx.mode === 'press') {
+                if (pressPanelsTbodyEl) {
+                    if (!pressPanelsTbodyEl.querySelector('tr.press-part-row')) {
+                        pressPanelsTbodyEl.innerHTML = '';
+                    }
+                    const existsInTable = Array.from(pressPanelsTbodyEl.querySelectorAll('.press-part-name'))
+                        .some(inp => inp.value.trim().toLowerCase() === ctx.elementName.toLowerCase());
+                    if (!existsInTable) {
+                        pressPanelsTbodyEl.insertAdjacentHTML('beforeend', makePressPartRowHtml(res.part || { name: ctx.elementName, qty: 0, divisor: ctx.pressDivisor }));
+                        const qtyInp = pressPanelsTbodyEl.querySelector('tr.press-part-row:last-child .press-part-qty');
+                        qtyInp?.focus();
+                        recalcPressPreview();
+                    }
+                }
+                // Force Knitting tab to refresh next time it is opened so both tabs match
+                currentKnitData = null;
+            } else {
+                await loadKnittingSheet();
+                const selectedPressLotId = parseInt(document.getElementById('pressLotSelect')?.value || '0', 10);
+                if (pressState.loaded && selectedPressLotId === ctx.lotId) {
+                    await loadLotPressParts(ctx.lotId);
+                }
+            }
+            pendingNewPartCtx = null;
         } catch (err) {
             showAlert('danger', err.message);
+        } finally {
+            if (btnYes) btnYes.disabled = false;
+            if (btnNo) btnNo.disabled = false;
         }
-    });
+    }
+
+    document.getElementById('btnScopeSavePermanent')?.addEventListener('click', () => submitAddPartWithScope(true));
+    document.getElementById('btnScopeOnlyLot')?.addEventListener('click', () => submitAddPartWithScope(false));
 
     btnSaveKnitting?.addEventListener('click', async function() {
         const entryDate = document.getElementById('knitDate').value;
@@ -1285,6 +1400,19 @@ document.addEventListener('DOMContentLoaded', function() {
 
     document.getElementById('btnAddPressPart')?.addEventListener('click', function() {
         if (!pressPanelsTbodyEl) return;
+        const lSel = document.getElementById('pressLotSelect');
+        const lotId = parseInt(lSel?.value || '0', 10) || 0;
+        if (lotId > 0) {
+            const opt = lSel.options[lSel.selectedIndex];
+            openAddPartModal({
+                mode: 'press',
+                lotId,
+                lotNumber: opt?.dataset?.lotNumber || '',
+                productName: opt?.dataset?.productName || 'Product',
+                defaultTarget: 0
+            });
+            return;
+        }
         if (!pressPanelsTbodyEl.querySelector('tr.press-part-row')) {
             pressPanelsTbodyEl.innerHTML = '';
         }
@@ -1339,7 +1467,7 @@ document.addEventListener('DOMContentLoaded', function() {
             if (lSel && Array.isArray(data.lots)) {
                 const prevLot = lSel.value;
                 lSel.innerHTML = `<option value="">-- Select Lot --</option>` +
-                    data.lots.map(l => `<option value="${l.id}" data-colors="${Math.max(1, parseInt(l.total_colors || 1, 10))}">LOT #${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_colors || 1} col)</option>`).join('');
+                    data.lots.map(l => `<option value="${l.id}" data-colors="${Math.max(1, parseInt(l.total_colors || 1, 10))}" data-lot-number="${esc(l.lot_number)}" data-product-name="${esc(l.product_name)}">LOT #${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_colors || 1} col)</option>`).join('');
                 if (prevLot) {
                     lSel.value = prevLot;
                 }

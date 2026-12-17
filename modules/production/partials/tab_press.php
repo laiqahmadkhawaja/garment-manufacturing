@@ -23,7 +23,7 @@
                             <select id="pressLotSelect" class="form-select form-select-sm fw-bold text-primary">
                                 <option value="">-- Select Lot --</option>
                                 <?php foreach ($lots as $l): ?>
-                                    <option value="<?= (int)$l['id'] ?>" data-colors="<?= max(1, (int)$l['total_colors']) ?>" <?= $preselectedLotId === (int)$l['id'] ? 'selected' : '' ?>>
+                                    <option value="<?= (int)$l['id'] ?>" data-colors="<?= max(1, (int)$l['total_colors']) ?>" data-lot-number="<?= clean($l['lot_number']) ?>" data-product-name="<?= clean($l['product_name']) ?>" <?= $preselectedLotId === (int)$l['id'] ? 'selected' : '' ?>>
                                         LOT #<?= clean($l['lot_number']) ?> — <?= clean($l['product_name']) ?> (<?= (int)$l['total_colors'] ?: 1 ?> col)
                                     </option>
                                 <?php endforeach; ?>

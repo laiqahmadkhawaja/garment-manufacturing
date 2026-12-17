@@ -163,8 +163,13 @@ function build_lot_knitting_elements(PDO $db, array $lot, int $opId, array $rate
     }
 
     $elements = [];
+    $seenNames = [];
     foreach ($prodElements as $pe) {
         $elId = (int)$pe['id'];
+        $elKey = strtolower(trim((string)$pe['element_name']));
+        if ($elKey !== '') {
+            $seenNames[$elKey] = true;
+        }
         $existing = $loeByElementId[$elId] ?? null;
         $mult = (float)($pe['quantity'] ?: $pe['multiplier'] ?: 1.0);
         $defaultReq = $calcReqById[$elId] ?? (int)round($mult * (int)$lot['total_pieces']);
@@ -243,6 +248,10 @@ function build_lot_knitting_elements(PDO $db, array $lot, int $opId, array $rate
             continue;
         }
         $cName = trim((string)($clr['custom_element_name'] ?? 'Custom Part'));
+        $cKey = strtolower($cName);
+        if ($cKey !== '' && !empty($seenNames[$cKey])) {
+            continue;
+        }
         $targetQty = (int)$clr['required_pieces'];
         $sh1Done   = (int)$clr['operator1_pieces'];
         $sh2Done   = (int)$clr['operator2_pieces'];
@@ -392,33 +401,139 @@ if ($action === 'get_lot_knitting') {
 }
 
 if ($action === 'add_lot_element') {
-    $lotId      = (int)($postData['lot_id'] ?? 0);
-    $partName   = trim((string)($postData['element_name'] ?? ''));
-    $targetQty  = max(0, (int)($postData['target_qty'] ?? 0));
-    $timeMins   = max(0, (float)($postData['time_minutes'] ?? 0));
+    $lotId         = (int)($postData['lot_id'] ?? 0);
+    $partName      = trim((string)($postData['element_name'] ?? ''));
+    $targetQty     = max(0, (int)($postData['target_qty'] ?? 0));
+    $timeMins      = max(0.0, (float)($postData['time_minutes'] ?? 0));
+    $savePermanent = !empty($postData['save_permanent']);
+    $rawDivisor    = $postData['press_divisor'] ?? null;
+    $pressDivisor  = ($rawDivisor !== null && $rawDivisor !== '' && (float)$rawDivisor > 0)
+        ? round((float)$rawDivisor, 2)
+        : infer_panel_press_divisor($partName);
 
     if ($lotId <= 0 || $partName === '') {
         json_response(['status' => 'error', 'message' => 'Lot and part name are required.'], 400);
     }
 
-    $lotExists = (int)$db->query("SELECT total_pieces FROM lots WHERE id = " . $lotId)->fetchColumn();
-    if ($lotExists <= 0 && !$db->query("SELECT id FROM lots WHERE id = " . $lotId)->fetchColumn()) {
+    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
         json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
     }
     if ($targetQty <= 0) {
-        $targetQty = $lotExists;
+        $targetQty = (int)$lot['total_pieces'];
     }
 
-    $ins = $db->prepare("INSERT INTO lot_operator_element_entries
-        (lot_id, element_id, custom_element_name, entry_date, required_pieces, time_minutes, created_by)
-        VALUES (?, NULL, ?, CURRENT_DATE(), ?, ?, ?)");
-    $ins->execute([$lotId, $partName, $targetQty, $timeMins, $_SESSION['user_id'] ?? null]);
+    $productId = (int)$lot['product_id'];
+    $lotTotalPcs = max(0, (int)$lot['total_pieces']);
 
-    json_response([
-        'status'  => 'success',
-        'loe_id'  => (int)$db->lastInsertId(),
-        'message' => "Part '$partName' added to lot.",
-    ]);
+    $db->beginTransaction();
+    try {
+        $loeId = 0;
+        $elementId = null;
+
+        if ($savePermanent) {
+            // Check if product_elements is currently empty; if so, preserve existing design elements first
+            $existingPeStmt = $db->prepare("SELECT id, element_name, sort_order FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+            $existingPeStmt->execute([$productId]);
+            $existingPeRows = $existingPeStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $maxSort = 0;
+            foreach ($existingPeRows as $er) {
+                $maxSort = max($maxSort, (int)$er['sort_order']);
+            }
+
+            if (empty($existingPeRows)) {
+                $targetDesignId = !empty($lot['design_id']) ? (int)$lot['design_id'] : 0;
+                if ($targetDesignId <= 0) {
+                    $dStmt = $db->prepare("SELECT id FROM designs WHERE product_id = ? AND is_active = 1 ORDER BY id ASC LIMIT 1");
+                    $dStmt->execute([$productId]);
+                    $targetDesignId = (int)$dStmt->fetchColumn();
+                }
+                if ($targetDesignId > 0) {
+                    $deStmt = $db->prepare("SELECT element_name, quantity, notes, sort_order FROM design_elements WHERE design_id = ? ORDER BY sort_order ASC, id ASC");
+                    $deStmt->execute([$targetDesignId]);
+                    $seedIns = $db->prepare("INSERT INTO product_elements (product_id, element_name, quantity, multiplier, default_sam_minutes, press_divisor, notes, sort_order) VALUES (?, ?, ?, ?, 0.00, ?, ?, ?)");
+                    foreach ($deStmt->fetchAll(PDO::FETCH_ASSOC) as $deRow) {
+                        $dName = trim((string)$deRow['element_name']);
+                        if ($dName === '') continue;
+                        $dQty = max(1.0, (float)$deRow['quantity']);
+                        $dSort = (int)($deRow['sort_order'] ?? 0);
+                        if ($dSort <= 0) {
+                            $maxSort += 10;
+                            $dSort = $maxSort;
+                        } else {
+                            $maxSort = max($maxSort, $dSort);
+                        }
+                        $seedIns->execute([$productId, $dName, $dQty, $dQty, infer_panel_press_divisor($dName), $deRow['notes'] ?? null, $dSort]);
+                    }
+                }
+            }
+
+            // Check if this part name already exists in product_elements
+            $dupPe = $db->prepare("SELECT id FROM product_elements WHERE product_id = ? AND LOWER(TRIM(element_name)) = LOWER(?) LIMIT 1");
+            $dupPe->execute([$productId, $partName]);
+            $elementId = (int)$dupPe->fetchColumn();
+
+            if ($elementId <= 0) {
+                $maxSort += 10;
+                $mult = ($lotTotalPcs > 0 && $targetQty > 0) ? max(1.00, round($targetQty / $lotTotalPcs, 2)) : 1.00;
+                $insPe = $db->prepare("INSERT INTO product_elements (product_id, element_name, quantity, multiplier, default_sam_minutes, press_divisor, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)");
+                $insPe->execute([$productId, $partName, $mult, $mult, $timeMins, $pressDivisor, $maxSort]);
+                $elementId = (int)$db->lastInsertId();
+            } else {
+                $db->prepare("UPDATE product_elements SET press_divisor = COALESCE(?, press_divisor) WHERE id = ?")->execute([$pressDivisor, $elementId]);
+            }
+
+            // Ensure current lot reflects targetQty / timeMins / pressDivisor in lot_operator_element_entries
+            $chkLoe = $db->prepare("SELECT id FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ? LIMIT 1");
+            $chkLoe->execute([$lotId, $elementId]);
+            $loeId = (int)$chkLoe->fetchColumn();
+            if ($loeId <= 0) {
+                $insLoe = $db->prepare("INSERT INTO lot_operator_element_entries
+                    (lot_id, element_id, custom_element_name, entry_date, required_pieces, time_minutes, press_divisor, created_by)
+                    VALUES (?, ?, NULL, CURRENT_DATE(), ?, ?, ?, ?)");
+                $insLoe->execute([$lotId, $elementId, $targetQty, $timeMins, $pressDivisor, $_SESSION['user_id'] ?? null]);
+                $loeId = (int)$db->lastInsertId();
+            }
+            $msg = "Part '$partName' permanently saved to Product '{$lot['product_name']}' and added to Lot #{$lot['lot_number']}.";
+        } else {
+            // Only for this Lot
+            $dupCustom = $db->prepare("SELECT id FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND LOWER(TRIM(custom_element_name)) = LOWER(?) LIMIT 1");
+            $dupCustom->execute([$lotId, $partName]);
+            $loeId = (int)$dupCustom->fetchColumn();
+            if ($loeId <= 0) {
+                $ins = $db->prepare("INSERT INTO lot_operator_element_entries
+                    (lot_id, element_id, custom_element_name, entry_date, required_pieces, time_minutes, press_divisor, created_by)
+                    VALUES (?, NULL, ?, CURRENT_DATE(), ?, ?, ?, ?)");
+                $ins->execute([$lotId, $partName, $targetQty, $timeMins, $pressDivisor, $_SESSION['user_id'] ?? null]);
+                $loeId = (int)$db->lastInsertId();
+            }
+            $msg = "Part '$partName' added ONLY to Lot #{$lot['lot_number']} (not saved to Product).";
+        }
+
+        $db->commit();
+        json_response([
+            'status'          => 'success',
+            'loe_id'          => $loeId,
+            'element_id'      => $elementId,
+            'saved_permanent' => $savePermanent,
+            'part'            => [
+                'name'          => $partName,
+                'qty'           => 0,
+                'divisor'       => $pressDivisor,
+                'per_piece_qty' => 1,
+                'is_custom'     => !$savePermanent,
+            ],
+            'message'         => $msg,
+        ]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        json_response(['status' => 'error', 'message' => $e->getMessage()], 500);
+    }
 }
 
 if ($action === 'save_knitting_entries') {
@@ -1090,7 +1205,7 @@ if ($action === 'get_lot_press_parts') {
     }
 
     $source = 'product';
-    $peStmt = $db->prepare("SELECT element_name, quantity FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+    $peStmt = $db->prepare("SELECT element_name, quantity, press_divisor FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
     $peStmt->execute([$lot['product_id']]);
     $rows = $peStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -1112,30 +1227,65 @@ if ($action === 'get_lot_press_parts') {
     }
 
     $parts = [];
+    $seenNames = [];
     if (!empty($rows)) {
         foreach ($rows as $r) {
             $name = trim((string)($r['element_name'] ?? ''));
             if ($name === '') {
                 continue;
             }
+            $nKey = strtolower($name);
+            if (!empty($seenNames[$nKey])) {
+                continue;
+            }
+            $seenNames[$nKey] = true;
+            $div = (!empty($r['press_divisor']) && (float)$r['press_divisor'] > 0)
+                ? (float)$r['press_divisor']
+                : infer_panel_press_divisor($name);
             $parts[] = [
                 'name'          => $name,
                 'qty'           => 0,
-                'divisor'       => infer_panel_press_divisor($name),
+                'divisor'       => $div,
                 'per_piece_qty' => (int)($r['quantity'] ?? 1),
+                'is_custom'     => false,
             ];
         }
+    }
+
+    // Also include lot-specific custom parts (added in Knitting or Press for this lot)
+    $customStmt = $db->prepare("SELECT custom_element_name, press_divisor FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND custom_element_name IS NOT NULL AND custom_element_name != '' ORDER BY id ASC");
+    $customStmt->execute([$lotId]);
+    foreach ($customStmt->fetchAll(PDO::FETCH_ASSOC) as $cr) {
+        $cName = trim((string)$cr['custom_element_name']);
+        if ($cName === '') {
+            continue;
+        }
+        $cKey = strtolower($cName);
+        if (!empty($seenNames[$cKey])) {
+            continue;
+        }
+        $seenNames[$cKey] = true;
+        $div = (!empty($cr['press_divisor']) && (float)$cr['press_divisor'] > 0)
+            ? (float)$cr['press_divisor']
+            : infer_panel_press_divisor($cName);
+        $parts[] = [
+            'name'          => $cName,
+            'qty'           => 0,
+            'divisor'       => $div,
+            'per_piece_qty' => 1,
+            'is_custom'     => true,
+        ];
     }
 
     if (empty($parts)) {
         $source = 'standard';
         $parts = [
-            ['name' => 'Front',  'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1],
-            ['name' => 'Back',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1],
-            ['name' => 'Bazo',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 2],
-            ['name' => 'Pocket', 'qty' => 0, 'divisor' => 4.0,  'per_piece_qty' => 1],
-            ['name' => 'Tape',   'qty' => 0, 'divisor' => 12.0, 'per_piece_qty' => 1],
-            ['name' => 'Back 2', 'qty' => 0, 'divisor' => 1.0,  'per_piece_qty' => 1],
+            ['name' => 'Front',  'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1, 'is_custom' => false],
+            ['name' => 'Back',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1, 'is_custom' => false],
+            ['name' => 'Bazo',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 2, 'is_custom' => false],
+            ['name' => 'Pocket', 'qty' => 0, 'divisor' => 4.0,  'per_piece_qty' => 1, 'is_custom' => false],
+            ['name' => 'Tape',   'qty' => 0, 'divisor' => 12.0, 'per_piece_qty' => 1, 'is_custom' => false],
+            ['name' => 'Back 2', 'qty' => 0, 'divisor' => 1.0,  'per_piece_qty' => 1, 'is_custom' => false],
         ];
     }
 
