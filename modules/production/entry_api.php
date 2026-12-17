@@ -111,13 +111,34 @@ if ($action === 'get_lot_knitting') {
     $peStmt->execute([$lot['product_id']]);
     $prodElements = $peStmt->fetchAll(PDO::FETCH_ASSOC);
 
+    // Fallback: if product_elements is empty, load elements from lot's Design or product's primary Design
+    $designElements = [];
+    if (empty($prodElements)) {
+        $targetDesignId = !empty($lot['design_id']) ? (int)$lot['design_id'] : 0;
+        if ($targetDesignId <= 0) {
+            $dStmt = $db->prepare("SELECT id FROM designs WHERE product_id = ? AND is_active = 1 ORDER BY id ASC LIMIT 1");
+            $dStmt->execute([$lot['product_id']]);
+            $targetDesignId = (int)$dStmt->fetchColumn();
+        }
+        if ($targetDesignId > 0) {
+            $deStmt = $db->prepare("SELECT id, element_name, quantity, notes, sort_order FROM design_elements WHERE design_id = ? ORDER BY sort_order ASC, id ASC");
+            $deStmt->execute([$targetDesignId]);
+            $designElements = $deStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
+    }
+
     $lotAnatomyData = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
     $lotHasAnatomy = !empty($lot['has_anatomy_variants']) && !empty($lotAnatomyData);
-    $calcReq = calculate_lot_element_requirements($prodElements, (int)$lot['total_pieces'], $lotHasAnatomy, $lotAnatomyData);
+    $calcSourceElements = !empty($prodElements) ? $prodElements : $designElements;
+    $calcReq = calculate_lot_element_requirements($calcSourceElements, (int)$lot['total_pieces'], $lotHasAnatomy, $lotAnatomyData);
     $calcReqById = [];
+    $calcReqByName = [];
     foreach ($calcReq['elements'] as $cr) {
         if (!empty($cr['id'])) {
             $calcReqById[(int)$cr['id']] = (int)$cr['batch_required'];
+        }
+        if (!empty($cr['element_name'])) {
+            $calcReqByName[strtolower(trim((string)$cr['element_name']))] = (int)$cr['batch_required'];
         }
     }
 
@@ -127,11 +148,16 @@ if ($action === 'get_lot_knitting') {
     $loeRows = $loeStmt->fetchAll(PDO::FETCH_ASSOC);
 
     $loeByElementId = [];
+    $loeByCustomName = [];
     $customLoeRows = [];
     foreach ($loeRows as $lr) {
         if (!empty($lr['element_id'])) {
             $loeByElementId[(int)$lr['element_id']] = $lr;
         } else {
+            $cKey = strtolower(trim((string)($lr['custom_element_name'] ?? '')));
+            if ($cKey !== '') {
+                $loeByCustomName[$cKey] = $lr;
+            }
             $customLoeRows[] = $lr;
         }
     }
@@ -194,7 +220,49 @@ if ($action === 'get_lot_knitting') {
         ];
     }
 
+    $matchedCustomLoeIds = [];
+    foreach ($designElements as $de) {
+        $dName = trim((string)$de['element_name']);
+        $dKey = strtolower($dName);
+        $existing = $loeByCustomName[$dKey] ?? null;
+        if ($existing) {
+            $matchedCustomLoeIds[(int)$existing['id']] = true;
+        }
+        $mult = (float)($de['quantity'] ?: 1.0);
+        $defaultReq = $calcReqByName[$dKey] ?? (int)round($mult * (int)$lot['total_pieces']);
+
+        $targetQty = $existing ? (int)$existing['required_pieces'] : $defaultReq;
+        $sh1Done   = $existing ? (int)$existing['operator1_pieces'] : 0;
+        $sh2Done   = $existing ? (int)$existing['operator2_pieces'] : 0;
+        $totalDone = $sh1Done + $sh2Done;
+        $pending   = max(0, $targetQty - $totalDone);
+        $timeMins  = ($existing && (float)$existing['time_minutes'] > 0) ? (float)$existing['time_minutes'] : 0.00;
+        $priorSingle = $priorSingleByName[$dKey] ?? ['qty' => 0, 'tot_mins' => 0.0, 'min_rate' => 0.0];
+
+        $elements[] = [
+            'loe_id'              => $existing ? (int)$existing['id'] : 0,
+            'element_id'          => null,
+            'element_name'        => $dName,
+            'is_custom'           => false,
+            'source_tag'          => 'Design',
+            'multiplier'          => $mult,
+            'target_qty'          => $targetQty,
+            'sh1_done'            => $sh1Done,
+            'sh2_done'            => $sh2Done,
+            'total_done'          => $totalDone,
+            'pending'             => $pending,
+            'time_minutes'        => $timeMins,
+            'sh1_worker_id'       => ($existing && !empty($existing['operator1_id'])) ? (int)$existing['operator1_id'] : (!empty($lot['operator_id']) ? (int)$lot['operator_id'] : 0),
+            'sh2_worker_id'       => ($existing && !empty($existing['operator2_id'])) ? (int)$existing['operator2_id'] : (!empty($lot['night_operator_id']) ? (int)$lot['night_operator_id'] : 0),
+            'prior_single_mins'   => $priorSingle['tot_mins'],
+            'prior_single_rate'   => $priorSingle['min_rate'],
+        ];
+    }
+
     foreach ($customLoeRows as $clr) {
+        if (!empty($matchedCustomLoeIds[(int)$clr['id']])) {
+            continue;
+        }
         $cName = trim((string)($clr['custom_element_name'] ?? 'Custom Part'));
         $targetQty = (int)$clr['required_pieces'];
         $sh1Done   = (int)$clr['operator1_pieces'];
@@ -351,10 +419,21 @@ if ($action === 'save_knitting_entries') {
                 $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id = ? LIMIT 1");
                 $s->execute([$lotId, $elementId]);
                 $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
+            } elseif ($elName !== '') {
+                $s = $db->prepare("SELECT * FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND LOWER(custom_element_name) = LOWER(?) LIMIT 1");
+                $s->execute([$lotId, $elName]);
+                $existing = $s->fetch(PDO::FETCH_ASSOC) ?: null;
             }
 
             $prevSh1 = $existing ? (int)$existing['operator1_pieces'] : 0;
             $prevSh2 = $existing ? (int)$existing['operator2_pieces'] : 0;
+            $prevTotal = $prevSh1 + $prevSh2;
+            $allowExtraKnit = !empty($postData['allow_extra']);
+
+            if (!$allowExtraKnit && ($sh1Qty + $sh2Qty) > 0 && $targetQty > 0 && ($prevTotal + $sh1Qty + $sh2Qty) > $targetQty) {
+                $rem = max(0, $targetQty - $prevTotal);
+                throw new Exception("Part '$elName': Entered (" . ($sh1Qty + $sh2Qty) . ") + Already Done ($prevTotal) = " . ($prevTotal + $sh1Qty + $sh2Qty) . " exceeds Target Qty ($targetQty). Remaining: $rem pcs.");
+            }
 
             $calc = calculate_knitting_shift_labour($sh1Qty, $sh2Qty, $timeMins, $rateSettings, $prevSh2);
 
@@ -536,14 +615,28 @@ if ($action === 'get_general_work_init') {
                            ORDER BY w.name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
     // Non-operator active operations (DarziDetail covers Katai, Darzi, Safty, Tankay, Kaj, Button, Muramtiya, Packing, etc.)
-    $opsRaw = $db->query("SELECT o.id, o.parent_id, o.code, o.name, o.description, o.default_rate, o.rate_unit, o.department_id, d.name AS dept_name
+    $opsRaw = $db->query("SELECT o.id, o.parent_id, o.code, o.name, o.description, o.default_rate, o.rate_unit,
+                                 COALESCE(o.department_id, p_op.department_id) AS department_id, d.name AS dept_name
                           FROM operations o
-                          LEFT JOIN departments d ON o.department_id = d.id
+                          LEFT JOIN operations p_op ON o.parent_id = p_op.id
+                          LEFT JOIN departments d ON COALESCE(o.department_id, p_op.department_id) = d.id
                           WHERE o.is_active = 1
                             AND o.code != 'OP-OPERATOR'
                           ORDER BY o.sequence ASC, o.name ASC")->fetchAll(PDO::FETCH_ASSOC);
 
     $operations = [];
+    $workersByDept = [];
+    foreach ($workers as $w) {
+        if (!empty($w['department_id'])) {
+            $workersByDept[(int)$w['department_id']][] = (int)$w['id'];
+        }
+    }
+    $workerOpDirect = [];
+    foreach ($db->query("SELECT worker_id, operation_id FROM worker_operations")->fetchAll(PDO::FETCH_ASSOC) as $wo) {
+        $workerOpDirect[(int)$wo['operation_id']][] = (int)$wo['worker_id'];
+    }
+
+    $opWorkerMap = [];
     foreach ($opsRaw as $op) {
         $isDozen = (stripos((string)$op['rate_unit'], 'dozen') !== false || stripos((string)$op['rate_unit'], 'dz') !== false);
         $rawRate = (float)$op['default_rate'];
@@ -552,6 +645,16 @@ if ($action === 'get_general_work_init') {
         $op['is_dozen'] = $isDozen;
         $op['per_piece_rate'] = $perPc;
         $operations[] = $op;
+
+        $opIdInt = (int)$op['id'];
+        $pOpIdInt = (int)($op['parent_id'] ?? 0);
+        $deptInt = (int)($op['department_id'] ?? 0);
+        $matchedIds = array_merge(
+            $workerOpDirect[$opIdInt] ?? [],
+            $pOpIdInt > 0 ? ($workerOpDirect[$pOpIdInt] ?? []) : [],
+            $deptInt > 0 ? ($workersByDept[$deptInt] ?? []) : []
+        );
+        $opWorkerMap[$opIdInt] = array_values(array_unique(array_map('intval', $matchedIds)));
     }
 
     // Worker-specific operation rate overrides
@@ -602,6 +705,7 @@ if ($action === 'get_general_work_init') {
         'lots'               => $lots,
         'workers'            => $workers,
         'operations'         => $operations,
+        'op_worker_map'      => $opWorkerMap,
         'rate_overrides'     => $ovrMap,
         'done_map'           => $doneMap,
         'recent_entries'     => $recentEntries,
@@ -639,6 +743,13 @@ if ($action === 'quick_add_operation') {
     $isDozen = (stripos($rateUnit, 'dozen') !== false || stripos($rateUnit, 'dz') !== false);
     $perPc = $isDozen ? round($rate / 12.0, 4) : round($rate, 4);
 
+    $matchedWorkers = [];
+    if ($deptId) {
+        $mwStmt = $db->prepare("SELECT id FROM workers WHERE is_active = 1 AND department_id = ?");
+        $mwStmt->execute([$deptId]);
+        $matchedWorkers = array_map('intval', $mwStmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
     json_response([
         'status'    => 'success',
         'message'   => "Work code '$name' ($code) added.",
@@ -647,11 +758,13 @@ if ($action === 'quick_add_operation') {
             'code'           => $code,
             'name'           => $name,
             'description'    => $desc,
+            'department_id'  => $deptId,
             'default_rate'   => $rate,
             'raw_rate'       => $rate,
             'rate_unit'      => $rateUnit,
             'is_dozen'       => $isDozen,
             'per_piece_rate' => $perPc,
+            'matched_worker_ids' => $matchedWorkers,
         ],
     ]);
 }

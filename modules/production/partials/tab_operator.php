@@ -63,7 +63,13 @@
                 <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-cpu-fill text-primary me-1"></i> Element-Wise Knitting Entry</h6>
                 <span class="text-muted small">Enter Time (min/pc), Shift 1 &amp; optional Shift 2 pieces. If Sh2 &gt; <span class="lblThreshInline"><?= (int)$rateSettings['double_threshold'] ?></span> pcs, both shifts auto-upgrade to double-shift rate.</span>
             </div>
-            <div class="d-flex align-items-center gap-2">
+            <div class="d-flex flex-wrap align-items-center gap-3">
+                <div class="form-check mb-0 small">
+                    <input class="form-check-input" type="checkbox" id="knitAllowExtra">
+                    <label class="form-check-label fw-semibold text-danger" for="knitAllowExtra" title="Enable only if intentionally exceeding Target Qty">
+                        Allow Extra
+                    </label>
+                </div>
                 <button type="button" class="btn btn-sm btn-outline-secondary" id="btnKnitFillAllPending" title="Fill remaining pending into Sh1 for empty rows">
                     <i class="bi bi-magic me-1"></i> Fill Pending → Sh1
                 </button>

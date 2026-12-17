@@ -13,6 +13,7 @@ document.addEventListener('DOMContentLoaded', function() {
         lots: [],
         workers: [],
         operations: [],
+        op_worker_map: {},
         rate_overrides: {},
         done_map: {},
         recent_entries: [],
@@ -105,6 +106,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const knitTfoot = document.getElementById('knitElementsTfoot');
     const btnSaveKnitting = document.getElementById('btnSaveKnitting');
     const btnAddCustomPart = document.getElementById('btnAddCustomPart');
+    const knitAllowExtraChk = document.getElementById('knitAllowExtra');
 
     function buildWorkerOptions(selectedId, emptyLabel) {
         let html = `<option value="">${esc(emptyLabel)}</option>`;
@@ -117,13 +119,42 @@ document.addEventListener('DOMContentLoaded', function() {
         return html;
     }
 
+    function applyKnitRowLockState(tr) {
+        const allowExtra = !!knitAllowExtraChk?.checked;
+        const target = Math.max(0, parseInt(tr.querySelector('.k-target').value, 10) || 0);
+        const done = parseInt(tr.dataset.done || '0', 10);
+        const pend = Math.max(0, target - done);
+        const sh1Inp = tr.querySelector('.k-sh1-qty');
+        const sh2Inp = tr.querySelector('.k-sh2-qty');
+        const fillBtn = tr.querySelector('.k-fill-pend');
+        sh1Inp.dataset.pending = pend;
+
+        const locked = (!allowExtra && target > 0 && pend <= 0);
+        sh1Inp.disabled = locked;
+        sh2Inp.disabled = locked;
+        if (fillBtn) fillBtn.disabled = locked;
+        if (locked) {
+            sh1Inp.value = 0;
+            sh2Inp.value = 0;
+        }
+    }
+
     function calcRowPreview(tr) {
+        const allowExtra = !!knitAllowExtraChk?.checked;
+        const target = Math.max(0, parseInt(tr.querySelector('.k-target').value, 10) || 0);
+        const done = parseInt(tr.dataset.done || '0', 10);
+        const pend = Math.max(0, target - done);
+
         const sh1Qty = Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
         const sh2Qty = Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
         const timeMins = Math.max(0, parseFloat(tr.querySelector('.k-time').value) || 0);
         const prevSh2 = parseInt(tr.dataset.prevSh2 || '0', 10);
         const priorSingleMins = parseFloat(tr.dataset.priorSingleMins || '0');
         const priorSingleRate = parseFloat(tr.dataset.priorSingleRate || '0');
+
+        const overLimit = (!allowExtra && target > 0 && (sh1Qty + sh2Qty) > pend);
+        tr.dataset.overLimit = overLimit ? '1' : '0';
+        tr.classList.toggle('table-danger', overLimit);
 
         const sRate = parseFloat(rateSettings.single_min_rate) || 0.90;
         const dRate = parseFloat(rateSettings.double_min_rate) || 0.95;
@@ -144,7 +175,9 @@ document.addEventListener('DOMContentLoaded', function() {
         const totalAmt = sh1Amt + sh2Amt + rateDiffAmt;
         const cell = tr.querySelector('.k-labour-cell');
 
-        if (sh1Qty === 0 && sh2Qty === 0) {
+        if (overLimit) {
+            cell.innerHTML = `<span class="badge bg-danger">Exceeds pending (${pend})!</span>`;
+        } else if (sh1Qty === 0 && sh2Qty === 0) {
             cell.innerHTML = `<span class="text-muted small">—</span>`;
         } else {
             let lines = [];
@@ -171,8 +204,9 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function updateKnittingFooter() {
-        let totSh1 = 0, totSh2 = 0, totAmt = 0;
+        let totSh1 = 0, totSh2 = 0, totAmt = 0, hasOver = false;
         knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+            if (tr.dataset.overLimit === '1') hasOver = true;
             totSh1 += Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
             totSh2 += Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
             totAmt += (parseFloat(tr.dataset.calcSh1Amt || 0) + parseFloat(tr.dataset.calcSh2Amt || 0) + parseFloat(tr.dataset.calcDiffAmt || 0));
@@ -180,11 +214,19 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('knitFootSh1Pcs').textContent = `${totSh1} pcs`;
         document.getElementById('knitFootSh2Pcs').textContent = `${totSh2} pcs`;
         document.getElementById('knitFootTotalLabour').textContent = `Rs. ${totAmt.toFixed(2)}`;
+        if (currentKnitData) {
+            btnSaveKnitting.disabled = hasOver;
+        }
     }
 
     function recalcAllKnittingRows() {
-        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => calcRowPreview(tr));
+        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+            applyKnitRowLockState(tr);
+            calcRowPreview(tr);
+        });
     }
+
+    knitAllowExtraChk?.addEventListener('change', recalcAllKnittingRows);
 
     async function loadLotKnitting(lotId) {
         if (!lotId) {
@@ -224,17 +266,20 @@ document.addEventListener('DOMContentLoaded', function() {
                 knitTbody.innerHTML = elements.map(el => {
                     const pend = Math.max(0, (parseInt(el.target_qty, 10) || 0) - (parseInt(el.total_done, 10) || 0));
                     const isDone = (parseInt(el.target_qty, 10) > 0 && pend === 0);
+                    const tag = el.is_custom
+                        ? '<span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size:0.65rem;">Custom</span>'
+                        : (el.source_tag === 'Design' ? '<span class="badge bg-primary-subtle text-primary border ms-1" style="font-size:0.65rem;">Design</span>' : '');
                     return `
                     <tr class="knit-row ${isDone ? 'table-success bg-opacity-25' : ''}"
                         data-loe-id="${el.loe_id || 0}"
                         data-el-id="${el.element_id || ''}"
                         data-el-name="${esc(el.element_name)}"
+                        data-done="${el.total_done || 0}"
                         data-prev-sh2="${el.sh2_done || 0}"
                         data-prior-single-mins="${el.prior_single_mins || 0}"
                         data-prior-single-rate="${el.prior_single_rate || 0}">
                         <td class="fw-bold text-dark">
-                            ${esc(el.element_name)}
-                            ${el.is_custom ? '<span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size:0.65rem;">Custom</span>' : ''}
+                            ${esc(el.element_name)} ${tag}
                         </td>
                         <td>
                             <input type="number" class="form-control form-control-sm text-center fw-semibold k-target" min="0" value="${el.target_qty}">
@@ -271,13 +316,20 @@ document.addEventListener('DOMContentLoaded', function() {
                 }).join('');
 
                 knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+                    applyKnitRowLockState(tr);
+                    tr.querySelector('.k-target')?.addEventListener('input', () => {
+                        applyKnitRowLockState(tr);
+                        calcRowPreview(tr);
+                    });
                     tr.querySelectorAll('.k-time, .k-sh1-qty, .k-sh2-qty').forEach(inp => {
                         inp.addEventListener('input', () => calcRowPreview(tr));
                     });
                     tr.querySelector('.k-fill-pend')?.addEventListener('click', () => {
                         const qtyInp = tr.querySelector('.k-sh1-qty');
-                        qtyInp.value = qtyInp.dataset.pending || 0;
-                        calcRowPreview(tr);
+                        if (!qtyInp.disabled) {
+                            qtyInp.value = qtyInp.dataset.pending || 0;
+                            calcRowPreview(tr);
+                        }
                     });
                 });
                 updateKnittingFooter();
@@ -318,6 +370,7 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('btnKnitFillAllPending')?.addEventListener('click', () => {
         knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
             const inp = tr.querySelector('.k-sh1-qty');
+            if (inp.disabled) return;
             const pend = parseInt(inp.dataset.pending || '0', 10);
             if ((parseInt(inp.value, 10) || 0) === 0 && pend > 0) {
                 inp.value = pend;
@@ -376,7 +429,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
         btnSaveKnitting.disabled = true;
         try {
-            const res = await apiPost('save_knitting_entries', { lot_id: lotId, entry_date: entryDate, rows });
+            const res = await apiPost('save_knitting_entries', {
+                lot_id: lotId,
+                entry_date: entryDate,
+                allow_extra: knitAllowExtraChk?.checked ? 1 : 0,
+                rows
+            });
             showAlert('success', res.message);
             await loadLotKnitting(lotId);
         } catch (err) {
@@ -386,26 +444,303 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // =========================================================================
-    // TAB 2: GENERAL WORK ENTRY (DARZIDETAIL MULTI-ROW GRID)
+    // TAB 2: GENERAL WORK (SUB-MODE A: BY OPERATION ALL-LOTS + SUB-MODE B: DARZIDETAIL)
     // =========================================================================
+    const genByOpWrapper = document.getElementById('genByOpWrapper');
+    const genMultiRowWrapper = document.getElementById('genMultiRowWrapper');
+    const btnSubByOp = document.getElementById('btnSubByOperation');
+    const btnSubMultiRow = document.getElementById('btnSubMultiRow');
+    const opLotOpSelect = document.getElementById('opLotOpSelect');
+    const opLotDefaultWorker = document.getElementById('opLotDefaultWorker');
+    const opLotTbody = document.getElementById('opLotTbody');
     const genTbody = document.getElementById('generalWorkTbody');
 
+    function switchGenSubMode(sub) {
+        if (sub === 'multi') {
+            genByOpWrapper.classList.add('d-none');
+            genMultiRowWrapper.classList.remove('d-none');
+            btnSubMultiRow.className = 'btn btn-success fw-bold';
+            btnSubByOp.className = 'btn btn-outline-secondary fw-semibold';
+            document.getElementById('genSubModeHint').textContent = 'Flexible row-by-row entry across multiple operations & lots';
+        } else {
+            genMultiRowWrapper.classList.add('d-none');
+            genByOpWrapper.classList.remove('d-none');
+            btnSubByOp.className = 'btn btn-success fw-bold';
+            btnSubMultiRow.className = 'btn btn-outline-secondary fw-semibold';
+            document.getElementById('genSubModeHint').textContent = 'Pick an operation (e.g. Cutting) to see all active lots & relevant workers in one sheet';
+        }
+    }
+
+    btnSubByOp?.addEventListener('click', () => switchGenSubMode('by_op'));
+    btnSubMultiRow?.addEventListener('click', () => switchGenSubMode('multi'));
+
+    function getWorkersForOperation(opId, onlyMatched = true) {
+        const mapped = (opId > 0 && genState.op_worker_map && genState.op_worker_map[opId]) ? genState.op_worker_map[opId] : [];
+        if (!onlyMatched || mapped.length === 0) {
+            return genState.workers;
+        }
+        const set = new Set(mapped.map(id => parseInt(id, 10)));
+        return genState.workers.filter(w => set.has(parseInt(w.id, 10)));
+    }
+
+    function buildFilteredWorkerOptions(opId, selectedId, onlyMatched = true, emptyLabel = '-- Worker --') {
+        const pool = getWorkersForOperation(opId, onlyMatched);
+        const sel = parseInt(selectedId, 10) || 0;
+        let html = `<option value="">${esc(emptyLabel)}</option>`;
+        pool.forEach(w => {
+            const id = parseInt(w.id, 10);
+            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(w.name)}${w.department_name ? ' (' + esc(w.department_name) + ')' : ''}</option>`;
+        });
+        return html;
+    }
+
+    function getEffectiveOpRate(opId, workerId) {
+        const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+        if (!op) return 0;
+        const ovrKey = `${opId}_${workerId}`;
+        let r = (workerId > 0 && genState.rate_overrides[ovrKey] !== undefined)
+            ? parseFloat(genState.rate_overrides[ovrKey])
+            : parseFloat(op.per_piece_rate);
+        if (workerId > 0 && genState.rate_overrides[ovrKey] !== undefined && op.is_dozen) {
+            r = r / 12.0;
+        }
+        return r;
+    }
+
+    function calcGenRowAmount(opId, rate, qty) {
+        const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+        if (op && op.is_dozen && Math.abs(rate - parseFloat(op.per_piece_rate)) < 0.001) {
+            return (qty * parseFloat(op.raw_rate)) / 12.0;
+        }
+        return qty * rate;
+    }
+
+    // --- SUB-MODE A: BY OPERATION (ALL ACTIVE LOTS) ---
+    function renderOpLotSheet() {
+        const opId = parseInt(opLotOpSelect.value, 10) || 0;
+        const onlyMatched = !!document.getElementById('opLotFilterWorkers').checked;
+        const showCompleted = !!document.getElementById('opLotShowCompleted').checked;
+        const btnSaveOpLot = document.getElementById('btnSaveOpLotBatch');
+
+        if (!opId) {
+            opLotDefaultWorker.innerHTML = `<option value="">-- Select Worker --</option>`;
+            opLotTbody.innerHTML = `<tr><td colspan="11" class="text-center py-5 text-muted">Select an operation above (e.g. Cutting) to load all active lots row-by-row.</td></tr>`;
+            document.getElementById('opLotRateSummary').textContent = 'Select an operation to load all active lots.';
+            btnSaveOpLot.disabled = true;
+            return;
+        }
+
+        const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+        const opPool = getWorkersForOperation(opId, onlyMatched);
+        const defaultWId = opPool.length === 1 ? parseInt(opPool[0].id, 10) : (parseInt(opLotDefaultWorker.value, 10) || 0);
+        opLotDefaultWorker.innerHTML = buildFilteredWorkerOptions(opId, defaultWId, onlyMatched, '-- Select Worker --');
+
+        if (op) {
+            const unitTxt = op.is_dozen ? `Rs. ${op.raw_rate}/dz (${parseFloat(op.per_piece_rate).toFixed(2)}/pc)` : `Rs. ${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
+            const wCountTxt = opPool.length > 0 ? `${opPool.length} ${onlyMatched ? 'matched' : 'total'} worker(s)` : 'All workers shown';
+            document.getElementById('opLotRateSummary').innerHTML = `<strong>${esc(op.name)}</strong> &bull; Default Rate: <strong class="text-success">${unitTxt}</strong> &bull; <span class="text-primary">${wCountTxt}</span>`;
+        }
+
+        const rows = [];
+        genState.lots.forEach(l => {
+            const lotId = parseInt(l.id, 10);
+            const totalPcs = parseInt(l.total_pieces, 10) || 0;
+            const done = genState.done_map[`${lotId}_${opId}`] || 0;
+            const pending = Math.max(0, totalPcs - done);
+            if (!showCompleted && totalPcs > 0 && pending === 0) {
+                return;
+            }
+            rows.push({ lot: l, lotId, totalPcs, done, pending });
+        });
+
+        if (rows.length === 0) {
+            opLotTbody.innerHTML = `<tr><td colspan="11" class="text-center py-4 text-muted">All active lots are completed for this operation. Tick <strong>Show Done</strong> to view completed lots.</td></tr>`;
+            btnSaveOpLot.disabled = true;
+            document.getElementById('opLotBatchBadge').textContent = 'Entered: 0 pcs | Rs. 0.00';
+            return;
+        }
+
+        btnSaveOpLot.disabled = false;
+        const initRate = getEffectiveOpRate(opId, defaultWId);
+        const initRateStr = initRate.toFixed(4).replace(/\.?0+$/, '');
+
+        opLotTbody.innerHTML = rows.map((item, idx) => {
+            const l = item.lot;
+            const isComplete = (item.totalPcs > 0 && item.pending === 0);
+            return `
+            <tr class="ol-row ${isComplete ? 'table-success bg-opacity-25' : ''}"
+                data-lot-id="${item.lotId}"
+                data-total="${item.totalPcs}"
+                data-done="${item.done}"
+                data-pending="${item.pending}">
+                <td class="text-center text-muted fw-bold">${idx + 1}</td>
+                <td>
+                    <div class="fw-bold text-primary">LOT #${esc(l.lot_number)}</div>
+                    <div class="small text-muted">${esc(l.product_name)}${l.design_number ? ' · #' + esc(l.design_number) : ''}</div>
+                </td>
+                <td class="text-center fw-bold">${item.totalPcs}</td>
+                <td class="text-center fw-semibold text-success">${item.done}</td>
+                <td class="text-center">
+                    <span class="badge ${isComplete ? 'bg-success' : 'bg-warning-subtle text-warning-emphasis border'}">${isComplete ? 'DONE' : item.pending}</span>
+                </td>
+                <td>
+                    <select class="form-select form-select-sm ol-worker">${buildFilteredWorkerOptions(opId, defaultWId, onlyMatched, '-- Select Worker --')}</select>
+                </td>
+                <td><input type="text" class="form-control form-control-sm ol-sublot" placeholder="opt."></td>
+                <td><input type="number" class="form-control form-control-sm text-end fw-semibold ol-rate" min="0" step="0.01" value="${initRateStr}"></td>
+                <td>
+                    <div class="input-group input-group-sm">
+                        <input type="number" class="form-control form-control-sm text-center fw-bold text-primary ol-qty" min="0" step="1" value="" placeholder="0" onfocus="this.select()">
+                        <button type="button" class="btn btn-outline-secondary px-1 ol-fill" title="Fill pending (${item.pending})"><i class="bi bi-arrow-down-short"></i></button>
+                    </div>
+                </td>
+                <td class="text-end fw-bold text-success ol-amount">Rs. 0.00</td>
+                <td class="text-center ol-status"><span class="text-muted small">—</span></td>
+            </tr>`;
+        }).join('');
+
+        opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => {
+            tr.querySelector('.ol-worker').addEventListener('change', () => {
+                const wId = parseInt(tr.querySelector('.ol-worker').value, 10) || 0;
+                const r = getEffectiveOpRate(opId, wId);
+                tr.querySelector('.ol-rate').value = r.toFixed(4).replace(/\.?0+$/, '');
+                recalcOpLotRow(tr);
+            });
+            tr.querySelector('.ol-rate').addEventListener('input', () => recalcOpLotRow(tr));
+            tr.querySelector('.ol-qty').addEventListener('input', () => recalcOpLotRow(tr));
+            tr.querySelector('.ol-fill').addEventListener('click', () => {
+                const pend = parseInt(tr.dataset.pending || '0', 10);
+                tr.querySelector('.ol-qty').value = pend;
+                recalcOpLotRow(tr);
+            });
+        });
+        updateOpLotBadge();
+    }
+
+    function recalcOpLotRow(tr) {
+        const opId = parseInt(opLotOpSelect.value, 10) || 0;
+        const allowExtra = !!document.getElementById('opLotAllowExtra').checked;
+        const total = parseInt(tr.dataset.total || '0', 10);
+        const done = parseInt(tr.dataset.done || '0', 10);
+        const rate = Math.max(0, parseFloat(tr.querySelector('.ol-rate').value) || 0);
+        const qty = Math.max(0, parseInt(tr.querySelector('.ol-qty').value, 10) || 0);
+        const amt = calcGenRowAmount(opId, rate, qty);
+        tr.querySelector('.ol-amount').textContent = `Rs. ${amt.toFixed(2)}`;
+
+        const stCell = tr.querySelector('.ol-status');
+        if (qty <= 0) {
+            stCell.innerHTML = `<span class="text-muted small">—</span>`;
+            tr.classList.remove('table-danger');
+        } else if (total > 0) {
+            const after = done + qty;
+            if (after === total) {
+                stCell.innerHTML = `<span class="badge bg-success">CLEAR (${after}/${total})</span>`;
+                tr.classList.remove('table-danger');
+            } else if (after > total) {
+                stCell.innerHTML = `<span class="badge bg-danger">EXTRA +${after - total}</span>`;
+                tr.classList.toggle('table-danger', !allowExtra);
+            } else {
+                stCell.innerHTML = `<span class="badge bg-warning-subtle text-warning-emphasis border">Pend ${total - after}</span>`;
+                tr.classList.remove('table-danger');
+            }
+        }
+        updateOpLotBadge();
+    }
+
+    function updateOpLotBadge() {
+        const opId = parseInt(opLotOpSelect.value, 10) || 0;
+        let pcs = 0, amt = 0;
+        opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => {
+            const q = Math.max(0, parseInt(tr.querySelector('.ol-qty').value, 10) || 0);
+            const r = Math.max(0, parseFloat(tr.querySelector('.ol-rate').value) || 0);
+            pcs += q;
+            amt += calcGenRowAmount(opId, r, q);
+        });
+        document.getElementById('opLotBatchBadge').textContent = `Entered: ${pcs} pcs | Rs. ${amt.toFixed(2)}`;
+    }
+
+    opLotOpSelect?.addEventListener('change', renderOpLotSheet);
+    document.getElementById('opLotFilterWorkers')?.addEventListener('change', renderOpLotSheet);
+    document.getElementById('opLotShowCompleted')?.addEventListener('change', renderOpLotSheet);
+    document.getElementById('opLotAllowExtra')?.addEventListener('change', () => {
+        opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => recalcOpLotRow(tr));
+    });
+
+    document.getElementById('btnApplyWorkerAllLots')?.addEventListener('click', () => {
+        const wId = opLotDefaultWorker.value;
+        const opId = parseInt(opLotOpSelect.value, 10) || 0;
+        if (!wId) {
+            showAlert('danger', 'Please select a worker first.');
+            return;
+        }
+        opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => {
+            const sel = tr.querySelector('.ol-worker');
+            sel.value = wId;
+            const r = getEffectiveOpRate(opId, parseInt(wId, 10) || 0);
+            tr.querySelector('.ol-rate').value = r.toFixed(4).replace(/\.?0+$/, '');
+            recalcOpLotRow(tr);
+        });
+    });
+
+    document.getElementById('btnSaveOpLotBatch')?.addEventListener('click', async function() {
+        const opId = parseInt(opLotOpSelect.value, 10) || 0;
+        const entryDate = document.getElementById('opLotDate').value;
+        if (!opId) return;
+
+        const rows = [];
+        let missingWorkerLot = '';
+        opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => {
+            const qty = Math.max(0, parseInt(tr.querySelector('.ol-qty').value, 10) || 0);
+            if (qty <= 0) return;
+            const wId = parseInt(tr.querySelector('.ol-worker').value, 10) || 0;
+            if (wId <= 0) {
+                missingWorkerLot = tr.querySelector('.text-primary')?.textContent || 'a lot';
+                return;
+            }
+            rows.push({
+                entry_date: entryDate,
+                lot_id: parseInt(tr.dataset.lotId, 10),
+                sub_lot_label: tr.querySelector('.ol-sublot').value.trim(),
+                worker_id: wId,
+                operation_id: opId,
+                rate: parseFloat(tr.querySelector('.ol-rate').value) || 0,
+                qty,
+                notes: ''
+            });
+        });
+
+        if (missingWorkerLot) {
+            showAlert('danger', `Please select a Worker for ${missingWorkerLot}.`);
+            return;
+        }
+        if (rows.length === 0) {
+            showAlert('danger', 'Please enter Qty > 0 for at least one lot.');
+            return;
+        }
+
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const res = await apiPost('save_general_work_batch', {
+                rows,
+                allow_extra: document.getElementById('opLotAllowExtra').checked ? 1 : 0
+            });
+            showAlert('success', res.message);
+            await loadGeneralWork(false);
+        } catch (err) {
+            showAlert('danger', err.message);
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    // --- SUB-MODE B: MULTI-OPERATION SHEET (DARZIDETAIL) ---
     function buildGenLotOptions(selectedId) {
         let html = `<option value="">-- Lot --</option>`;
         const sel = parseInt(selectedId, 10) || 0;
         genState.lots.forEach(l => {
             const id = parseInt(l.id, 10);
             html += `<option value="${id}" data-total="${l.total_pieces}" ${id === sel ? 'selected' : ''}>#${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_pieces})</option>`;
-        });
-        return html;
-    }
-
-    function buildGenWorkerOptions(selectedId) {
-        let html = `<option value="">-- Worker --</option>`;
-        const sel = parseInt(selectedId, 10) || 0;
-        genState.workers.forEach(w => {
-            const id = parseInt(w.id, 10);
-            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(w.name)}</option>`;
         });
         return html;
     }
@@ -426,27 +761,10 @@ document.addEventListener('DOMContentLoaded', function() {
         const wId = parseInt(tr.querySelector('.g-worker').value, 10) || 0;
         const rateInp = tr.querySelector('.g-rate');
         if (forceUpdateRate && opId > 0) {
-            const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
-            if (op) {
-                const ovrKey = `${opId}_${wId}`;
-                let r = (wId > 0 && genState.rate_overrides[ovrKey] !== undefined)
-                    ? parseFloat(genState.rate_overrides[ovrKey])
-                    : parseFloat(op.per_piece_rate);
-                if (wId > 0 && genState.rate_overrides[ovrKey] !== undefined && op.is_dozen) {
-                    r = r / 12.0;
-                }
-                rateInp.value = r.toFixed(4).replace(/\.?0+$/, '');
-            }
+            const r = getEffectiveOpRate(opId, wId);
+            rateInp.value = r.toFixed(4).replace(/\.?0+$/, '');
         }
         recalcGenRow(tr);
-    }
-
-    function calcGenRowAmount(opId, rate, qty) {
-        const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
-        if (op && op.is_dozen && Math.abs(rate - parseFloat(op.per_piece_rate)) < 0.001) {
-            return (qty * parseFloat(op.raw_rate)) / 12.0;
-        }
-        return qty * rate;
     }
 
     function recalcGenRow(tr) {
@@ -501,6 +819,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function addGenRow(prefill = {}) {
         const defDate = prefill.entry_date || document.getElementById('genDefaultDate').value;
+        const initOpId = parseInt(prefill.operation_id || '0', 10) || 0;
         const tr = document.createElement('tr');
         tr.className = 'gen-row';
         tr.innerHTML = `
@@ -508,8 +827,8 @@ document.addEventListener('DOMContentLoaded', function() {
             <td><input type="date" class="form-control form-control-sm g-date" value="${esc(defDate)}"></td>
             <td><select class="form-select form-select-sm g-lot">${buildGenLotOptions(prefill.lot_id || '')}</select></td>
             <td><input type="text" class="form-control form-control-sm g-sublot" placeholder="e.g. 1, 2" value="${esc(prefill.sub_lot_label || '')}"></td>
-            <td><select class="form-select form-select-sm g-worker">${buildGenWorkerOptions(prefill.worker_id || '')}</select></td>
-            <td><select class="form-select form-select-sm g-op">${buildGenOpOptions(prefill.operation_id || '')}</select></td>
+            <td><select class="form-select form-select-sm g-op">${buildGenOpOptions(initOpId)}</select></td>
+            <td><select class="form-select form-select-sm g-worker">${buildFilteredWorkerOptions(initOpId, prefill.worker_id || '', true)}</select></td>
             <td><input type="number" class="form-control form-control-sm text-end fw-semibold g-rate" min="0" step="0.01" value="${prefill.rate || '0'}"></td>
             <td><input type="number" class="form-control form-control-sm text-center fw-bold text-primary g-qty" min="0" step="1" value="${prefill.qty || ''}" placeholder="0"></td>
             <td class="text-end fw-bold text-success g-amount">Rs. 0.00</td>
@@ -523,7 +842,16 @@ document.addEventListener('DOMContentLoaded', function() {
         renumberGenRows();
 
         tr.querySelector('.g-lot').addEventListener('change', () => recalcGenRow(tr));
-        tr.querySelector('.g-op').addEventListener('change', () => resolveGenRowRate(tr, true));
+        tr.querySelector('.g-op').addEventListener('change', () => {
+            const newOpId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+            const curW = tr.querySelector('.g-worker').value;
+            tr.querySelector('.g-worker').innerHTML = buildFilteredWorkerOptions(newOpId, curW, true);
+            const pool = getWorkersForOperation(newOpId, true);
+            if (!tr.querySelector('.g-worker').value && pool.length === 1) {
+                tr.querySelector('.g-worker').value = pool[0].id;
+            }
+            resolveGenRowRate(tr, true);
+        });
         tr.querySelector('.g-worker').addEventListener('change', () => resolveGenRowRate(tr, true));
         tr.querySelector('.g-rate').addEventListener('input', () => recalcGenRow(tr));
         tr.querySelector('.g-qty').addEventListener('input', () => recalcGenRow(tr));
@@ -545,7 +873,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         });
 
-        if (prefill.operation_id) {
+        if (initOpId > 0) {
             resolveGenRowRate(tr, true);
         }
     }
@@ -583,6 +911,20 @@ document.addEventListener('DOMContentLoaded', function() {
             genState = Object.assign({}, data, { loaded: true });
             renderGenHistory(data.recent_entries);
 
+            // Populate By-Operation selector preserving current choice
+            const prevOp = opLotOpSelect.value || (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general' ? String(INITIAL_OP_ID) : '');
+            opLotOpSelect.innerHTML = `<option value="">-- Choose Operation (e.g. Cutting, Safety, Button...) --</option>` +
+                (data.operations || []).map(op => {
+                    const unitTxt = op.is_dozen ? `Rs.${op.raw_rate}/dz` : `Rs.${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
+                    return `<option value="${op.id}">${esc(op.name)} [${esc(op.code)}] — ${unitTxt}</option>`;
+                }).join('');
+            if (prevOp) {
+                opLotOpSelect.value = prevOp;
+            } else if (data.operations && data.operations.length > 0) {
+                opLotOpSelect.value = data.operations[0].id;
+            }
+            renderOpLotSheet();
+
             if (resetRows || genTbody.children.length === 0) {
                 genTbody.innerHTML = '';
                 const firstPrefill = {};
@@ -592,7 +934,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 addGenRow({});
                 addGenRow({});
             } else {
-                // Refresh existing rows' dropdowns & lot status
                 genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
                     const curOp = tr.querySelector('.g-op').value;
                     tr.querySelector('.g-op').innerHTML = buildGenOpOptions(curOp);
@@ -626,6 +967,15 @@ document.addEventListener('DOMContentLoaded', function() {
                 description: document.getElementById('qaOpDesc').value.trim()
             });
             genState.operations.push(res.operation);
+            if (res.operation.matched_worker_ids) {
+                genState.op_worker_map[res.operation.id] = res.operation.matched_worker_ids;
+            }
+            const curOpLotVal = opLotOpSelect.value;
+            const unitTxt = res.operation.is_dozen ? `Rs.${res.operation.raw_rate}/dz` : `Rs.${parseFloat(res.operation.per_piece_rate).toFixed(2)}/pc`;
+            opLotOpSelect.insertAdjacentHTML('beforeend', `<option value="${res.operation.id}">${esc(res.operation.name)} [${esc(res.operation.code)}] — ${unitTxt}</option>`);
+            if (!curOpLotVal) opLotOpSelect.value = res.operation.id;
+            renderOpLotSheet();
+
             genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
                 const cur = tr.querySelector('.g-op').value;
                 tr.querySelector('.g-op').innerHTML = buildGenOpOptions(cur);
@@ -649,7 +999,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const opId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
             const qty = parseInt(tr.querySelector('.g-qty').value, 10) || 0;
             if (lotId === 0 && workerId === 0 && opId === 0 && qty === 0) {
-                return; // skip blank row
+                return;
             }
             if (lotId === 0 || workerId === 0 || opId === 0 || qty <= 0) {
                 hasPartial = idx + 1;
@@ -668,7 +1018,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
 
         if (hasPartial) {
-            showAlert('danger', `Row #${hasPartial} is incomplete. Fill Lot, Worker, Work Code & Qty > 0.`);
+            showAlert('danger', `Row #${hasPartial} is incomplete. Fill Lot, Work Code, Worker & Qty > 0.`);
             return;
         }
         if (rows.length === 0) {

@@ -1,66 +1,153 @@
-<!-- TAB 2: GENERAL WORK ENTRY (DARZIDETAIL STYLE - WHOLE LOT OPERATIONS) -->
+<!-- TAB 2: GENERAL WORK ENTRY (BY OPERATION ALL-LOTS FAST SHEET + MULTI-OP DARZIDETAIL) -->
 <div class="tab-pane fade <?= $initialTab === 'general' ? 'show active' : '' ?>" id="paneGeneral" role="tabpanel">
     <div class="card-modern shadow-sm mb-4">
         <div class="card-modern-header py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-            <div>
-                <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-table text-success me-1"></i> Fast Work Entry Sheet (Katai, Darzi, Safty, Tankay, Kaj, Button, Packing)</h6>
-                <span class="text-muted small">Enter Lot #, Worker, Work Code &amp; Pieces — no Color/Size matrix required. Tab across fields for rapid entry.</span>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="btn-group btn-group-sm" role="group">
+                    <button type="button" class="btn btn-success fw-bold" id="btnSubByOperation">
+                        <i class="bi bi-list-task me-1"></i> By Operation (All Active Lots)
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnSubMultiRow">
+                        <i class="bi bi-table me-1"></i> Multi-Operation Sheet (DarziDetail)
+                    </button>
+                </div>
+                <span class="text-muted small d-none d-md-inline" id="genSubModeHint">Pick an operation (e.g. Cutting) to see all active lots &amp; relevant workers in one sheet</span>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-2">
                 <button type="button" class="btn btn-sm btn-outline-primary fw-semibold" data-bs-toggle="modal" data-bs-target="#quickAddOpModal">
                     <i class="bi bi-plus-lg me-1"></i> New Work Code
                 </button>
-                <div class="btn-group btn-group-sm">
-                    <button type="button" class="btn btn-outline-secondary" id="btnGenAdd1Row">+1 Row</button>
-                    <button type="button" class="btn btn-outline-secondary" id="btnGenAdd5Rows">+5 Rows</button>
+            </div>
+        </div>
+
+        <!-- SUB-MODE A: BY OPERATION — ALL ACTIVE LOTS -->
+        <div id="genByOpWrapper">
+            <div class="card-modern-body p-3 bg-light border-bottom">
+                <div class="row g-2 align-items-end">
+                    <div class="col-6 col-md-2">
+                        <label class="form-label small fw-semibold mb-1">Entry Date *</label>
+                        <input type="date" id="opLotDate" class="form-control form-control-sm fw-semibold" value="<?= date('Y-m-d') ?>">
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small fw-semibold mb-1">Select Operation / Work Code *</label>
+                        <select id="opLotOpSelect" class="form-select form-select-sm fw-bold text-primary">
+                            <option value="">-- Choose Operation (e.g. Cutting, Safety, Button...) --</option>
+                        </select>
+                    </div>
+                    <div class="col-12 col-md-3">
+                        <label class="form-label small fw-semibold mb-1">Quick Assign Worker (Optional)</label>
+                        <div class="input-group input-group-sm">
+                            <select id="opLotDefaultWorker" class="form-select form-select-sm fw-semibold">
+                                <option value="">-- Select Worker --</option>
+                            </select>
+                            <button type="button" class="btn btn-outline-primary" id="btnApplyWorkerAllLots" title="Apply selected worker to all pending lot rows">Apply All</button>
+                        </div>
+                    </div>
+                    <div class="col-12 col-md-3 d-flex flex-wrap justify-content-md-end align-items-center gap-2">
+                        <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="opLotFilterWorkers" checked>
+                            <label class="form-check-label fw-semibold" for="opLotFilterWorkers" title="Show only workers assigned to this operation or department">Only Dept Workers</label>
+                        </div>
+                        <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="opLotShowCompleted">
+                            <label class="form-check-label text-muted" for="opLotShowCompleted">Show Done</label>
+                        </div>
+                    </div>
+                </div>
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2 pt-2 border-top">
+                    <div class="d-flex flex-wrap align-items-center gap-3 small">
+                        <span class="text-muted" id="opLotRateSummary">Select an operation to load all active lots.</span>
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="opLotAllowExtra">
+                            <label class="form-check-label fw-semibold text-danger" for="opLotAllowExtra">Allow Extra / Over-Qty</label>
+                        </div>
+                    </div>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-white text-dark border py-2 px-3" id="opLotBatchBadge">Entered: 0 pcs | Rs. 0.00</span>
+                        <button type="button" class="btn btn-success btn-sm fw-bold px-4 shadow-sm" id="btnSaveOpLotBatch" disabled>
+                            <i class="bi bi-check2-all me-1"></i> Save All Entered Lots
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card-modern-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-bordered table-hover align-middle mb-0" id="opLotTable" style="font-size: 0.83rem;">
+                        <thead class="table-light text-center">
+                            <tr>
+                                <th style="width: 40px;">#</th>
+                                <th class="text-start" style="min-width: 175px;">Lot # &amp; Product</th>
+                                <th style="width: 80px;">Total Lot</th>
+                                <th style="width: 80px;">Done</th>
+                                <th style="width: 85px;">Pending</th>
+                                <th style="min-width: 190px;">Worker</th>
+                                <th style="width: 90px;">Sub-Lot</th>
+                                <th style="width: 90px;">Rate / pc</th>
+                                <th style="width: 120px;">Today Qty</th>
+                                <th class="text-end" style="width: 110px;">Amount</th>
+                                <th style="min-width: 115px;">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="opLotTbody">
+                            <tr><td colspan="11" class="text-center py-5 text-muted">Select an operation above (e.g. Cutting) to load all active lots row-by-row.</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
         </div>
 
-        <div class="card-modern-body p-2 bg-light border-bottom">
-            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 px-1">
-                <div class="d-flex flex-wrap align-items-center gap-3 small">
-                    <div class="d-flex align-items-center gap-1">
-                        <label class="fw-semibold text-muted mb-0">Default Date:</label>
-                        <input type="date" id="genDefaultDate" class="form-control form-control-sm" value="<?= date('Y-m-d') ?>" style="width: 145px;">
+        <!-- SUB-MODE B: MULTI-OPERATION SHEET (DARZIDETAIL) -->
+        <div id="genMultiRowWrapper" class="d-none">
+            <div class="card-modern-body p-2 bg-light border-bottom">
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 px-1">
+                    <div class="d-flex flex-wrap align-items-center gap-3 small">
+                        <div class="d-flex align-items-center gap-1">
+                            <label class="fw-semibold text-muted mb-0">Default Date:</label>
+                            <input type="date" id="genDefaultDate" class="form-control form-control-sm" value="<?= date('Y-m-d') ?>" style="width: 145px;">
+                        </div>
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="genAllowExtra">
+                            <label class="form-check-label fw-semibold text-danger" for="genAllowExtra" title="Enable if entering split sub-lots that intentionally exceed Lot total">
+                                Allow Extra / Over-Qty
+                            </label>
+                        </div>
+                        <div class="btn-group btn-group-sm">
+                            <button type="button" class="btn btn-outline-secondary" id="btnGenAdd1Row">+1 Row</button>
+                            <button type="button" class="btn btn-outline-secondary" id="btnGenAdd5Rows">+5 Rows</button>
+                        </div>
                     </div>
-                    <div class="form-check mb-0">
-                        <input class="form-check-input" type="checkbox" id="genAllowExtra">
-                        <label class="form-check-label fw-semibold text-danger" for="genAllowExtra" title="Enable if entering split sub-lots that intentionally exceed Lot total">
-                            Allow Extra / Over-Qty
-                        </label>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-white text-dark border py-2 px-3" id="genBatchTotalBadge">Batch Total: 0 pcs | Rs. 0.00</span>
+                        <button type="button" class="btn btn-success btn-sm fw-bold px-4 shadow-sm" id="btnSaveGeneralBatch">
+                            <i class="bi bi-check2-all me-1"></i> Save All Rows
+                        </button>
                     </div>
-                </div>
-                <div class="d-flex align-items-center gap-2">
-                    <span class="badge bg-white text-dark border py-2 px-3" id="genBatchTotalBadge">Batch Total: 0 pcs | Rs. 0.00</span>
-                    <button type="button" class="btn btn-success btn-sm fw-bold px-4 shadow-sm" id="btnSaveGeneralBatch">
-                        <i class="bi bi-check2-all me-1"></i> Save All Rows
-                    </button>
                 </div>
             </div>
-        </div>
 
-        <div class="card-modern-body p-0">
-            <div class="table-responsive">
-                <table class="table table-bordered table-hover align-middle mb-0" id="generalWorkTable" style="font-size: 0.83rem;">
-                    <thead class="table-light text-center">
-                        <tr>
-                            <th style="width: 36px;">#</th>
-                            <th style="width: 132px;">Date</th>
-                            <th style="min-width: 195px;">Lot #</th>
-                            <th style="width: 95px;">Sub-Lot / Des.</th>
-                            <th style="min-width: 175px;">Worker</th>
-                            <th style="min-width: 210px;">Work Code / Operation</th>
-                            <th style="width: 95px;">Rate / pc</th>
-                            <th style="width: 95px;">Qty (pcs)</th>
-                            <th style="width: 110px;" class="text-end">Amount</th>
-                            <th style="min-width: 135px;">Lot Status</th>
-                            <th style="min-width: 110px;">Note</th>
-                            <th style="width: 42px;"></th>
-                        </tr>
-                    </thead>
-                    <tbody id="generalWorkTbody"></tbody>
-                </table>
+            <div class="card-modern-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-bordered table-hover align-middle mb-0" id="generalWorkTable" style="font-size: 0.83rem;">
+                        <thead class="table-light text-center">
+                            <tr>
+                                <th style="width: 36px;">#</th>
+                                <th style="width: 132px;">Date</th>
+                                <th style="min-width: 195px;">Lot #</th>
+                                <th style="width: 95px;">Sub-Lot / Des.</th>
+                                <th style="min-width: 210px;">Work Code / Operation</th>
+                                <th style="min-width: 175px;">Worker</th>
+                                <th style="width: 95px;">Rate / pc</th>
+                                <th style="width: 95px;">Qty (pcs)</th>
+                                <th style="width: 110px;" class="text-end">Amount</th>
+                                <th style="min-width: 135px;">Lot Status</th>
+                                <th style="min-width: 110px;">Note</th>
+                                <th style="width: 42px;"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="generalWorkTbody"></tbody>
+                    </table>
+                </div>
             </div>
         </div>
     </div>
