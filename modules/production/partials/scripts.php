@@ -20,6 +20,7 @@ document.addEventListener('DOMContentLoaded', function() {
         loaded: false
     };
     let pressState = { loaded: false };
+    let lastTouchedKnitLotId = INITIAL_LOT_ID || 0;
 
     function esc(str) {
         return String(str ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
@@ -377,14 +378,20 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 knitMultiLotContainer.querySelectorAll('tr.knit-row').forEach(tr => {
                     applyKnitRowLockState(tr);
+                    const cardLotId = parseInt(tr.closest('.knit-lot-card')?.dataset?.lotId || '0', 10) || 0;
                     tr.querySelector('.k-target')?.addEventListener('input', () => {
+                        if (cardLotId > 0) lastTouchedKnitLotId = cardLotId;
                         applyKnitRowLockState(tr);
                         calcRowPreview(tr);
                     });
                     tr.querySelectorAll('.k-time, .k-sh1-qty, .k-sh2-qty').forEach(inp => {
-                        inp.addEventListener('input', () => calcRowPreview(tr));
+                        inp.addEventListener('input', () => {
+                            if (cardLotId > 0) lastTouchedKnitLotId = cardLotId;
+                            calcRowPreview(tr);
+                        });
                     });
                     tr.querySelector('.k-fill-pend')?.addEventListener('click', () => {
+                        if (cardLotId > 0) lastTouchedKnitLotId = cardLotId;
                         const qtyInp = tr.querySelector('.k-sh1-qty');
                         if (!qtyInp.disabled) {
                             qtyInp.value = qtyInp.dataset.pending || 0;
@@ -395,6 +402,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 knitMultiLotContainer.querySelectorAll('.btn-lot-fill-pend').forEach(btn => {
                     btn.addEventListener('click', () => {
+                        const lotId = parseInt(btn.dataset.lotId || '0', 10) || 0;
+                        if (lotId > 0) lastTouchedKnitLotId = lotId;
                         const card = btn.closest('.knit-lot-card');
                         card?.querySelectorAll('tr.knit-row').forEach(tr => {
                             const inp = tr.querySelector('.k-sh1-qty');
@@ -455,13 +464,18 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    knitLotSelect?.addEventListener('change', loadKnittingSheet);
+    knitLotSelect?.addEventListener('change', () => {
+        const lid = parseInt(knitLotSelect.value || '0', 10) || 0;
+        if (lid > 0) lastTouchedKnitLotId = lid;
+        loadKnittingSheet();
+    });
     knitShowCompletedChk?.addEventListener('change', loadKnittingSheet);
 
     let pendingNewPartCtx = null;
 
     function openAddPartModal({ mode, lotId, lotNumber, productName, defaultTarget = 0 }) {
         addPartTargetLotId = lotId;
+        if (mode === 'knit' && lotId > 0) lastTouchedKnitLotId = lotId;
         pendingNewPartCtx = { mode, lotId, lotNumber, productName, targetQty: defaultTarget, timeMinutes: 0, pressDivisor: 2.5 };
 
         const ctxLbl = document.getElementById('addPartContextLabel');
@@ -572,10 +586,17 @@ document.addEventListener('DOMContentLoaded', function() {
                 // Force Knitting tab to refresh next time it is opened so both tabs match
                 currentKnitData = null;
             } else {
+                lastTouchedKnitLotId = ctx.lotId;
                 await loadKnittingSheet();
-                const selectedPressLotId = parseInt(document.getElementById('pressLotSelect')?.value || '0', 10);
-                if (pressState.loaded && selectedPressLotId === ctx.lotId) {
-                    await loadLotPressParts(ctx.lotId);
+                const pSel = document.getElementById('pressLotSelect');
+                if (pSel) {
+                    const curP = parseInt(pSel.value || '0', 10) || 0;
+                    if (curP === 0 || curP === ctx.lotId) {
+                        pSel.value = String(ctx.lotId);
+                        if (pressState.loaded) {
+                            await loadLotPressParts(ctx.lotId);
+                        }
+                    }
                 }
             }
             pendingNewPartCtx = null;
@@ -1448,7 +1469,12 @@ document.addEventListener('DOMContentLoaded', function() {
         return `C:${c} | F:${pd.front || 0} B:${pd.back || 0} Bz:${pd.bazo || 0} P:${pd.pocket || 0} T:${pd.tape || 0}`;
     }
 
-    async function loadPanelPress() {
+    function hasEnteredPressQty() {
+        return Array.from(document.querySelectorAll('#pressPanelsTbody .press-part-qty'))
+            .some(inp => (parseFloat(inp.value) || 0) > 0);
+    }
+
+    async function loadPanelPress(refreshParts = false) {
         try {
             const data = await apiGet({ action: 'get_panel_press_init' });
             pressState = Object.assign({}, data, { loaded: true });
@@ -1465,18 +1491,28 @@ document.addEventListener('DOMContentLoaded', function() {
 
             const lSel = document.getElementById('pressLotSelect');
             if (lSel && Array.isArray(data.lots)) {
-                const prevLot = lSel.value;
+                let prevLot = lSel.value;
+                if (!prevLot && lastTouchedKnitLotId > 0) {
+                    prevLot = String(lastTouchedKnitLotId);
+                } else if (!prevLot && knitLotSelect && parseInt(knitLotSelect.value || '0', 10) > 0) {
+                    prevLot = knitLotSelect.value;
+                }
                 lSel.innerHTML = `<option value="">-- Select Lot --</option>` +
                     data.lots.map(l => `<option value="${l.id}" data-colors="${Math.max(1, parseInt(l.total_colors || 1, 10))}" data-lot-number="${esc(l.lot_number)}" data-product-name="${esc(l.product_name)}">LOT #${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_colors || 1} col)</option>`).join('');
                 if (prevLot) {
                     lSel.value = prevLot;
+                    const opt = lSel.options[lSel.selectedIndex];
+                    if (opt?.dataset?.colors) {
+                        document.getElementById('pressColors').value = opt.dataset.colors;
+                    }
                 }
             }
 
-            if (pressPanelsTbodyEl && !pressPanelsTbodyEl.querySelector('tr.press-part-row')) {
-                if (lSel && lSel.value) {
+            if (pressPanelsTbodyEl) {
+                const hasRows = !!pressPanelsTbodyEl.querySelector('tr.press-part-row');
+                if (lSel && lSel.value && ((refreshParts && !hasEnteredPressQty()) || !hasRows)) {
                     await loadLotPressParts(lSel.value);
-                } else {
+                } else if (!hasRows) {
                     renderPressPanelRows(STANDARD_PRESS_PARTS, 'standard', 'Standard LALA');
                 }
             }
@@ -1576,7 +1612,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!genState.loaded) loadGeneralWork(true);
     });
     document.getElementById('tabBtnPress')?.addEventListener('shown.bs.tab', () => {
-        if (!pressState.loaded) loadPanelPress();
+        loadPanelPress(true);
     });
 
     if (INITIAL_TAB === 'general') {
