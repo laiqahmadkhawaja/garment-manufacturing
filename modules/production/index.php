@@ -79,7 +79,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         <div class="d-flex flex-column flex-sm-row justify-content-between align-items-sm-center gap-3 mb-3">
             <div>
                 <h4 class="fw-bold mb-1 text-dark">Production Work Entry</h4>
-                <p class="text-muted small mb-0">Fast factory entry: Machine Knitting, General Operations (Darzi/Katai/Packing), and Panel Press</p>
+                <p class="text-muted small mb-0">Fast factory flow: 1. Machine Knitting &rarr; 2. Panel Press (LALA) &rarr; 3. General Work (Katai / Darzi / Packing)</p>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-2">
                 <button type="button" class="btn btn-outline-dark btn-sm d-flex align-items-center gap-1" data-bs-toggle="modal" data-bs-target="#rateSettingsModal">
@@ -99,7 +99,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
         <div id="prodAlertBox"></div>
 
-        <!-- 3-TAB NAVIGATION -->
+        <!-- 3-TAB NAVIGATION (IN FACTORY WORKFLOW ORDER) -->
         <ul class="nav nav-pills mb-3 gap-2 bg-white p-2 rounded-3 shadow-sm border" id="prodEntryTabs" role="tablist">
             <li class="nav-item" role="presentation">
                 <button class="nav-link fw-bold <?= $initialTab === 'operator' ? 'active' : '' ?>" id="tabBtnOperator" data-bs-toggle="pill" data-bs-target="#paneOperator" type="button" role="tab">
@@ -107,13 +107,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold <?= $initialTab === 'general' ? 'active' : '' ?>" id="tabBtnGeneral" data-bs-toggle="pill" data-bs-target="#paneGeneral" type="button" role="tab">
-                    <i class="bi bi-table me-1"></i> 2. General Work (Darzi / Katai / Packing)
+                <button class="nav-link fw-bold <?= $initialTab === 'press' ? 'active' : '' ?>" id="tabBtnPress" data-bs-toggle="pill" data-bs-target="#panePress" type="button" role="tab">
+                    <i class="bi bi-iron me-1"></i> 2. Panel Press (LALA)
                 </button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link fw-bold <?= $initialTab === 'press' ? 'active' : '' ?>" id="tabBtnPress" data-bs-toggle="pill" data-bs-target="#panePress" type="button" role="tab">
-                    <i class="bi bi-iron me-1"></i> 3. Panel Press (LALA)
+                <button class="nav-link fw-bold <?= $initialTab === 'general' ? 'active' : '' ?>" id="tabBtnGeneral" data-bs-toggle="pill" data-bs-target="#paneGeneral" type="button" role="tab">
+                    <i class="bi bi-table me-1"></i> 3. General Work (Katai / Darzi / Packing)
                 </button>
             </li>
         </ul>
@@ -122,8 +122,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         <div class="tab-content" id="prodEntryTabContent">
             <?php
             require __DIR__ . '/partials/tab_operator.php';
-            require __DIR__ . '/partials/tab_general.php';
             require __DIR__ . '/partials/tab_press.php';
+            require __DIR__ . '/partials/tab_general.php';
             ?>
         </div>
 
