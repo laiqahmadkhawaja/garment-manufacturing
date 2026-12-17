@@ -422,6 +422,17 @@ try {
 }
 
 // =========================================================================
+// MIGRATION 8B: EXCEL-ALIGNED PRODUCTION ENTRY COLUMNS & RATE PRECISION
+// =========================================================================
+try {
+    require_once __DIR__ . '/modules/production/excel_helpers.php';
+    ensure_production_excel_schema($db);
+    add_log('Excel-Aligned Production Entry Schema', 'APPLIED', 'Verified production_entries (4-decimal rate, element_id, sub_lot_label, press_details_json), lot_operator_element_entries (time_minutes, shift rates), and system_settings defaults.', 'success');
+} catch (Exception $e) {
+    add_log('Excel-Aligned Production Entry Schema', 'FAILED', $e->getMessage(), 'danger');
+}
+
+// =========================================================================
 // MIGRATION 9: TRACKED ONE-TIME MIGRATIONS (system_migrations)
 // Each file in database/migrations/*.php executes ONCE and is locked by name
 // so destructive/data migrations never run again on future updates.

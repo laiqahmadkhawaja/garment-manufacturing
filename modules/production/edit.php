@@ -155,14 +155,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     recompute_worker_running_balance($db, $oldWorkerId);
                 }
 
-                // 4. Update element entries delta if operator entry
+                // 4. Update element entries delta ONLY if this is an Operator Knitting entry (scoped to element if set)
                 $deltaQty = $newGoodQty - $oldGoodQty;
-                if ($deltaQty != 0) {
-                    $db->prepare("UPDATE lot_operator_element_entries 
-                                  SET total_pieces = GREATEST(0, LEAST(required_pieces, total_pieces + ?)),
-                                      operator1_pieces = GREATEST(0, LEAST(required_pieces, operator1_pieces + ?))
-                                  WHERE lot_id = ?")
-                       ->execute([$deltaQty, $deltaQty, $entry['lot_id']]);
+                $isOpKnit = (stripos((string)$entry['op_name'], 'Operator') !== false || stripos((string)$entry['op_name'], 'Knitt') !== false);
+                if ($deltaQty != 0 && $isOpKnit) {
+                    $shiftCol = ($entry['shift'] === 'Night Shift') ? 'operator2_pieces' : 'operator1_pieces';
+                    if (!empty($entry['element_id'])) {
+                        $db->prepare("UPDATE lot_operator_element_entries
+                                      SET total_pieces = GREATEST(0, total_pieces + ?),
+                                          {$shiftCol} = GREATEST(0, {$shiftCol} + ?)
+                                      WHERE lot_id = ? AND element_id = ?")
+                           ->execute([$deltaQty, $deltaQty, $entry['lot_id'], (int)$entry['element_id']]);
+                    } elseif (!empty($entry['element_name'])) {
+                        $db->prepare("UPDATE lot_operator_element_entries
+                                      SET total_pieces = GREATEST(0, total_pieces + ?),
+                                          {$shiftCol} = GREATEST(0, {$shiftCol} + ?)
+                                      WHERE lot_id = ? AND element_id IS NULL AND custom_element_name = ?")
+                           ->execute([$deltaQty, $deltaQty, $entry['lot_id'], $entry['element_name']]);
+                    }
                 }
 
                 log_audit('EDIT_PRODUCTION_ENTRY', 'production_entries', $entryId, $entry, [

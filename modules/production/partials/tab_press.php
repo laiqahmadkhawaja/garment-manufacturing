@@ -1,0 +1,155 @@
+<!-- TAB 3: PANEL PRESS ENTRY (LALA WEIGHTED DOZEN CALCULATOR) -->
+<div class="tab-pane fade <?= $initialTab === 'press' ? 'show active' : '' ?>" id="panePress" role="tabpanel">
+    <div class="row g-3 mb-4">
+        <div class="col-12 col-lg-7">
+            <div class="card-modern shadow-sm h-100">
+                <div class="card-modern-header py-2 px-3 d-flex justify-content-between align-items-center">
+                    <div>
+                        <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-iron text-info me-1"></i> Panel Press Entry (LALA Weighted Formula)</h6>
+                        <span class="text-muted small">Enter panel counts per color to compute weighted dozens automatically</span>
+                    </div>
+                    <button type="button" class="btn btn-xs btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#rateSettingsModal">
+                        <i class="bi bi-gear-fill me-1"></i> Rate: Rs. <span id="lblPressRateSetting"><?= number_format($rateSettings['press_dozen_rate'], 2) ?></span>/dz
+                    </button>
+                </div>
+                <div class="card-modern-body p-3">
+                    <div class="row g-3">
+                        <div class="col-6 col-md-4">
+                            <label class="form-label small fw-semibold mb-1">Date *</label>
+                            <input type="date" id="pressDate" class="form-control form-control-sm" value="<?= date('Y-m-d') ?>">
+                        </div>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label small fw-semibold mb-1">Lot # *</label>
+                            <select id="pressLotSelect" class="form-select form-select-sm fw-bold text-primary">
+                                <option value="">-- Select Lot --</option>
+                                <?php foreach ($lots as $l): ?>
+                                    <option value="<?= (int)$l['id'] ?>" data-colors="<?= max(1, (int)$l['total_colors']) ?>" <?= $preselectedLotId === (int)$l['id'] ? 'selected' : '' ?>>
+                                        LOT #<?= clean($l['lot_number']) ?> — <?= clean($l['product_name']) ?> (<?= (int)$l['total_colors'] ?: 1 ?> col)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold mb-1">Press Worker *</label>
+                            <select id="pressWorkerSelect" class="form-select form-select-sm fw-semibold">
+                                <option value="">-- Select Worker --</option>
+                            </select>
+                        </div>
+
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Colors *</label>
+                            <input type="number" id="pressColors" class="form-control form-control-sm fw-bold text-center press-inp" min="1" step="1" value="6">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Front (÷2.5)</label>
+                            <input type="number" id="pressFront" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Back (÷2.5)</label>
+                            <input type="number" id="pressBack" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Bazo (÷2.5)</label>
+                            <input type="number" id="pressBazo" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Pocket (÷4)</label>
+                            <input type="number" id="pressPocket" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Tape (÷12)</label>
+                            <input type="number" id="pressTape" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Back 2 (×1)</label>
+                            <input type="number" id="pressBack2" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold mb-1">Rate / Dozen (Rs.)</label>
+                            <input type="number" id="pressRateDz" class="form-control form-control-sm text-end fw-bold text-success press-inp" min="0" step="0.01" value="<?= number_format($rateSettings['press_dozen_rate'], 2, '.', '') ?>">
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label small fw-semibold mb-1">Notes (Optional)</label>
+                            <input type="text" id="pressNotes" class="form-control form-control-sm" placeholder="Optional note...">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-12 col-lg-5">
+            <div class="card-modern shadow-sm h-100 border-info-subtle">
+                <div class="card-modern-header py-2 px-3 bg-info bg-opacity-10">
+                    <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-calculator me-1 text-info"></i> Live Calculation Preview</h6>
+                </div>
+                <div class="card-modern-body p-3 d-flex flex-column justify-content-between">
+                    <table class="table table-sm table-borderless mb-3 small">
+                        <tbody>
+                            <tr>
+                                <td class="text-muted">(Front + Back + Bazo) × Colors ÷ 2.5</td>
+                                <td class="text-end fw-bold" id="pressPrevMain">0.00</td>
+                            </tr>
+                            <tr>
+                                <td class="text-muted">Pocket × Colors ÷ 4</td>
+                                <td class="text-end fw-bold" id="pressPrevPocket">0.00</td>
+                            </tr>
+                            <tr>
+                                <td class="text-muted">Tape × Colors ÷ 12</td>
+                                <td class="text-end fw-bold" id="pressPrevTape">0.00</td>
+                            </tr>
+                            <tr>
+                                <td class="text-muted">Back 2 × Colors</td>
+                                <td class="text-end fw-bold" id="pressPrevBack2">0.00</td>
+                            </tr>
+                            <tr class="border-top">
+                                <td class="fw-semibold text-dark pt-2">Total Weighted Pieces</td>
+                                <td class="text-end fw-bold text-primary pt-2" id="pressPrevWeighted">0.00 pcs</td>
+                            </tr>
+                            <tr>
+                                <td class="fw-semibold text-dark">Total Dozens (Weighted ÷ 12)</td>
+                                <td class="text-end fw-bold text-info-emphasis fs-6" id="pressPrevDozens">0.00 dz</td>
+                            </tr>
+                            <tr class="border-top">
+                                <td class="fw-bold text-dark fs-6 pt-2">Total Labour Amount</td>
+                                <td class="text-end fw-bold text-success fs-4 pt-2" id="pressPrevAmount">Rs. 0.00</td>
+                            </tr>
+                        </tbody>
+                    </table>
+
+                    <button type="button" class="btn btn-info text-white fw-bold w-100 py-2 shadow-sm" id="btnSavePressEntry">
+                        <i class="bi bi-check2-circle me-1"></i> Save Panel Press Entry
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Recent Panel Press History -->
+    <div class="card-modern shadow-sm">
+        <div class="card-modern-header py-2 px-3 d-flex justify-content-between align-items-center">
+            <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-clock-history text-info me-1"></i> Recent Panel Press Entries</h6>
+            <span class="badge bg-light text-dark border" id="pressHistCount">0 entries</span>
+        </div>
+        <div class="card-modern-body p-0">
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle mb-0" style="font-size: 0.83rem;">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Entry #</th>
+                            <th>Date</th>
+                            <th>Lot #</th>
+                            <th>Worker</th>
+                            <th>Panel Breakdown</th>
+                            <th class="text-center">Dozens</th>
+                            <th class="text-end">Amount</th>
+                            <th class="text-end">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="pressHistoryTbody">
+                        <tr><td colspan="8" class="text-center py-3 text-muted">Loading panel press history...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>

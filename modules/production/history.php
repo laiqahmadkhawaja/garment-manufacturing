@@ -182,6 +182,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <td>
                                             <?php if (!empty($e['color_name'])): ?>
                                                 <?= clean($e['color_name']) ?> / <span class="badge bg-light text-dark border"><?= clean($e['size_name']) ?></span>
+                                            <?php elseif (!empty($e['element_name'])): ?>
+                                                <span class="badge bg-primary-subtle text-primary border"><?= clean($e['element_name']) ?></span>
+                                                <span class="badge bg-light text-dark border"><?= clean($e['shift']) ?></span>
+                                            <?php elseif (!empty($e['sub_lot_label'])): ?>
+                                                <span class="badge bg-info-subtle text-info-emphasis border">Sub: <?= clean($e['sub_lot_label']) ?></span>
                                             <?php else: ?>
                                                 <span class="badge bg-light text-secondary border">Batch / All</span>
                                             <?php endif; ?>

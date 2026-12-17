@@ -1,0 +1,851 @@
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const API_URL = `${window.BASE_URL}modules/production/entry_api.php`;
+    const CSRF_TOKEN = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+    const ALL_WORKERS = <?= json_encode($workers, JSON_UNESCAPED_UNICODE) ?>;
+    const INITIAL_LOT_ID = <?= (int)$preselectedLotId ?>;
+    const INITIAL_OP_ID = <?= (int)$preselectedOpId ?>;
+    const INITIAL_TAB = <?= json_encode($initialTab) ?>;
+
+    let rateSettings = <?= json_encode($rateSettings) ?>;
+    let currentKnitData = null;
+    let genState = {
+        lots: [],
+        workers: [],
+        operations: [],
+        rate_overrides: {},
+        done_map: {},
+        recent_entries: [],
+        loaded: false
+    };
+    let pressState = { loaded: false };
+
+    function esc(str) {
+        return String(str ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    function showAlert(type, msg) {
+        const container = document.getElementById('prodAlertBox');
+        if (!container) return;
+        const id = 'al-' + Date.now();
+        container.innerHTML = `
+            <div id="${id}" class="alert alert-${type} alert-dismissible fade show shadow-sm py-2 px-3 small d-flex align-items-center gap-2 mb-3">
+                <i class="bi ${type === 'success' ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill'} fs-6"></i>
+                <div class="fw-semibold">${esc(msg)}</div>
+                <button type="button" class="btn-close btn-sm ms-auto" data-bs-dismiss="alert"></button>
+            </div>
+        `;
+        setTimeout(() => {
+            const el = document.getElementById(id);
+            if (el) el.remove();
+        }, 7000);
+    }
+
+    async function apiGet(params) {
+        const qs = new URLSearchParams(params).toString();
+        const res = await fetch(`${API_URL}?${qs}`);
+        const data = await res.json();
+        if (!res.ok || data.status !== 'success') {
+            throw new Error(data.message || 'Server error');
+        }
+        return data;
+    }
+
+    async function apiPost(action, payload) {
+        const body = Object.assign({}, payload, { action, csrf_token: CSRF_TOKEN });
+        const res = await fetch(API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF_TOKEN },
+            body: JSON.stringify(body)
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== 'success') {
+            throw new Error(data.message || 'Request failed');
+        }
+        return data;
+    }
+
+    // =========================================================================
+    // SHARED RATE SETTINGS MODAL
+    // =========================================================================
+    function syncRateBadges() {
+        document.getElementById('lblBadgeSingleRate').textContent = `Rs. ${parseFloat(rateSettings.single_min_rate).toFixed(2)}/m`;
+        document.getElementById('lblBadgeDoubleRate').textContent = `Rs. ${parseFloat(rateSettings.double_min_rate).toFixed(2)}/m`;
+        document.getElementById('lblBadgeDoubleThresh').textContent = rateSettings.double_threshold;
+        document.querySelectorAll('.lblThreshInline').forEach(el => el.textContent = rateSettings.double_threshold);
+        const pressLbl = document.getElementById('lblPressRateSetting');
+        if (pressLbl) pressLbl.textContent = parseFloat(rateSettings.press_dozen_rate).toFixed(2);
+    }
+
+    document.getElementById('btnSaveRateSettings')?.addEventListener('click', async function() {
+        try {
+            const res = await apiPost('save_settings', {
+                single_min_rate: document.getElementById('setSingleMinRate').value,
+                double_min_rate: document.getElementById('setDoubleMinRate').value,
+                double_threshold: document.getElementById('setDoubleThreshold').value,
+                press_dozen_rate: document.getElementById('setPressDozenRate').value
+            });
+            rateSettings = res.settings;
+            syncRateBadges();
+            document.getElementById('pressRateDz').value = parseFloat(rateSettings.press_dozen_rate).toFixed(2);
+            recalcPressPreview();
+            recalcAllKnittingRows();
+            bootstrap.Modal.getInstance(document.getElementById('rateSettingsModal'))?.hide();
+            showAlert('success', res.message);
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    });
+
+    // =========================================================================
+    // TAB 1: OPERATOR / KNITTING (ELEMENT-WISE)
+    // =========================================================================
+    const knitLotSelect = document.getElementById('knitLotSelect');
+    const knitTbody = document.getElementById('knitElementsTbody');
+    const knitTfoot = document.getElementById('knitElementsTfoot');
+    const btnSaveKnitting = document.getElementById('btnSaveKnitting');
+    const btnAddCustomPart = document.getElementById('btnAddCustomPart');
+
+    function buildWorkerOptions(selectedId, emptyLabel) {
+        let html = `<option value="">${esc(emptyLabel)}</option>`;
+        const sel = parseInt(selectedId, 10) || 0;
+        ALL_WORKERS.forEach(w => {
+            const wId = parseInt(w.id, 10);
+            const isOp = (String(w.department_name || '').toLowerCase().includes('knit') || String(w.department_name || '').toLowerCase().includes('operat') || String(w.worker_type || '').toLowerCase().includes('minute'));
+            html += `<option value="${wId}" ${wId === sel ? 'selected' : ''}>${esc(w.name)}${isOp ? ' ★' : ''}</option>`;
+        });
+        return html;
+    }
+
+    function calcRowPreview(tr) {
+        const sh1Qty = Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
+        const sh2Qty = Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
+        const timeMins = Math.max(0, parseFloat(tr.querySelector('.k-time').value) || 0);
+        const prevSh2 = parseInt(tr.dataset.prevSh2 || '0', 10);
+        const priorSingleMins = parseFloat(tr.dataset.priorSingleMins || '0');
+        const priorSingleRate = parseFloat(tr.dataset.priorSingleRate || '0');
+
+        const sRate = parseFloat(rateSettings.single_min_rate) || 0.90;
+        const dRate = parseFloat(rateSettings.double_min_rate) || 0.95;
+        const thresh = parseInt(rateSettings.double_threshold, 10) || 10;
+
+        const cumSh2 = prevSh2 + sh2Qty;
+        const isDoubleBonus = cumSh2 > thresh;
+        const sh1Rate = isDoubleBonus ? dRate : sRate;
+        const sh2Rate = dRate;
+
+        const sh1Amt = sh1Qty * timeMins * sh1Rate;
+        const sh2Amt = sh2Qty * timeMins * sh2Rate;
+        let rateDiffAmt = 0;
+        if (sh2Qty > 0 && prevSh2 <= thresh && cumSh2 > thresh && priorSingleMins > 0 && priorSingleRate > 0 && priorSingleRate < dRate) {
+            rateDiffAmt = priorSingleMins * (dRate - priorSingleRate);
+        }
+
+        const totalAmt = sh1Amt + sh2Amt + rateDiffAmt;
+        const cell = tr.querySelector('.k-labour-cell');
+
+        if (sh1Qty === 0 && sh2Qty === 0) {
+            cell.innerHTML = `<span class="text-muted small">—</span>`;
+        } else {
+            let lines = [];
+            if (sh1Qty > 0) {
+                lines.push(`<div class="small">☀️ <strong>Rs. ${sh1Amt.toFixed(2)}</strong> <span class="text-muted">@ ${sh1Rate.toFixed(2)}/m</span></div>`);
+            }
+            if (sh2Qty > 0) {
+                lines.push(`<div class="small text-primary">🌙 <strong>Rs. ${sh2Amt.toFixed(2)}</strong> <span class="text-muted">@ ${sh2Rate.toFixed(2)}/m</span></div>`);
+            }
+            if (rateDiffAmt > 0) {
+                lines.push(`<div class="badge bg-info-subtle text-info-emphasis border" style="font-size:0.68rem;">+Rate Diff: Rs. ${rateDiffAmt.toFixed(2)}</div>`);
+            }
+            if (isDoubleBonus && (sh1Qty > 0 || sh2Qty > 0)) {
+                lines.push(`<div class="text-success fw-bold" style="font-size:0.7rem;">Double Shift (${dRate.toFixed(2)}/m)</div>`);
+            }
+            lines.push(`<div class="fw-bold text-success border-top mt-1 pt-1">Total: Rs. ${totalAmt.toFixed(2)}</div>`);
+            cell.innerHTML = lines.join('');
+        }
+
+        tr.dataset.calcSh1Amt = sh1Amt.toFixed(2);
+        tr.dataset.calcSh2Amt = sh2Amt.toFixed(2);
+        tr.dataset.calcDiffAmt = rateDiffAmt.toFixed(2);
+        updateKnittingFooter();
+    }
+
+    function updateKnittingFooter() {
+        let totSh1 = 0, totSh2 = 0, totAmt = 0;
+        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+            totSh1 += Math.max(0, parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0);
+            totSh2 += Math.max(0, parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0);
+            totAmt += (parseFloat(tr.dataset.calcSh1Amt || 0) + parseFloat(tr.dataset.calcSh2Amt || 0) + parseFloat(tr.dataset.calcDiffAmt || 0));
+        });
+        document.getElementById('knitFootSh1Pcs').textContent = `${totSh1} pcs`;
+        document.getElementById('knitFootSh2Pcs').textContent = `${totSh2} pcs`;
+        document.getElementById('knitFootTotalLabour').textContent = `Rs. ${totAmt.toFixed(2)}`;
+    }
+
+    function recalcAllKnittingRows() {
+        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => calcRowPreview(tr));
+    }
+
+    async function loadLotKnitting(lotId) {
+        if (!lotId) {
+            document.getElementById('knitLotBanner').classList.add('d-none');
+            knitTfoot.style.display = 'none';
+            btnSaveKnitting.disabled = true;
+            btnAddCustomPart.disabled = true;
+            knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-5 text-muted">Select a Lot above to load its parts.</td></tr>`;
+            document.getElementById('knitHistoryTbody').innerHTML = `<tr><td colspan="10" class="text-center py-3 text-muted">Select a lot to view saved knitting entries.</td></tr>`;
+            return;
+        }
+
+        knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4"><div class="spinner-border spinner-border-sm text-primary me-2"></div>Loading lot parts...</td></tr>`;
+        try {
+            const data = await apiGet({ action: 'get_lot_knitting', lot_id: lotId });
+            currentKnitData = data;
+            rateSettings = data.rate_settings;
+            syncRateBadges();
+
+            const lot = data.lot;
+            document.getElementById('knitLotBanner').classList.remove('d-none');
+            document.getElementById('knitBannerLotNum').textContent = `LOT #${lot.lot_number}`;
+            document.getElementById('knitBannerProduct').textContent = lot.product_name + (lot.design_number ? ` (#${lot.design_number})` : '');
+            document.getElementById('knitBannerSize').textContent = lot.single_size_name || 'Standard Size';
+            document.getElementById('knitBannerQty').textContent = `${lot.total_pieces} pcs`;
+            document.getElementById('knitBannerColors').textContent = `${lot.total_colors || 0} colors`;
+
+            btnSaveKnitting.disabled = false;
+            btnAddCustomPart.disabled = false;
+
+            const elements = data.elements || [];
+            if (elements.length === 0) {
+                knitTfoot.style.display = 'none';
+                knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4 text-muted">No parts configured for this product yet. Click <strong>+ Add Part</strong> to add Front, Back, Bazo, etc.</td></tr>`;
+            } else {
+                knitTfoot.style.display = '';
+                knitTbody.innerHTML = elements.map(el => {
+                    const pend = Math.max(0, (parseInt(el.target_qty, 10) || 0) - (parseInt(el.total_done, 10) || 0));
+                    const isDone = (parseInt(el.target_qty, 10) > 0 && pend === 0);
+                    return `
+                    <tr class="knit-row ${isDone ? 'table-success bg-opacity-25' : ''}"
+                        data-loe-id="${el.loe_id || 0}"
+                        data-el-id="${el.element_id || ''}"
+                        data-el-name="${esc(el.element_name)}"
+                        data-prev-sh2="${el.sh2_done || 0}"
+                        data-prior-single-mins="${el.prior_single_mins || 0}"
+                        data-prior-single-rate="${el.prior_single_rate || 0}">
+                        <td class="fw-bold text-dark">
+                            ${esc(el.element_name)}
+                            ${el.is_custom ? '<span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size:0.65rem;">Custom</span>' : ''}
+                        </td>
+                        <td>
+                            <input type="number" class="form-control form-control-sm text-center fw-semibold k-target" min="0" value="${el.target_qty}">
+                        </td>
+                        <td class="text-center">
+                            <div class="fw-bold ${isDone ? 'text-success' : 'text-dark'}">${el.total_done} done</div>
+                            <span class="badge ${isDone ? 'bg-success' : 'bg-warning-subtle text-warning-emphasis border'}" style="font-size:0.7rem;">
+                                ${isDone ? 'COMPLETE' : `${pend} pending`}
+                            </span>
+                            ${(el.sh1_done > 0 || el.sh2_done > 0) ? `<div class="text-muted" style="font-size:0.65rem;">☀️${el.sh1_done} | 🌙${el.sh2_done}</div>` : ''}
+                        </td>
+                        <td>
+                            <input type="number" class="form-control form-control-sm text-center fw-bold k-time" min="0" step="0.1" value="${el.time_minutes > 0 ? el.time_minutes : ''}" placeholder="min">
+                        </td>
+                        <td class="bg-warning bg-opacity-10">
+                            <select class="form-select form-select-sm k-sh1-worker">${buildWorkerOptions(el.sh1_worker_id, '-- Select Op --')}</select>
+                        </td>
+                        <td class="bg-warning bg-opacity-10">
+                            <div class="input-group input-group-sm">
+                                <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh1-qty" min="0" value="0" data-pending="${pend}" onfocus="this.select()">
+                                <button type="button" class="btn btn-outline-secondary px-1 k-fill-pend" title="Fill remaining (${pend})"><i class="bi bi-arrow-down-short"></i></button>
+                            </div>
+                        </td>
+                        <td class="bg-primary bg-opacity-10">
+                            <select class="form-select form-select-sm k-sh2-worker">${buildWorkerOptions(el.sh2_worker_id, '-- Optional --')}</select>
+                        </td>
+                        <td class="bg-primary bg-opacity-10">
+                            <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh2-qty" min="0" value="0" onfocus="this.select()">
+                        </td>
+                        <td class="text-end k-labour-cell">
+                            <span class="text-muted small">—</span>
+                        </td>
+                    </tr>`;
+                }).join('');
+
+                knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+                    tr.querySelectorAll('.k-time, .k-sh1-qty, .k-sh2-qty').forEach(inp => {
+                        inp.addEventListener('input', () => calcRowPreview(tr));
+                    });
+                    tr.querySelector('.k-fill-pend')?.addEventListener('click', () => {
+                        const qtyInp = tr.querySelector('.k-sh1-qty');
+                        qtyInp.value = qtyInp.dataset.pending || 0;
+                        calcRowPreview(tr);
+                    });
+                });
+                updateKnittingFooter();
+            }
+
+            // Render Saved Knitting History
+            const hist = data.saved_entries || [];
+            document.getElementById('knitHistCount').textContent = `${hist.length} entries`;
+            const hTbody = document.getElementById('knitHistoryTbody');
+            if (hist.length === 0) {
+                hTbody.innerHTML = `<tr><td colspan="10" class="text-center py-3 text-muted">No knitting entries saved yet for this lot.</td></tr>`;
+            } else {
+                hTbody.innerHTML = hist.map(e => `
+                    <tr>
+                        <td class="fw-bold text-primary">${esc(e.entry_number)}</td>
+                        <td>${esc(e.entry_date)}</td>
+                        <td class="fw-semibold">${esc(e.element_label)}</td>
+                        <td>${esc(e.worker_name)}</td>
+                        <td><span class="badge ${e.shift === 'Night Shift' ? 'bg-primary-subtle text-primary' : 'bg-warning-subtle text-warning-emphasis'} border">${e.shift === 'Night Shift' ? '🌙 Sh2' : '☀️ Sh1'}</span></td>
+                        <td class="text-center fw-bold">${e.good_qty}</td>
+                        <td class="text-center">${parseFloat(e.minutes_per_piece) > 0 ? e.minutes_per_piece + 'm' : '—'}</td>
+                        <td class="text-center">${parseFloat(e.worker_minute_rate) > 0 ? 'Rs.' + parseFloat(e.worker_minute_rate).toFixed(2) : '—'}</td>
+                        <td class="text-end fw-bold text-success">Rs. ${parseFloat(e.labour_amount).toFixed(2)}</td>
+                        <td class="text-end">
+                            <a href="${window.BASE_URL}modules/production/edit.php?id=${e.id}" class="btn btn-xs btn-outline-primary py-0 px-1" title="Edit"><i class="bi bi-pencil"></i></a>
+                            <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1 btn-del-entry" data-id="${e.id}" data-src="knit" title="Delete &amp; Reverse"><i class="bi bi-trash"></i></button>
+                        </td>
+                    </tr>
+                `).join('');
+            }
+        } catch (err) {
+            knitTbody.innerHTML = `<tr><td colspan="9" class="text-center py-4 text-danger">${esc(err.message)}</td></tr>`;
+        }
+    }
+
+    knitLotSelect?.addEventListener('change', () => loadLotKnitting(knitLotSelect.value));
+
+    document.getElementById('btnKnitFillAllPending')?.addEventListener('click', () => {
+        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+            const inp = tr.querySelector('.k-sh1-qty');
+            const pend = parseInt(inp.dataset.pending || '0', 10);
+            if ((parseInt(inp.value, 10) || 0) === 0 && pend > 0) {
+                inp.value = pend;
+                calcRowPreview(tr);
+            }
+        });
+    });
+
+    document.getElementById('btnAddCustomPart')?.addEventListener('click', () => {
+        if (currentKnitData?.lot) {
+            document.getElementById('newPartTarget').value = currentKnitData.lot.total_pieces || 0;
+        }
+        document.getElementById('newPartName').value = '';
+        document.getElementById('newPartTime').value = '0';
+        new bootstrap.Modal(document.getElementById('addCustomPartModal')).show();
+    });
+
+    document.getElementById('btnConfirmAddPart')?.addEventListener('click', async function() {
+        const lotId = knitLotSelect.value;
+        const name = document.getElementById('newPartName').value.trim();
+        const target = document.getElementById('newPartTarget').value;
+        const time = document.getElementById('newPartTime').value;
+        if (!name) {
+            showAlert('danger', 'Please enter a part name.');
+            return;
+        }
+        try {
+            const res = await apiPost('add_lot_element', { lot_id: lotId, element_name: name, target_qty: target, time_minutes: time });
+            bootstrap.Modal.getInstance(document.getElementById('addCustomPartModal'))?.hide();
+            showAlert('success', res.message);
+            await loadLotKnitting(lotId);
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    });
+
+    btnSaveKnitting?.addEventListener('click', async function() {
+        const lotId = knitLotSelect.value;
+        const entryDate = document.getElementById('knitDate').value;
+        if (!lotId) return;
+
+        const rows = [];
+        knitTbody.querySelectorAll('tr.knit-row').forEach(tr => {
+            rows.push({
+                loe_id: parseInt(tr.dataset.loeId || '0', 10),
+                element_id: tr.dataset.elId ? parseInt(tr.dataset.elId, 10) : null,
+                element_name: tr.dataset.elName,
+                target_qty: parseInt(tr.querySelector('.k-target').value, 10) || 0,
+                time_minutes: parseFloat(tr.querySelector('.k-time').value) || 0,
+                sh1_worker_id: parseInt(tr.querySelector('.k-sh1-worker').value, 10) || 0,
+                sh1_qty: parseInt(tr.querySelector('.k-sh1-qty').value, 10) || 0,
+                sh2_worker_id: parseInt(tr.querySelector('.k-sh2-worker').value, 10) || 0,
+                sh2_qty: parseInt(tr.querySelector('.k-sh2-qty').value, 10) || 0
+            });
+        });
+
+        btnSaveKnitting.disabled = true;
+        try {
+            const res = await apiPost('save_knitting_entries', { lot_id: lotId, entry_date: entryDate, rows });
+            showAlert('success', res.message);
+            await loadLotKnitting(lotId);
+        } catch (err) {
+            showAlert('danger', err.message);
+            btnSaveKnitting.disabled = false;
+        }
+    });
+
+    // =========================================================================
+    // TAB 2: GENERAL WORK ENTRY (DARZIDETAIL MULTI-ROW GRID)
+    // =========================================================================
+    const genTbody = document.getElementById('generalWorkTbody');
+
+    function buildGenLotOptions(selectedId) {
+        let html = `<option value="">-- Lot --</option>`;
+        const sel = parseInt(selectedId, 10) || 0;
+        genState.lots.forEach(l => {
+            const id = parseInt(l.id, 10);
+            html += `<option value="${id}" data-total="${l.total_pieces}" ${id === sel ? 'selected' : ''}>#${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_pieces})</option>`;
+        });
+        return html;
+    }
+
+    function buildGenWorkerOptions(selectedId) {
+        let html = `<option value="">-- Worker --</option>`;
+        const sel = parseInt(selectedId, 10) || 0;
+        genState.workers.forEach(w => {
+            const id = parseInt(w.id, 10);
+            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(w.name)}</option>`;
+        });
+        return html;
+    }
+
+    function buildGenOpOptions(selectedId) {
+        let html = `<option value="">-- Work Code / Op --</option>`;
+        const sel = parseInt(selectedId, 10) || 0;
+        genState.operations.forEach(op => {
+            const id = parseInt(op.id, 10);
+            const unitTxt = op.is_dozen ? `Rs.${op.raw_rate}/dz (${parseFloat(op.per_piece_rate).toFixed(2)}/pc)` : `Rs.${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
+            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(op.name)} [${esc(op.code)}] — ${unitTxt}</option>`;
+        });
+        return html;
+    }
+
+    function resolveGenRowRate(tr, forceUpdateRate = false) {
+        const opId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+        const wId = parseInt(tr.querySelector('.g-worker').value, 10) || 0;
+        const rateInp = tr.querySelector('.g-rate');
+        if (forceUpdateRate && opId > 0) {
+            const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+            if (op) {
+                const ovrKey = `${opId}_${wId}`;
+                let r = (wId > 0 && genState.rate_overrides[ovrKey] !== undefined)
+                    ? parseFloat(genState.rate_overrides[ovrKey])
+                    : parseFloat(op.per_piece_rate);
+                if (wId > 0 && genState.rate_overrides[ovrKey] !== undefined && op.is_dozen) {
+                    r = r / 12.0;
+                }
+                rateInp.value = r.toFixed(4).replace(/\.?0+$/, '');
+            }
+        }
+        recalcGenRow(tr);
+    }
+
+    function calcGenRowAmount(opId, rate, qty) {
+        const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+        if (op && op.is_dozen && Math.abs(rate - parseFloat(op.per_piece_rate)) < 0.001) {
+            return (qty * parseFloat(op.raw_rate)) / 12.0;
+        }
+        return qty * rate;
+    }
+
+    function recalcGenRow(tr) {
+        const lotId = parseInt(tr.querySelector('.g-lot').value, 10) || 0;
+        const opId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+        const rate = Math.max(0, parseFloat(tr.querySelector('.g-rate').value) || 0);
+        const qty = Math.max(0, parseInt(tr.querySelector('.g-qty').value, 10) || 0);
+        const amt = calcGenRowAmount(opId, rate, qty);
+
+        tr.querySelector('.g-amount').textContent = `Rs. ${amt.toFixed(2)}`;
+
+        const statusCell = tr.querySelector('.g-status');
+        if (lotId > 0 && opId > 0) {
+            const lot = genState.lots.find(l => parseInt(l.id, 10) === lotId);
+            const lotTot = lot ? parseInt(lot.total_pieces, 10) : 0;
+            const prevDone = genState.done_map[`${lotId}_${opId}`] || 0;
+            const afterTotal = prevDone + qty;
+            if (lotTot > 0) {
+                if (afterTotal === lotTot) {
+                    statusCell.innerHTML = `<span class="badge bg-success">CLEAR (${afterTotal}/${lotTot})</span>`;
+                } else if (afterTotal > lotTot) {
+                    statusCell.innerHTML = `<span class="badge bg-danger">EXTRA +${afterTotal - lotTot} (${afterTotal}/${lotTot})</span>`;
+                } else {
+                    statusCell.innerHTML = `<span class="badge bg-warning-subtle text-warning-emphasis border">Pend ${lotTot - afterTotal} (${afterTotal}/${lotTot})</span>`;
+                }
+            } else {
+                statusCell.innerHTML = `<span class="badge bg-light text-dark border">${afterTotal} pcs</span>`;
+            }
+        } else {
+            statusCell.innerHTML = `<span class="text-muted small">—</span>`;
+        }
+        updateGenBatchTotal();
+    }
+
+    function updateGenBatchTotal() {
+        let totPcs = 0, totAmt = 0;
+        genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
+            const opId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+            const qty = Math.max(0, parseInt(tr.querySelector('.g-qty').value, 10) || 0);
+            const rate = Math.max(0, parseFloat(tr.querySelector('.g-rate').value) || 0);
+            totPcs += qty;
+            totAmt += calcGenRowAmount(opId, rate, qty);
+        });
+        document.getElementById('genBatchTotalBadge').textContent = `Batch Total: ${totPcs} pcs | Rs. ${totAmt.toFixed(2)}`;
+    }
+
+    function renumberGenRows() {
+        genTbody.querySelectorAll('tr.gen-row').forEach((tr, i) => {
+            tr.querySelector('.g-idx').textContent = i + 1;
+        });
+    }
+
+    function addGenRow(prefill = {}) {
+        const defDate = prefill.entry_date || document.getElementById('genDefaultDate').value;
+        const tr = document.createElement('tr');
+        tr.className = 'gen-row';
+        tr.innerHTML = `
+            <td class="text-center text-muted fw-bold g-idx">1</td>
+            <td><input type="date" class="form-control form-control-sm g-date" value="${esc(defDate)}"></td>
+            <td><select class="form-select form-select-sm g-lot">${buildGenLotOptions(prefill.lot_id || '')}</select></td>
+            <td><input type="text" class="form-control form-control-sm g-sublot" placeholder="e.g. 1, 2" value="${esc(prefill.sub_lot_label || '')}"></td>
+            <td><select class="form-select form-select-sm g-worker">${buildGenWorkerOptions(prefill.worker_id || '')}</select></td>
+            <td><select class="form-select form-select-sm g-op">${buildGenOpOptions(prefill.operation_id || '')}</select></td>
+            <td><input type="number" class="form-control form-control-sm text-end fw-semibold g-rate" min="0" step="0.01" value="${prefill.rate || '0'}"></td>
+            <td><input type="number" class="form-control form-control-sm text-center fw-bold text-primary g-qty" min="0" step="1" value="${prefill.qty || ''}" placeholder="0"></td>
+            <td class="text-end fw-bold text-success g-amount">Rs. 0.00</td>
+            <td class="text-center g-status"><span class="text-muted small">—</span></td>
+            <td><input type="text" class="form-control form-control-sm g-notes" placeholder="Note"></td>
+            <td class="text-center">
+                <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1 g-del-row" title="Remove row"><i class="bi bi-x-lg"></i></button>
+            </td>
+        `;
+        genTbody.appendChild(tr);
+        renumberGenRows();
+
+        tr.querySelector('.g-lot').addEventListener('change', () => recalcGenRow(tr));
+        tr.querySelector('.g-op').addEventListener('change', () => resolveGenRowRate(tr, true));
+        tr.querySelector('.g-worker').addEventListener('change', () => resolveGenRowRate(tr, true));
+        tr.querySelector('.g-rate').addEventListener('input', () => recalcGenRow(tr));
+        tr.querySelector('.g-qty').addEventListener('input', () => recalcGenRow(tr));
+        tr.querySelector('.g-qty').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (tr === genTbody.lastElementChild) addGenRow({ entry_date: tr.querySelector('.g-date').value });
+                tr.nextElementSibling?.querySelector('.g-lot')?.focus();
+            }
+        });
+        tr.querySelector('.g-del-row').addEventListener('click', () => {
+            if (genTbody.querySelectorAll('tr.gen-row').length > 1) {
+                tr.remove();
+                renumberGenRows();
+                updateGenBatchTotal();
+            } else {
+                tr.querySelector('.g-qty').value = '';
+                recalcGenRow(tr);
+            }
+        });
+
+        if (prefill.operation_id) {
+            resolveGenRowRate(tr, true);
+        }
+    }
+
+    function renderGenHistory(rows) {
+        const hTbody = document.getElementById('generalHistoryTbody');
+        if (!rows || rows.length === 0) {
+            hTbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">No general work entries recorded yet.</td></tr>`;
+            return;
+        }
+        hTbody.innerHTML = rows.map(e => `
+            <tr>
+                <td class="fw-bold text-primary">${esc(e.entry_number)}</td>
+                <td>${esc(e.entry_date)}</td>
+                <td class="fw-semibold">#${esc(e.lot_number)} <span class="text-muted small">(${esc(e.product_name)})</span></td>
+                <td>${e.sub_lot_label ? `<span class="badge bg-light text-dark border">${esc(e.sub_lot_label)}</span>` : '—'}</td>
+                <td class="fw-semibold">${esc(e.worker_name)}</td>
+                <td>${esc(e.op_name)} <span class="text-muted small">[${esc(e.op_code)}]</span></td>
+                <td class="text-center fw-bold">${e.good_qty}</td>
+                <td class="text-end">Rs. ${parseFloat(e.rate).toFixed(2)}</td>
+                <td class="text-end fw-bold text-success">Rs. ${parseFloat(e.labour_amount).toFixed(2)}</td>
+                <td class="text-end">
+                    <a href="${window.BASE_URL}modules/production/edit.php?id=${e.id}" class="btn btn-xs btn-outline-primary py-0 px-1" title="Edit"><i class="bi bi-pencil"></i></a>
+                    <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1 btn-del-entry" data-id="${e.id}" data-src="gen" title="Delete &amp; Reverse"><i class="bi bi-trash"></i></button>
+                </td>
+            </tr>
+        `).join('');
+    }
+
+    async function loadGeneralWork(resetRows = false) {
+        try {
+            const fLot = document.getElementById('genFilterLot').value;
+            const fWorker = document.getElementById('genFilterWorker').value;
+            const data = await apiGet({ action: 'get_general_work_init', lot_id: fLot, worker_id: fWorker });
+            genState = Object.assign({}, data, { loaded: true });
+            renderGenHistory(data.recent_entries);
+
+            if (resetRows || genTbody.children.length === 0) {
+                genTbody.innerHTML = '';
+                const firstPrefill = {};
+                if (INITIAL_LOT_ID > 0) firstPrefill.lot_id = INITIAL_LOT_ID;
+                if (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general') firstPrefill.operation_id = INITIAL_OP_ID;
+                addGenRow(firstPrefill);
+                addGenRow({});
+                addGenRow({});
+            } else {
+                // Refresh existing rows' dropdowns & lot status
+                genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
+                    const curOp = tr.querySelector('.g-op').value;
+                    tr.querySelector('.g-op').innerHTML = buildGenOpOptions(curOp);
+                    recalcGenRow(tr);
+                });
+            }
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    }
+
+    document.getElementById('btnGenAdd1Row')?.addEventListener('click', () => addGenRow({}));
+    document.getElementById('btnGenAdd5Rows')?.addEventListener('click', () => { for (let i = 0; i < 5; i++) addGenRow({}); });
+    document.getElementById('genFilterLot')?.addEventListener('change', () => loadGeneralWork(false));
+    document.getElementById('genFilterWorker')?.addEventListener('change', () => loadGeneralWork(false));
+    document.getElementById('btnGenReloadHist')?.addEventListener('click', () => loadGeneralWork(false));
+
+    document.getElementById('btnConfirmQuickOp')?.addEventListener('click', async function() {
+        const name = document.getElementById('qaOpName').value.trim();
+        if (!name) {
+            showAlert('danger', 'Work name is required.');
+            return;
+        }
+        try {
+            const res = await apiPost('quick_add_operation', {
+                name,
+                code: document.getElementById('qaOpCode').value.trim(),
+                default_rate: document.getElementById('qaOpRate').value,
+                rate_unit: document.getElementById('qaOpUnit').value,
+                department_id: document.getElementById('qaOpDept').value,
+                description: document.getElementById('qaOpDesc').value.trim()
+            });
+            genState.operations.push(res.operation);
+            genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
+                const cur = tr.querySelector('.g-op').value;
+                tr.querySelector('.g-op').innerHTML = buildGenOpOptions(cur);
+            });
+            bootstrap.Modal.getInstance(document.getElementById('quickAddOpModal'))?.hide();
+            document.getElementById('qaOpName').value = '';
+            document.getElementById('qaOpCode').value = '';
+            document.getElementById('qaOpDesc').value = '';
+            showAlert('success', res.message);
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    });
+
+    document.getElementById('btnSaveGeneralBatch')?.addEventListener('click', async function() {
+        const rows = [];
+        let hasPartial = false;
+        genTbody.querySelectorAll('tr.gen-row').forEach((tr, idx) => {
+            const lotId = parseInt(tr.querySelector('.g-lot').value, 10) || 0;
+            const workerId = parseInt(tr.querySelector('.g-worker').value, 10) || 0;
+            const opId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+            const qty = parseInt(tr.querySelector('.g-qty').value, 10) || 0;
+            if (lotId === 0 && workerId === 0 && opId === 0 && qty === 0) {
+                return; // skip blank row
+            }
+            if (lotId === 0 || workerId === 0 || opId === 0 || qty <= 0) {
+                hasPartial = idx + 1;
+                return;
+            }
+            rows.push({
+                entry_date: tr.querySelector('.g-date').value,
+                lot_id: lotId,
+                sub_lot_label: tr.querySelector('.g-sublot').value.trim(),
+                worker_id: workerId,
+                operation_id: opId,
+                rate: parseFloat(tr.querySelector('.g-rate').value) || 0,
+                qty,
+                notes: tr.querySelector('.g-notes').value.trim()
+            });
+        });
+
+        if (hasPartial) {
+            showAlert('danger', `Row #${hasPartial} is incomplete. Fill Lot, Worker, Work Code & Qty > 0.`);
+            return;
+        }
+        if (rows.length === 0) {
+            showAlert('danger', 'Please fill at least one row before saving.');
+            return;
+        }
+
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const res = await apiPost('save_general_work_batch', {
+                rows,
+                allow_extra: document.getElementById('genAllowExtra').checked ? 1 : 0
+            });
+            showAlert('success', res.message);
+            await loadGeneralWork(true);
+        } catch (err) {
+            showAlert('danger', err.message);
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    // =========================================================================
+    // TAB 3: PANEL PRESS (LALA STYLE)
+    // =========================================================================
+    function recalcPressPreview() {
+        const c = Math.max(0, parseInt(document.getElementById('pressColors').value, 10) || 0);
+        const f = Math.max(0, parseFloat(document.getElementById('pressFront').value) || 0);
+        const b = Math.max(0, parseFloat(document.getElementById('pressBack').value) || 0);
+        const bz = Math.max(0, parseFloat(document.getElementById('pressBazo').value) || 0);
+        const p = Math.max(0, parseFloat(document.getElementById('pressPocket').value) || 0);
+        const t = Math.max(0, parseFloat(document.getElementById('pressTape').value) || 0);
+        const b2 = Math.max(0, parseFloat(document.getElementById('pressBack2').value) || 0);
+        const rateDz = Math.max(0, parseFloat(document.getElementById('pressRateDz').value) || 0);
+
+        const pMain = ((f + b + bz) * c) / 2.5;
+        const pPock = (p * c) / 4.0;
+        const pTape = (t * c) / 12.0;
+        const pB2 = b2 * c;
+        const weighted = pMain + pPock + pTape + pB2;
+        const dozens = weighted / 12.0;
+        const amount = dozens * rateDz;
+
+        document.getElementById('pressPrevMain').textContent = pMain.toFixed(2);
+        document.getElementById('pressPrevPocket').textContent = pPock.toFixed(2);
+        document.getElementById('pressPrevTape').textContent = pTape.toFixed(2);
+        document.getElementById('pressPrevBack2').textContent = pB2.toFixed(2);
+        document.getElementById('pressPrevWeighted').textContent = `${weighted.toFixed(2)} pcs`;
+        document.getElementById('pressPrevDozens').textContent = `${dozens.toFixed(2)} dz`;
+        document.getElementById('pressPrevAmount').textContent = `Rs. ${amount.toFixed(2)}`;
+    }
+
+    document.querySelectorAll('.press-inp').forEach(inp => inp.addEventListener('input', recalcPressPreview));
+
+    document.getElementById('pressLotSelect')?.addEventListener('change', function() {
+        const opt = this.options[this.selectedIndex];
+        const col = opt?.dataset?.colors;
+        if (col && parseInt(col, 10) > 0) {
+            document.getElementById('pressColors').value = col;
+            recalcPressPreview();
+        }
+    });
+
+    async function loadPanelPress() {
+        try {
+            const data = await apiGet({ action: 'get_panel_press_init' });
+            pressState = Object.assign({}, data, { loaded: true });
+
+            const wSel = document.getElementById('pressWorkerSelect');
+            const prevW = wSel.value;
+            wSel.innerHTML = `<option value="">-- Select Press Worker --</option>` +
+                (data.workers || []).map(w => `<option value="${w.id}">${esc(w.name)}${w.department_name ? ' (' + esc(w.department_name) + ')' : ''}</option>`).join('');
+            if (prevW) {
+                wSel.value = prevW;
+            } else if (data.workers && data.workers.length > 0) {
+                wSel.value = data.workers[0].id;
+            }
+
+            const hist = data.recent_entries || [];
+            document.getElementById('pressHistCount').textContent = `${hist.length} entries`;
+            const tbody = document.getElementById('pressHistoryTbody');
+            if (hist.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="8" class="text-center py-4 text-muted">No panel press entries recorded yet.</td></tr>`;
+            } else {
+                tbody.innerHTML = hist.map(e => {
+                    let pd = {};
+                    try { pd = JSON.parse(e.press_details_json || '{}'); } catch (ex) {}
+                    const bText = `C:${pd.colors || 0} | F:${pd.front || 0} B:${pd.back || 0} Bz:${pd.bazo || 0} P:${pd.pocket || 0} T:${pd.tape || 0}`;
+                    return `
+                    <tr>
+                        <td class="fw-bold text-primary">${esc(e.entry_number)}</td>
+                        <td>${esc(e.entry_date)}</td>
+                        <td class="fw-semibold">#${esc(e.lot_number)} <span class="text-muted small">(${esc(e.product_name)})</span></td>
+                        <td>${esc(e.worker_name)}</td>
+                        <td class="small text-muted">${esc(bText)}</td>
+                        <td class="text-center fw-bold text-info-emphasis">${parseFloat(pd.dozens || 0).toFixed(2)} dz</td>
+                        <td class="text-end fw-bold text-success">Rs. ${parseFloat(e.labour_amount).toFixed(2)}</td>
+                        <td class="text-end">
+                            <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1 btn-del-entry" data-id="${e.id}" data-src="press" title="Delete &amp; Reverse"><i class="bi bi-trash"></i></button>
+                        </td>
+                    </tr>`;
+                }).join('');
+            }
+            recalcPressPreview();
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    }
+
+    document.getElementById('btnSavePressEntry')?.addEventListener('click', async function() {
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const res = await apiPost('save_panel_press', {
+                entry_date: document.getElementById('pressDate').value,
+                lot_id: document.getElementById('pressLotSelect').value,
+                worker_id: document.getElementById('pressWorkerSelect').value,
+                colors: document.getElementById('pressColors').value,
+                front: document.getElementById('pressFront').value,
+                back: document.getElementById('pressBack').value,
+                bazo: document.getElementById('pressBazo').value,
+                pocket: document.getElementById('pressPocket').value,
+                tape: document.getElementById('pressTape').value,
+                back2: document.getElementById('pressBack2').value,
+                rate_per_dozen: document.getElementById('pressRateDz').value,
+                notes: document.getElementById('pressNotes').value.trim()
+            });
+            showAlert('success', res.message);
+            ['pressFront','pressBack','pressBazo','pressPocket','pressTape','pressBack2'].forEach(id => {
+                document.getElementById(id).value = '0';
+            });
+            document.getElementById('pressNotes').value = '';
+            await loadPanelPress();
+        } catch (err) {
+            showAlert('danger', err.message);
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    // =========================================================================
+    // SHARED DELETE / REVERSE HANDLER
+    // =========================================================================
+    document.addEventListener('click', async function(e) {
+        const btn = e.target.closest('.btn-del-entry');
+        if (!btn) return;
+        const entryId = btn.dataset.id;
+        const src = btn.dataset.src;
+        if (!confirm('Delete this production entry and reverse its worker ledger credit?')) return;
+        try {
+            const res = await apiPost('delete_entry', { entry_id: entryId });
+            showAlert('success', res.message);
+            if (src === 'knit') await loadLotKnitting(knitLotSelect.value);
+            else if (src === 'gen') await loadGeneralWork(false);
+            else if (src === 'press') await loadPanelPress();
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    });
+
+    // =========================================================================
+    // TAB SWITCHING & INITIAL LOAD
+    // =========================================================================
+    document.getElementById('tabBtnGeneral')?.addEventListener('shown.bs.tab', () => {
+        if (!genState.loaded) loadGeneralWork(true);
+    });
+    document.getElementById('tabBtnPress')?.addEventListener('shown.bs.tab', () => {
+        if (!pressState.loaded) loadPanelPress();
+    });
+
+    if (INITIAL_TAB === 'general') {
+        loadGeneralWork(true);
+    } else if (INITIAL_TAB === 'press') {
+        loadPanelPress();
+    } else if (knitLotSelect && knitLotSelect.value) {
+        loadLotKnitting(knitLotSelect.value);
+    }
+});
+</script>
