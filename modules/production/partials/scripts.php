@@ -698,18 +698,29 @@ document.addEventListener('DOMContentLoaded', function() {
         return genState.workers.filter(w => set.has(parseInt(w.id, 10)));
     }
 
+    function getGenRateSource() {
+        return document.querySelector('input[name="genRateSource"]:checked')?.value || 'operation';
+    }
+
     function buildFilteredWorkerOptions(opId, selectedId, onlyMatched = true, emptyLabel = '-- Worker --') {
         const pool = getWorkersForOperation(opId, onlyMatched);
         const sel = parseInt(selectedId, 10) || 0;
+        const showProfRate = getGenRateSource() === 'worker';
         let html = `<option value="">${esc(emptyLabel)}</option>`;
         pool.forEach(w => {
             const id = parseInt(w.id, 10);
-            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(w.name)}${w.department_name ? ' (' + esc(w.department_name) + ')' : ''}</option>`;
+            const profTxt = showProfRate ? ` [Rs.${parseFloat(w.default_rate || 0).toFixed(2)}/pc]` : '';
+            html += `<option value="${id}" ${id === sel ? 'selected' : ''}>${esc(w.name)}${w.department_name ? ' (' + esc(w.department_name) + ')' : ''}${profTxt}</option>`;
         });
         return html;
     }
 
     function getEffectiveOpRate(opId, workerId) {
+        if (getGenRateSource() === 'worker') {
+            if (workerId <= 0) return 0;
+            const w = (genState.workers || []).find(x => parseInt(x.id, 10) === parseInt(workerId, 10));
+            return w ? Math.max(0, parseFloat(w.default_rate || 0)) : 0;
+        }
         const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
         if (!op) return 0;
         const ovrKey = `${opId}_${workerId}`;
@@ -728,6 +739,16 @@ document.addEventListener('DOMContentLoaded', function() {
             return (qty * parseFloat(op.raw_rate)) / 12.0;
         }
         return qty * rate;
+    }
+
+    function updateOpLotSummary(op, opPool, onlyMatched) {
+        if (!op) return;
+        const unitTxt = op.is_dozen ? `Rs. ${op.raw_rate}/dz (${parseFloat(op.per_piece_rate).toFixed(2)}/pc)` : `Rs. ${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
+        const wCountTxt = opPool.length > 0 ? `${opPool.length} ${onlyMatched ? 'matched' : 'total'} worker(s)` : 'All workers shown';
+        const srcBadge = getGenRateSource() === 'worker'
+            ? `Rate Source: <strong class="text-success">Operator / Worker Profile (Workers &rarr; Default Piece Rate)</strong>`
+            : `Operation Rate: <strong class="text-primary">${unitTxt}</strong> <a href="${window.BASE_URL}modules/settings/operations.php" target="_blank" class="ms-1 small text-decoration-underline">(Change in Settings &rarr; Operations)</a>`;
+        document.getElementById('opLotRateSummary').innerHTML = `<strong>${esc(op.name)}</strong> &bull; ${srcBadge} &bull; <span class="text-primary">${wCountTxt}</span>`;
     }
 
     // --- SUB-MODE A: BY OPERATION (ALL ACTIVE LOTS) ---
@@ -749,12 +770,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const opPool = getWorkersForOperation(opId, onlyMatched);
         const defaultWId = opPool.length === 1 ? parseInt(opPool[0].id, 10) : (parseInt(opLotDefaultWorker.value, 10) || 0);
         opLotDefaultWorker.innerHTML = buildFilteredWorkerOptions(opId, defaultWId, onlyMatched, '-- Select Worker --');
-
-        if (op) {
-            const unitTxt = op.is_dozen ? `Rs. ${op.raw_rate}/dz (${parseFloat(op.per_piece_rate).toFixed(2)}/pc)` : `Rs. ${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
-            const wCountTxt = opPool.length > 0 ? `${opPool.length} ${onlyMatched ? 'matched' : 'total'} worker(s)` : 'All workers shown';
-            document.getElementById('opLotRateSummary').innerHTML = `<strong>${esc(op.name)}</strong> &bull; Default Rate: <strong class="text-success">${unitTxt}</strong> &bull; <span class="text-primary">${wCountTxt}</span>`;
-        }
+        updateOpLotSummary(op, opPool, onlyMatched);
 
         const rows = [];
         genState.lots.forEach(l => {
@@ -877,6 +893,37 @@ document.addEventListener('DOMContentLoaded', function() {
     opLotOpSelect?.addEventListener('change', renderOpLotSheet);
     document.getElementById('opLotFilterWorkers')?.addEventListener('change', renderOpLotSheet);
     document.getElementById('opLotShowCompleted')?.addEventListener('change', renderOpLotSheet);
+
+    function refreshAllGenRates() {
+        const opId = parseInt(opLotOpSelect?.value || '0', 10) || 0;
+        const onlyMatched = !!document.getElementById('opLotFilterWorkers')?.checked;
+        if (opId > 0) {
+            const curDefW = opLotDefaultWorker.value;
+            opLotDefaultWorker.innerHTML = buildFilteredWorkerOptions(opId, curDefW, onlyMatched, '-- Select Worker --');
+            const op = genState.operations.find(o => parseInt(o.id, 10) === opId);
+            const opPool = getWorkersForOperation(opId, onlyMatched);
+            updateOpLotSummary(op, opPool, onlyMatched);
+            opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => {
+                const sel = tr.querySelector('.ol-worker');
+                const wId = parseInt(sel.value, 10) || 0;
+                sel.innerHTML = buildFilteredWorkerOptions(opId, wId, onlyMatched, '-- Select Worker --');
+                const r = getEffectiveOpRate(opId, wId);
+                tr.querySelector('.ol-rate').value = r.toFixed(4).replace(/\.?0+$/, '');
+                recalcOpLotRow(tr);
+            });
+        }
+        genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
+            const rOpId = parseInt(tr.querySelector('.g-op').value, 10) || 0;
+            const selW = tr.querySelector('.g-worker');
+            const rWId = parseInt(selW.value, 10) || 0;
+            selW.innerHTML = buildFilteredWorkerOptions(rOpId, rWId, true);
+            resolveGenRowRate(tr, true);
+        });
+    }
+
+    document.querySelectorAll('input[name="genRateSource"]').forEach(radio => {
+        radio.addEventListener('change', refreshAllGenRates);
+    });
     document.getElementById('opLotAllowExtra')?.addEventListener('change', () => {
         opLotTbody.querySelectorAll('tr.ol-row').forEach(tr => recalcOpLotRow(tr));
     });

@@ -14,6 +14,20 @@
                 <span class="text-muted small d-none d-md-inline" id="genSubModeHint">Pick an operation (e.g. Cutting) to see all active lots &amp; relevant workers in one sheet</span>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="d-flex flex-wrap align-items-center gap-2 bg-light border rounded-3 px-2 py-1" title="Choose where the Piece Rate comes from">
+                    <span class="small fw-bold text-muted">Rate From:</span>
+                    <div class="form-check form-check-inline mb-0 small">
+                        <input class="form-check-input gen-rate-src-radio" type="radio" name="genRateSource" id="rateSrcOperation" value="operation" checked>
+                        <label class="form-check-label fw-semibold text-primary" for="rateSrcOperation">Operation Rate</label>
+                    </div>
+                    <div class="form-check form-check-inline mb-0 small">
+                        <input class="form-check-input gen-rate-src-radio" type="radio" name="genRateSource" id="rateSrcWorker" value="worker">
+                        <label class="form-check-label fw-semibold text-success" for="rateSrcWorker">Operator / Worker Profile</label>
+                    </div>
+                </div>
+                <a href="<?= BASE_URL ?>modules/settings/operations.php" target="_blank" class="btn btn-sm btn-outline-secondary fw-semibold" title="Edit Operation Default Rates">
+                    <i class="bi bi-sliders me-1"></i>Edit Op Rates
+                </a>
                 <button type="button" class="btn btn-sm btn-outline-primary fw-semibold" data-bs-toggle="modal" data-bs-target="#quickAddOpModal">
                     <i class="bi bi-plus-lg me-1"></i> New Work Code
                 </button>
