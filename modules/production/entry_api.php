@@ -1041,7 +1041,7 @@ if ($action === 'get_panel_press_init') {
     $pressOpId = resolve_press_operation_id($db);
     $rateSettings = get_knitting_rate_settings($db);
 
-    $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.total_colors, l.design_number, l.status,
+    $lots = $db->query("SELECT l.id, l.lot_number, l.product_id, l.design_id, l.total_pieces, l.total_colors, l.design_number, l.status,
                                p.name AS product_name
                         FROM lots l
                         JOIN products p ON l.product_id = p.id
@@ -1076,27 +1076,135 @@ if ($action === 'get_panel_press_init') {
     ]);
 }
 
+if ($action === 'get_lot_press_parts') {
+    $lotId = (int)($_GET['lot_id'] ?? $postData['lot_id'] ?? 0);
+    if ($lotId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Invalid lot ID.'], 400);
+    }
+
+    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
+    $lotStmt->execute([$lotId]);
+    $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lot) {
+        json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
+    }
+
+    $source = 'product';
+    $peStmt = $db->prepare("SELECT element_name, quantity FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+    $peStmt->execute([$lot['product_id']]);
+    $rows = $peStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    if (empty($rows)) {
+        $targetDesignId = !empty($lot['design_id']) ? (int)$lot['design_id'] : 0;
+        if ($targetDesignId <= 0) {
+            $dStmt = $db->prepare("SELECT id FROM designs WHERE product_id = ? AND is_active = 1 ORDER BY id ASC LIMIT 1");
+            $dStmt->execute([$lot['product_id']]);
+            $targetDesignId = (int)$dStmt->fetchColumn();
+        }
+        if ($targetDesignId > 0) {
+            $deStmt = $db->prepare("SELECT element_name, quantity FROM design_elements WHERE design_id = ? ORDER BY sort_order ASC, id ASC");
+            $deStmt->execute([$targetDesignId]);
+            $rows = $deStmt->fetchAll(PDO::FETCH_ASSOC);
+            if (!empty($rows)) {
+                $source = 'design';
+            }
+        }
+    }
+
+    $parts = [];
+    if (!empty($rows)) {
+        foreach ($rows as $r) {
+            $name = trim((string)($r['element_name'] ?? ''));
+            if ($name === '') {
+                continue;
+            }
+            $parts[] = [
+                'name'          => $name,
+                'qty'           => 0,
+                'divisor'       => infer_panel_press_divisor($name),
+                'per_piece_qty' => (int)($r['quantity'] ?? 1),
+            ];
+        }
+    }
+
+    if (empty($parts)) {
+        $source = 'standard';
+        $parts = [
+            ['name' => 'Front',  'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1],
+            ['name' => 'Back',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 1],
+            ['name' => 'Bazo',   'qty' => 0, 'divisor' => 2.5,  'per_piece_qty' => 2],
+            ['name' => 'Pocket', 'qty' => 0, 'divisor' => 4.0,  'per_piece_qty' => 1],
+            ['name' => 'Tape',   'qty' => 0, 'divisor' => 12.0, 'per_piece_qty' => 1],
+            ['name' => 'Back 2', 'qty' => 0, 'divisor' => 1.0,  'per_piece_qty' => 1],
+        ];
+    }
+
+    json_response([
+        'status'       => 'success',
+        'lot_id'       => (int)$lot['id'],
+        'lot_number'   => $lot['lot_number'],
+        'product_name' => $lot['product_name'],
+        'colors'       => max(1, (int)($lot['total_colors'] ?? 1)),
+        'total_pieces' => (int)$lot['total_pieces'],
+        'source'       => $source,
+        'parts'        => $parts,
+    ]);
+}
+
 if ($action === 'save_panel_press') {
     $entryDate = trim((string)($postData['entry_date'] ?? date('Y-m-d')));
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $entryDate)) {
         $entryDate = date('Y-m-d');
     }
-    $lotId       = (int)($postData['lot_id'] ?? 0);
-    $workerId    = (int)($postData['worker_id'] ?? 0);
-    $colors      = max(1, (int)($postData['colors'] ?? 1));
-    $front       = max(0.0, (float)($postData['front'] ?? 0));
-    $back        = max(0.0, (float)($postData['back'] ?? 0));
-    $bazo        = max(0.0, (float)($postData['bazo'] ?? 0));
-    $pocket      = max(0.0, (float)($postData['pocket'] ?? 0));
-    $tape        = max(0.0, (float)($postData['tape'] ?? 0));
-    $back2       = max(0.0, (float)($postData['back2'] ?? 0));
-    $ratePerDz   = max(0.0, (float)($postData['rate_per_dozen'] ?? 72.0));
-    $notes       = trim((string)($postData['notes'] ?? ''));
+    $lotId     = (int)($postData['lot_id'] ?? 0);
+    $workerId  = (int)($postData['worker_id'] ?? 0);
+    $colors    = max(1, (int)($postData['colors'] ?? 1));
+    $ratePerDz = max(0.0, (float)($postData['rate_per_dozen'] ?? 72.0));
+    $notes     = trim((string)($postData['notes'] ?? ''));
 
     if ($lotId <= 0 || $workerId <= 0) {
         json_response(['status' => 'error', 'message' => 'Please select a Lot and Worker.'], 400);
     }
-    if (($front + $back + $bazo + $pocket + $tape + $back2) <= 0) {
+
+    // Accept dynamic panels array OR legacy fixed panel fields
+    $rawPanels = is_array($postData['panels'] ?? null) ? $postData['panels'] : [];
+    $panelsInput = [];
+    if (!empty($rawPanels)) {
+        foreach ($rawPanels as $p) {
+            if (!is_array($p)) {
+                continue;
+            }
+            $name = trim((string)($p['name'] ?? 'Part'));
+            $qty = max(0.0, (float)($p['qty'] ?? 0));
+            $div = (float)($p['divisor'] ?? infer_panel_press_divisor($name));
+            if ($div <= 0) {
+                $div = 1.0;
+            }
+            $panelsInput[] = ['name' => ($name !== '' ? $name : 'Part'), 'qty' => $qty, 'divisor' => $div];
+        }
+    } else {
+        $legacyMap = [
+            'Front'  => (float)($postData['front'] ?? 0),
+            'Back'   => (float)($postData['back'] ?? 0),
+            'Bazo'   => (float)($postData['bazo'] ?? 0),
+            'Pocket' => (float)($postData['pocket'] ?? 0),
+            'Tape'   => (float)($postData['tape'] ?? 0),
+            'Back 2' => (float)($postData['back2'] ?? 0),
+        ];
+        foreach ($legacyMap as $lName => $lQty) {
+            $panelsInput[] = [
+                'name'    => $lName,
+                'qty'     => max(0.0, $lQty),
+                'divisor' => infer_panel_press_divisor($lName),
+            ];
+        }
+    }
+
+    $totalPanelQty = 0.0;
+    foreach ($panelsInput as $pi) {
+        $totalPanelQty += $pi['qty'];
+    }
+    if ($totalPanelQty <= 0) {
         json_response(['status' => 'error', 'message' => 'Please enter at least one panel quantity.'], 400);
     }
 
@@ -1111,23 +1219,27 @@ if ($action === 'save_panel_press') {
     }
 
     $pressOpId = resolve_press_operation_id($db);
-    $calc = calculate_panel_press_totals($colors, $front, $back, $bazo, $pocket, $tape, $back2, $ratePerDz);
+    $calc = calculate_dynamic_panel_press_totals($colors, $panelsInput, $ratePerDz);
+
+    $activePanelsForStore = array_values(array_filter($calc['panels'], function ($p) {
+        return $p['qty'] > 0;
+    }));
+    $partSummaryPieces = [];
+    foreach ($activePanelsForStore as $ap) {
+        $divLabel = rtrim(rtrim(number_format($ap['divisor'], 2, '.', ''), '0'), '.');
+        $partSummaryPieces[] = $ap['name'] . ':' . $ap['qty'] . '(/' . $divLabel . ')';
+    }
 
     $detailsPayload = [
         'colors'       => $colors,
-        'front'        => $front,
-        'back'         => $back,
-        'bazo'         => $bazo,
-        'pocket'       => $pocket,
-        'tape'         => $tape,
-        'back2'        => $back2,
+        'panels'       => $activePanelsForStore,
         'weighted_pcs' => $calc['weighted_pcs'],
         'dozens'       => $calc['dozens'],
         'rate_per_dz'  => $calc['rate_per_dz'],
     ];
     $summaryNote = sprintf(
-        'Panel Press: %.2f dz @ Rs.%.2f/dz (C:%d | F:%g B:%g Bz:%g P:%g T:%g B2:%g)',
-        $calc['dozens'], $calc['rate_per_dz'], $colors, $front, $back, $bazo, $pocket, $tape, $back2
+        'Panel Press: %.2f dz @ Rs.%.2f/dz (C:%d | %s)',
+        $calc['dozens'], $calc['rate_per_dz'], $colors, implode(', ', $partSummaryPieces)
     );
     if ($notes !== '') {
         $summaryNote .= ' - ' . $notes;

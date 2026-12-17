@@ -1,19 +1,19 @@
-<!-- TAB 3: PANEL PRESS ENTRY (LALA WEIGHTED DOZEN CALCULATOR) -->
+<!-- TAB 2: PANEL PRESS ENTRY (DYNAMIC PRODUCT ELEMENTS + LALA WEIGHTED DOZEN FORMULA) -->
 <div class="tab-pane fade <?= $initialTab === 'press' ? 'show active' : '' ?>" id="panePress" role="tabpanel">
     <div class="row g-3 mb-4">
         <div class="col-12 col-lg-7">
             <div class="card-modern shadow-sm h-100">
-                <div class="card-modern-header py-2 px-3 d-flex justify-content-between align-items-center">
+                <div class="card-modern-header py-2 px-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
                     <div>
                         <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-iron text-info me-1"></i> Panel Press Entry (LALA Weighted Formula)</h6>
-                        <span class="text-muted small">Enter panel counts per color to compute weighted dozens automatically</span>
+                        <span class="text-muted small">Select a Lot to load its product elements automatically, or add custom parts</span>
                     </div>
                     <button type="button" class="btn btn-xs btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#rateSettingsModal">
                         <i class="bi bi-gear-fill me-1"></i> Rate: Rs. <span id="lblPressRateSetting"><?= number_format($rateSettings['press_dozen_rate'], 2) ?></span>/dz
                     </button>
                 </div>
                 <div class="card-modern-body p-3">
-                    <div class="row g-3">
+                    <div class="row g-2 mb-3">
                         <div class="col-6 col-md-4">
                             <label class="form-label small fw-semibold mb-1">Date *</label>
                             <input type="date" id="pressDate" class="form-control form-control-sm" value="<?= date('Y-m-d') ?>">
@@ -35,43 +35,53 @@
                                 <option value="">-- Select Worker --</option>
                             </select>
                         </div>
-
                         <div class="col-4 col-md-3">
                             <label class="form-label small fw-semibold mb-1">Colors *</label>
                             <input type="number" id="pressColors" class="form-control form-control-sm fw-bold text-center press-inp" min="1" step="1" value="6">
                         </div>
                         <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Front (÷2.5)</label>
-                            <input type="number" id="pressFront" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Back (÷2.5)</label>
-                            <input type="number" id="pressBack" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Bazo (÷2.5)</label>
-                            <input type="number" id="pressBazo" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Pocket (÷4)</label>
-                            <input type="number" id="pressPocket" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Tape (÷12)</label>
-                            <input type="number" id="pressTape" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-4 col-md-3">
-                            <label class="form-label small fw-semibold mb-1">Back 2 (×1)</label>
-                            <input type="number" id="pressBack2" class="form-control form-control-sm text-center press-inp" min="0" step="any" value="0">
-                        </div>
-                        <div class="col-6 col-md-3">
                             <label class="form-label small fw-semibold mb-1">Rate / Dozen (Rs.)</label>
                             <input type="number" id="pressRateDz" class="form-control form-control-sm text-end fw-bold text-success press-inp" min="0" step="0.01" value="<?= number_format($rateSettings['press_dozen_rate'], 2, '.', '') ?>">
                         </div>
-                        <div class="col-12">
+                        <div class="col-12 col-md-6">
                             <label class="form-label small fw-semibold mb-1">Notes (Optional)</label>
                             <input type="text" id="pressNotes" class="form-control form-control-sm" placeholder="Optional note...">
                         </div>
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                        <div class="d-flex align-items-center gap-2">
+                            <span class="small fw-bold text-dark">Product Parts / Panels</span>
+                            <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle" id="pressPartsSourceBadge">Standard LALA</span>
+                        </div>
+                        <div class="d-flex gap-1">
+                            <button type="button" class="btn btn-xs btn-outline-secondary" id="btnLoadStdPressParts" title="Load standard 6 LALA panels">
+                                <i class="bi bi-list-ul me-1"></i> Standard 6 Panels
+                            </button>
+                            <button type="button" class="btn btn-xs btn-outline-primary" id="btnAddPressPart">
+                                <i class="bi bi-plus-circle me-1"></i> Add Part
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="table-responsive">
+                        <table class="table table-sm table-bordered align-middle mb-1" style="font-size: 0.83rem;">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Part / Element</th>
+                                    <th class="text-center" style="width: 120px;">Qty (per col)</th>
+                                    <th class="text-center" style="width: 110px;" title="LALA Weight Divisor: 2.5 = Body/Sleeve, 4 = Pocket, 12 = Tape/Dori, 1 = Full/Back2">Divisor (÷)</th>
+                                    <th class="text-end" style="width: 110px;">Weighted Pcs</th>
+                                    <th class="text-center" style="width: 44px;"></th>
+                                </tr>
+                            </thead>
+                            <tbody id="pressPanelsTbody">
+                                <tr><td colspan="5" class="text-center py-3 text-muted">Select a Lot or click Add Part...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="text-muted" style="font-size: 0.74rem;">
+                        Formula per part: <code>(Qty × Colors) ÷ Divisor</code> &nbsp;|&nbsp; Auto-divisors: Body/Sleeve/Collar = <b>2.5</b>, Pocket = <b>4</b>, Tape/Dori = <b>12</b>, Back 2 = <b>1</b> (editable anytime).
                     </div>
                 </div>
             </div>
@@ -83,38 +93,29 @@
                     <h6 class="fw-bold mb-0 text-dark"><i class="bi bi-calculator me-1 text-info"></i> Live Calculation Preview</h6>
                 </div>
                 <div class="card-modern-body p-3 d-flex flex-column justify-content-between">
-                    <table class="table table-sm table-borderless mb-3 small">
-                        <tbody>
-                            <tr>
-                                <td class="text-muted">(Front + Back + Bazo) × Colors ÷ 2.5</td>
-                                <td class="text-end fw-bold" id="pressPrevMain">0.00</td>
-                            </tr>
-                            <tr>
-                                <td class="text-muted">Pocket × Colors ÷ 4</td>
-                                <td class="text-end fw-bold" id="pressPrevPocket">0.00</td>
-                            </tr>
-                            <tr>
-                                <td class="text-muted">Tape × Colors ÷ 12</td>
-                                <td class="text-end fw-bold" id="pressPrevTape">0.00</td>
-                            </tr>
-                            <tr>
-                                <td class="text-muted">Back 2 × Colors</td>
-                                <td class="text-end fw-bold" id="pressPrevBack2">0.00</td>
-                            </tr>
-                            <tr class="border-top">
-                                <td class="fw-semibold text-dark pt-2">Total Weighted Pieces</td>
-                                <td class="text-end fw-bold text-primary pt-2" id="pressPrevWeighted">0.00 pcs</td>
-                            </tr>
-                            <tr>
-                                <td class="fw-semibold text-dark">Total Dozens (Weighted ÷ 12)</td>
-                                <td class="text-end fw-bold text-info-emphasis fs-6" id="pressPrevDozens">0.00 dz</td>
-                            </tr>
-                            <tr class="border-top">
-                                <td class="fw-bold text-dark fs-6 pt-2">Total Labour Amount</td>
-                                <td class="text-end fw-bold text-success fs-4 pt-2" id="pressPrevAmount">Rs. 0.00</td>
-                            </tr>
-                        </tbody>
-                    </table>
+                    <div>
+                        <table class="table table-sm table-borderless mb-2 small">
+                            <tbody id="pressPrevBreakdownTbody">
+                                <tr><td colspan="2" class="text-muted fst-italic">Enter part quantities to see weighted breakdown...</td></tr>
+                            </tbody>
+                        </table>
+                        <table class="table table-sm table-borderless mb-3 small">
+                            <tbody>
+                                <tr class="border-top">
+                                    <td class="fw-semibold text-dark pt-2">Total Weighted Pieces</td>
+                                    <td class="text-end fw-bold text-primary pt-2" id="pressPrevWeighted">0.00 pcs</td>
+                                </tr>
+                                <tr>
+                                    <td class="fw-semibold text-dark">Total Dozens (Weighted ÷ 12)</td>
+                                    <td class="text-end fw-bold text-info-emphasis fs-6" id="pressPrevDozens">0.00 dz</td>
+                                </tr>
+                                <tr class="border-top">
+                                    <td class="fw-bold text-dark fs-6 pt-2">Total Labour Amount</td>
+                                    <td class="text-end fw-bold text-success fs-4 pt-2" id="pressPrevAmount">Rs. 0.00</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
 
                     <button type="button" class="btn btn-info text-white fw-bold w-100 py-2 shadow-sm" id="btnSavePressEntry">
                         <i class="bi bi-check2-circle me-1"></i> Save Panel Press Entry

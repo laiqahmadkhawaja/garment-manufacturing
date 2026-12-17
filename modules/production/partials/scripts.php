@@ -1122,45 +1122,203 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // =========================================================================
-    // TAB 3: PANEL PRESS (LALA STYLE)
+    // TAB 2: PANEL PRESS (DYNAMIC PRODUCT ELEMENTS + LALA WEIGHTED FORMULA)
     // =========================================================================
-    function recalcPressPreview() {
-        const c = Math.max(0, parseInt(document.getElementById('pressColors').value, 10) || 0);
-        const f = Math.max(0, parseFloat(document.getElementById('pressFront').value) || 0);
-        const b = Math.max(0, parseFloat(document.getElementById('pressBack').value) || 0);
-        const bz = Math.max(0, parseFloat(document.getElementById('pressBazo').value) || 0);
-        const p = Math.max(0, parseFloat(document.getElementById('pressPocket').value) || 0);
-        const t = Math.max(0, parseFloat(document.getElementById('pressTape').value) || 0);
-        const b2 = Math.max(0, parseFloat(document.getElementById('pressBack2').value) || 0);
-        const rateDz = Math.max(0, parseFloat(document.getElementById('pressRateDz').value) || 0);
+    const STANDARD_PRESS_PARTS = [
+        { name: 'Front',  qty: 0, divisor: 2.5 },
+        { name: 'Back',   qty: 0, divisor: 2.5 },
+        { name: 'Bazo',   qty: 0, divisor: 2.5 },
+        { name: 'Pocket', qty: 0, divisor: 4 },
+        { name: 'Tape',   qty: 0, divisor: 12 },
+        { name: 'Back 2', qty: 0, divisor: 1 }
+    ];
 
-        const pMain = ((f + b + bz) * c) / 2.5;
-        const pPock = (p * c) / 4.0;
-        const pTape = (t * c) / 12.0;
-        const pB2 = b2 * c;
-        const weighted = pMain + pPock + pTape + pB2;
-        const dozens = weighted / 12.0;
+    function inferPressDivisor(name) {
+        const n = String(name || '').trim().toLowerCase();
+        if (!n) return 2.5;
+        if (n.includes('tape') || n.includes('dori') || n.includes('patta')) return 12;
+        if (n.includes('pocket')) return 4;
+        if (/\bback\s*2\b/.test(n) || n.includes('back2')) return 1;
+        return 2.5;
+    }
+
+    function makePressPartRowHtml(part) {
+        const name = String(part.name || '');
+        const qty = parseFloat(part.qty || 0);
+        const div = parseFloat(part.divisor || inferPressDivisor(name)) || 2.5;
+        return `
+        <tr class="press-part-row">
+            <td>
+                <input type="text" class="form-control form-control-sm fw-semibold press-part-name" value="${esc(name)}" placeholder="Part name...">
+            </td>
+            <td>
+                <input type="number" class="form-control form-control-sm text-center fw-bold press-part-qty" min="0" step="any" value="${qty}">
+            </td>
+            <td>
+                <input type="number" class="form-control form-control-sm text-center press-part-div" min="0.1" step="0.1" value="${div}">
+            </td>
+            <td class="text-end fw-semibold text-primary press-row-weighted">0.00</td>
+            <td class="text-center">
+                <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1 btn-remove-press-part" title="Remove part"><i class="bi bi-x-lg"></i></button>
+            </td>
+        </tr>`;
+    }
+
+    function setPressSourceBadge(source, label) {
+        const badge = document.getElementById('pressPartsSourceBadge');
+        if (!badge) return;
+        badge.className = 'badge border ';
+        if (source === 'product') {
+            badge.className += 'bg-success-subtle text-success-emphasis border-success-subtle';
+            badge.textContent = label || 'Product Elements';
+        } else if (source === 'design') {
+            badge.className += 'bg-primary-subtle text-primary-emphasis border-primary-subtle';
+            badge.textContent = label || 'Design Elements';
+        } else {
+            badge.className += 'bg-info-subtle text-info-emphasis border-info-subtle';
+            badge.textContent = label || 'Standard LALA';
+        }
+    }
+
+    function renderPressPanelRows(parts, source = 'standard', badgeLabel = '') {
+        const tbody = document.getElementById('pressPanelsTbody');
+        if (!tbody) return;
+        const list = Array.isArray(parts) && parts.length > 0 ? parts : STANDARD_PRESS_PARTS;
+        tbody.innerHTML = list.map(makePressPartRowHtml).join('');
+        setPressSourceBadge(source, badgeLabel);
+        recalcPressPreview();
+    }
+
+    function recalcPressPreview() {
+        const c = Math.max(0, parseInt(document.getElementById('pressColors')?.value, 10) || 0);
+        const rateDz = Math.max(0, parseFloat(document.getElementById('pressRateDz')?.value) || 0);
+
+        let weightedTotal = 0;
+        const activeRows = [];
+
+        document.querySelectorAll('#pressPanelsTbody tr.press-part-row').forEach(tr => {
+            const name = tr.querySelector('.press-part-name')?.value.trim() || 'Part';
+            const qty = Math.max(0, parseFloat(tr.querySelector('.press-part-qty')?.value) || 0);
+            let div = parseFloat(tr.querySelector('.press-part-div')?.value) || 1;
+            if (div <= 0) div = 1;
+
+            const w = (c > 0 && qty > 0) ? ((qty * c) / div) : 0;
+            weightedTotal += w;
+            const wCell = tr.querySelector('.press-row-weighted');
+            if (wCell) wCell.textContent = w.toFixed(2);
+
+            if (qty > 0) {
+                const divFmt = Number.isInteger(div) ? String(div) : String(parseFloat(div.toFixed(2)));
+                activeRows.push({ name, qty, div: divFmt, weighted: w });
+            }
+        });
+
+        const brkTbody = document.getElementById('pressPrevBreakdownTbody');
+        if (brkTbody) {
+            if (activeRows.length === 0) {
+                brkTbody.innerHTML = `<tr><td colspan="2" class="text-muted fst-italic">Enter part quantities to see weighted breakdown...</td></tr>`;
+            } else {
+                brkTbody.innerHTML = activeRows.map(r => `
+                    <tr>
+                        <td class="text-muted">${esc(r.name)} (${r.qty} × ${c} ÷ ${r.div})</td>
+                        <td class="text-end fw-bold">${r.weighted.toFixed(2)}</td>
+                    </tr>`).join('');
+            }
+        }
+
+        const dozens = weightedTotal / 12.0;
         const amount = dozens * rateDz;
 
-        document.getElementById('pressPrevMain').textContent = pMain.toFixed(2);
-        document.getElementById('pressPrevPocket').textContent = pPock.toFixed(2);
-        document.getElementById('pressPrevTape').textContent = pTape.toFixed(2);
-        document.getElementById('pressPrevBack2').textContent = pB2.toFixed(2);
-        document.getElementById('pressPrevWeighted').textContent = `${weighted.toFixed(2)} pcs`;
+        document.getElementById('pressPrevWeighted').textContent = `${weightedTotal.toFixed(2)} pcs`;
         document.getElementById('pressPrevDozens').textContent = `${dozens.toFixed(2)} dz`;
         document.getElementById('pressPrevAmount').textContent = `Rs. ${amount.toFixed(2)}`;
     }
 
-    document.querySelectorAll('.press-inp').forEach(inp => inp.addEventListener('input', recalcPressPreview));
+    async function loadLotPressParts(lotId) {
+        if (!lotId || parseInt(lotId, 10) <= 0) {
+            renderPressPanelRows(STANDARD_PRESS_PARTS, 'standard', 'Standard LALA');
+            return;
+        }
+        try {
+            const data = await apiGet({ action: 'get_lot_press_parts', lot_id: lotId });
+            if (data.colors && parseInt(data.colors, 10) > 0) {
+                document.getElementById('pressColors').value = data.colors;
+            }
+            const srcLabel = data.source === 'product'
+                ? `${data.product_name} (Product Elements)`
+                : (data.source === 'design' ? `${data.product_name} (Design Elements)` : 'Standard LALA');
+            renderPressPanelRows(data.parts || STANDARD_PRESS_PARTS, data.source || 'standard', srcLabel);
+        } catch (err) {
+            showAlert('danger', err.message);
+        }
+    }
+
+    document.getElementById('pressColors')?.addEventListener('input', recalcPressPreview);
+    document.getElementById('pressRateDz')?.addEventListener('input', recalcPressPreview);
+
+    const pressPanelsTbodyEl = document.getElementById('pressPanelsTbody');
+    pressPanelsTbodyEl?.addEventListener('input', function(e) {
+        const tr = e.target.closest('tr.press-part-row');
+        if (!tr) return;
+        if (e.target.classList.contains('press-part-div')) {
+            e.target.dataset.manualDiv = '1';
+        } else if (e.target.classList.contains('press-part-name')) {
+            const divInp = tr.querySelector('.press-part-div');
+            if (divInp && !divInp.dataset.manualDiv) {
+                divInp.value = inferPressDivisor(e.target.value);
+            }
+        }
+        recalcPressPreview();
+    });
+
+    pressPanelsTbodyEl?.addEventListener('click', function(e) {
+        const btn = e.target.closest('.btn-remove-press-part');
+        if (!btn) return;
+        const rows = pressPanelsTbodyEl.querySelectorAll('tr.press-part-row');
+        if (rows.length <= 1) {
+            showAlert('warning', 'At least one part row is required.');
+            return;
+        }
+        btn.closest('tr.press-part-row')?.remove();
+        recalcPressPreview();
+    });
+
+    document.getElementById('btnAddPressPart')?.addEventListener('click', function() {
+        if (!pressPanelsTbodyEl) return;
+        if (!pressPanelsTbodyEl.querySelector('tr.press-part-row')) {
+            pressPanelsTbodyEl.innerHTML = '';
+        }
+        pressPanelsTbodyEl.insertAdjacentHTML('beforeend', makePressPartRowHtml({ name: '', qty: 0, divisor: 2.5 }));
+        const lastRow = pressPanelsTbodyEl.querySelector('tr.press-part-row:last-child .press-part-name');
+        lastRow?.focus();
+        recalcPressPreview();
+    });
+
+    document.getElementById('btnLoadStdPressParts')?.addEventListener('click', function() {
+        renderPressPanelRows(STANDARD_PRESS_PARTS, 'standard', 'Standard LALA');
+    });
 
     document.getElementById('pressLotSelect')?.addEventListener('change', function() {
         const opt = this.options[this.selectedIndex];
         const col = opt?.dataset?.colors;
         if (col && parseInt(col, 10) > 0) {
             document.getElementById('pressColors').value = col;
-            recalcPressPreview();
         }
+        loadLotPressParts(this.value);
     });
+
+    function formatPressHistoryBreakdown(pd) {
+        if (!pd || typeof pd !== 'object') return '-';
+        const c = pd.colors || 0;
+        if (Array.isArray(pd.panels) && pd.panels.length > 0) {
+            const partsStr = pd.panels
+                .filter(p => parseFloat(p.qty || 0) > 0)
+                .map(p => `${p.name}:${p.qty}`)
+                .join(' ');
+            return `C:${c} | ${partsStr || '-'}`;
+        }
+        return `C:${c} | F:${pd.front || 0} B:${pd.back || 0} Bz:${pd.bazo || 0} P:${pd.pocket || 0} T:${pd.tape || 0}`;
+    }
 
     async function loadPanelPress() {
         try {
@@ -1177,6 +1335,24 @@ document.addEventListener('DOMContentLoaded', function() {
                 wSel.value = data.workers[0].id;
             }
 
+            const lSel = document.getElementById('pressLotSelect');
+            if (lSel && Array.isArray(data.lots)) {
+                const prevLot = lSel.value;
+                lSel.innerHTML = `<option value="">-- Select Lot --</option>` +
+                    data.lots.map(l => `<option value="${l.id}" data-colors="${Math.max(1, parseInt(l.total_colors || 1, 10))}">LOT #${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_colors || 1} col)</option>`).join('');
+                if (prevLot) {
+                    lSel.value = prevLot;
+                }
+            }
+
+            if (pressPanelsTbodyEl && !pressPanelsTbodyEl.querySelector('tr.press-part-row')) {
+                if (lSel && lSel.value) {
+                    await loadLotPressParts(lSel.value);
+                } else {
+                    renderPressPanelRows(STANDARD_PRESS_PARTS, 'standard', 'Standard LALA');
+                }
+            }
+
             const hist = data.recent_entries || [];
             document.getElementById('pressHistCount').textContent = `${hist.length} entries`;
             const tbody = document.getElementById('pressHistoryTbody');
@@ -1186,7 +1362,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 tbody.innerHTML = hist.map(e => {
                     let pd = {};
                     try { pd = JSON.parse(e.press_details_json || '{}'); } catch (ex) {}
-                    const bText = `C:${pd.colors || 0} | F:${pd.front || 0} B:${pd.back || 0} Bz:${pd.bazo || 0} P:${pd.pocket || 0} T:${pd.tape || 0}`;
+                    const bText = formatPressHistoryBreakdown(pd);
                     return `
                     <tr>
                         <td class="fw-bold text-primary">${esc(e.entry_number)}</td>
@@ -1209,6 +1385,14 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     document.getElementById('btnSavePressEntry')?.addEventListener('click', async function() {
+        const panels = [];
+        document.querySelectorAll('#pressPanelsTbody tr.press-part-row').forEach(tr => {
+            const name = tr.querySelector('.press-part-name')?.value.trim() || 'Part';
+            const qty = Math.max(0, parseFloat(tr.querySelector('.press-part-qty')?.value) || 0);
+            const divisor = parseFloat(tr.querySelector('.press-part-div')?.value) || 2.5;
+            panels.push({ name, qty, divisor });
+        });
+
         const btn = this;
         btn.disabled = true;
         try {
@@ -1217,18 +1401,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 lot_id: document.getElementById('pressLotSelect').value,
                 worker_id: document.getElementById('pressWorkerSelect').value,
                 colors: document.getElementById('pressColors').value,
-                front: document.getElementById('pressFront').value,
-                back: document.getElementById('pressBack').value,
-                bazo: document.getElementById('pressBazo').value,
-                pocket: document.getElementById('pressPocket').value,
-                tape: document.getElementById('pressTape').value,
-                back2: document.getElementById('pressBack2').value,
+                panels,
                 rate_per_dozen: document.getElementById('pressRateDz').value,
                 notes: document.getElementById('pressNotes').value.trim()
             });
             showAlert('success', res.message);
-            ['pressFront','pressBack','pressBazo','pressPocket','pressTape','pressBack2'].forEach(id => {
-                document.getElementById(id).value = '0';
+            document.querySelectorAll('#pressPanelsTbody .press-part-qty').forEach(inp => {
+                inp.value = '0';
             });
             document.getElementById('pressNotes').value = '';
             await loadPanelPress();

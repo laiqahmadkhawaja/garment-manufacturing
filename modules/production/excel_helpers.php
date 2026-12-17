@@ -178,9 +178,83 @@ if (!function_exists('calculate_knitting_shift_labour')) {
     }
 }
 
+if (!function_exists('infer_panel_press_divisor')) {
+    /**
+     * Infers LALA weighted divisor from panel/part name:
+     * - Tape / Dori / Patta / Binding => 12.0
+     * - Pocket => 4.0
+     * - Back 2 / Back2 => 1.0
+     * - Everything else (Front, Back, Bazo, Sleeve, Collar, Hood, etc.) => 2.5
+     */
+    function infer_panel_press_divisor(string $partName): float {
+        $n = strtolower(trim($partName));
+        if ($n === '') {
+            return 2.5;
+        }
+        if (strpos($n, 'tape') !== false || strpos($n, 'dori') !== false || strpos($n, 'patta') !== false) {
+            return 12.0;
+        }
+        if (strpos($n, 'pocket') !== false) {
+            return 4.0;
+        }
+        if (preg_match('/\bback\s*2\b/', $n) || strpos($n, 'back2') !== false) {
+            return 1.0;
+        }
+        return 2.5;
+    }
+}
+
+if (!function_exists('calculate_dynamic_panel_press_totals')) {
+    /**
+     * Calculates weighted pieces, dozens, and labour amount for an arbitrary list of panels:
+     *   weighted_pcs = SUM((qty * colors) / divisor)
+     *   dozens       = weighted_pcs / 12
+     *   amount       = round(dozens * ratePerDozen, 2)
+     */
+    function calculate_dynamic_panel_press_totals(int $colors, array $panels, float $ratePerDozen): array {
+        $c = max(0, $colors);
+        $weightedTotal = 0.0;
+        $normalizedPanels = [];
+
+        foreach ($panels as $p) {
+            $name = trim((string)($p['name'] ?? 'Part'));
+            if ($name === '') {
+                $name = 'Part';
+            }
+            $qty = max(0.0, (float)($p['qty'] ?? 0));
+            $div = (float)($p['divisor'] ?? infer_panel_press_divisor($name));
+            if ($div <= 0) {
+                $div = 1.0;
+            }
+            $weighted = ($c > 0 && $qty > 0) ? (($qty * $c) / $div) : 0.0;
+            $weightedTotal += $weighted;
+            $normalizedPanels[] = [
+                'name'     => $name,
+                'qty'      => round($qty, 2),
+                'divisor'  => round($div, 2),
+                'weighted' => round($weighted, 2),
+            ];
+        }
+
+        $dozens = $weightedTotal / 12.0;
+        $amount = round($dozens * $ratePerDozen, 2);
+        $perPcEquiv = ($weightedTotal > 0) ? round($amount / $weightedTotal, 4) : 0.0000;
+
+        return [
+            'colors'       => $c,
+            'panels'       => $normalizedPanels,
+            'weighted_pcs' => round($weightedTotal, 2),
+            'dozens'       => round($dozens, 4),
+            'rate_per_dz'  => round($ratePerDozen, 2),
+            'rate_per_pc'  => $perPcEquiv,
+            'amount'       => $amount,
+        ];
+    }
+}
+
 if (!function_exists('calculate_panel_press_totals')) {
     /**
-     * Exact LALA Panel Press formula:
+     * Exact LALA Panel Press formula (legacy 6-panel signature):
      * Weighted Pcs = (Front + Back + Bazo)*Colors/2.5 + Pocket*Colors/4 + Tape*Colors/12 + Back2*Colors
      * Dozens = Weighted Pcs / 12
      * Amount = Dozens * RatePerDozen (default 72)
@@ -195,23 +269,15 @@ if (!function_exists('calculate_panel_press_totals')) {
         float $back2,
         float $ratePerDozen
     ): array {
-        $c = max(0, $colors);
-        $weightedPcs = (($front + $back + $bazo) * $c / 2.5)
-                     + ($pocket * $c / 4.0)
-                     + ($tape * $c / 12.0)
-                     + ($back2 * $c);
-        $dozens = $weightedPcs / 12.0;
-        $amount = round($dozens * $ratePerDozen, 2);
-        $perPcEquiv = ($weightedPcs > 0) ? round($amount / $weightedPcs, 4) : 0.0000;
-
-        return [
-            'colors'       => $c,
-            'weighted_pcs' => round($weightedPcs, 2),
-            'dozens'       => round($dozens, 4),
-            'rate_per_dz'  => round($ratePerDozen, 2),
-            'rate_per_pc'  => $perPcEquiv,
-            'amount'       => $amount,
+        $panels = [
+            ['name' => 'Front',  'qty' => $front,  'divisor' => 2.5],
+            ['name' => 'Back',   'qty' => $back,   'divisor' => 2.5],
+            ['name' => 'Bazo',   'qty' => $bazo,   'divisor' => 2.5],
+            ['name' => 'Pocket', 'qty' => $pocket, 'divisor' => 4.0],
+            ['name' => 'Tape',   'qty' => $tape,   'divisor' => 12.0],
+            ['name' => 'Back 2', 'qty' => $back2,  'divisor' => 1.0],
         ];
+        return calculate_dynamic_panel_press_totals($colors, $panels, $ratePerDozen);
     }
 }
 
