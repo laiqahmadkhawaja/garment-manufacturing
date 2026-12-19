@@ -64,6 +64,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // Initialize System-Wide Searchable Select Boxes (Lots & Key Entities)
     initSearchableSelects();
 
+    // Initialize System-Wide DataTables (Search, Sort, Pagination)
+    initDataTables();
+
     // Initialize System-Wide Two-Way Synchronization between Payment Method and Accounts
     initPaymentAccountSync();
 
@@ -835,4 +838,372 @@ function bindPaymentAccountPair(methodSelect, accountSelect) {
         const initialMType = getMethodType(methodSelect.value);
         filterAccountDropdown(initialMType, true);
     }
+}
+
+/**
+ * Universal Native DataTable Engine (Zero-dependency, DOM-safe for editable tables & AJAX tables)
+ */
+function initDataTables(container = document) {
+    const tables = container.querySelectorAll('table');
+    tables.forEach(table => setupSingleDataTable(table));
+}
+window.initDataTables = initDataTables;
+
+window.refreshDataTable = function(target) {
+    const table = typeof target === 'string' ? document.querySelector(target) : target;
+    if (!table) return;
+    if (table._dtState && typeof table._dtState.render === 'function') {
+        table._dtState.render();
+    } else {
+        setupSingleDataTable(table);
+    }
+};
+
+function setupSingleDataTable(table) {
+    if (!table || table.dataset.dtInitialized === '1') return;
+
+    // Exclusions: explicit opt-out, print/sheet tables, inside modals (unless opted in)
+    if (table.classList.contains('no-datatable') ||
+        table.classList.contains('sheet-table') ||
+        table.dataset.datatable === 'false') {
+        return;
+    }
+    if (table.closest('.modal') && table.dataset.datatable !== 'true') return;
+    if (table.closest('.print-sheet') && table.dataset.datatable !== 'true') return;
+
+    const thead = table.querySelector('thead');
+    const tbody = table.querySelector('tbody');
+    if (!thead || !tbody) return;
+
+    const headerRows = thead.querySelectorAll('tr');
+    if (!headerRows.length) return;
+    const headerRow = headerRows[headerRows.length - 1];
+    const ths = Array.from(headerRow.querySelectorAll('th'));
+    if (ths.length < 3 && table.dataset.datatable !== 'true') return;
+
+    // Skip complex multi-colspan headers unless explicitly opted in
+    if (table.dataset.datatable !== 'true' && ths.some(th => (parseInt(th.getAttribute('colspan') || '1', 10) > 1))) {
+        return;
+    }
+
+    table.dataset.dtInitialized = '1';
+
+    const hasEditableControls = !!tbody.querySelector('input:not([type="hidden"]), select, textarea') ||
+        table.id === 'opLotTable' || table.id === 'lotOpTable' || table.id === 'generalWorkTable';
+    const defaultLen = table.dataset.dtPageLength || (hasEditableControls ? 'all' : '25');
+
+    const state = {
+        search: '',
+        page: 1,
+        pageLength: defaultLen === 'all' ? 'all' : (parseInt(defaultLen, 10) || 25),
+        sortCol: -1,
+        sortDir: 'asc',
+        internalMutating: false
+    };
+
+    // Build Top Toolbar
+    const toolbar = document.createElement('div');
+    toolbar.className = 'dt-toolbar no-print';
+    toolbar.innerHTML = `
+        <div class="dt-length">
+            <span>Show</span>
+            <select class="form-select form-select-sm dt-len-select" aria-label="Entries per page">
+                <option value="10">10</option>
+                <option value="25">25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="all">All</option>
+            </select>
+            <span>entries</span>
+        </div>
+        <div class="dt-search">
+            <label class="mb-0 text-muted fw-semibold">Search:</label>
+            <input type="search" class="form-control form-control-sm dt-search-input" placeholder="Search table...">
+        </div>
+    `;
+
+    const lenSelect = toolbar.querySelector('.dt-len-select');
+    const searchInput = toolbar.querySelector('.dt-search-input');
+    lenSelect.value = String(state.pageLength);
+
+    // Build Bottom Footer
+    const footer = document.createElement('div');
+    footer.className = 'dt-footer no-print';
+    footer.innerHTML = `
+        <div class="dt-info"></div>
+        <nav aria-label="Table pagination"><ul class="pagination pagination-sm"></ul></nav>
+    `;
+    const infoEl = footer.querySelector('.dt-info');
+    const pagEl = footer.querySelector('.pagination');
+
+    // Insert toolbar & footer around .table-responsive if present, else around table
+    const hostEl = table.closest('.table-responsive') || table;
+    if (hostEl.parentNode) {
+        hostEl.parentNode.insertBefore(toolbar, hostEl);
+        if (hostEl.nextSibling) {
+            hostEl.parentNode.insertBefore(footer, hostEl.nextSibling);
+        } else {
+            hostEl.parentNode.appendChild(footer);
+        }
+    }
+
+    // Helper: extract cell text/value for sorting & searching
+    function getCellValue(td) {
+        if (!td) return '';
+        const dataSort = td.getAttribute('data-sort');
+        if (dataSort !== null) return dataSort.trim();
+
+        const inp = td.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+        if (inp) return String(inp.value || '').trim();
+
+        const sel = td.querySelector('select');
+        if (sel) {
+            const opt = sel.options[sel.selectedIndex];
+            return opt ? opt.text.trim() : String(sel.value || '').trim();
+        }
+        return (td.innerText || td.textContent || '').trim();
+    }
+
+    function getRowSearchText(tr) {
+        let txt = (tr.innerText || tr.textContent || '').toLowerCase();
+        tr.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])').forEach(inp => {
+            if (inp.value) txt += ' ' + String(inp.value).toLowerCase();
+        });
+        tr.querySelectorAll('select').forEach(sel => {
+            const opt = sel.options[sel.selectedIndex];
+            if (opt && opt.text) txt += ' ' + opt.text.toLowerCase();
+        });
+        return txt;
+    }
+
+    function parseSortable(val) {
+        const cleaned = String(val || '')
+            .replace(/Rs\.?/gi, '')
+            .replace(/,/g, '')
+            .replace(/\/pc/gi, '')
+            .replace(/\bpcs?\b/gi, '')
+            .replace(/%/g, '')
+            .trim();
+        if (cleaned !== '' && /^-?\d+(\.\d+)?$/.test(cleaned)) {
+            return { isNum: true, num: parseFloat(cleaned), str: val };
+        }
+        return { isNum: false, num: 0, str: String(val || '') };
+    }
+
+    function getDataRows() {
+        return Array.from(tbody.querySelectorAll(':scope > tr'));
+    }
+
+    function isPlaceholderRow(tr) {
+        const tds = tr.querySelectorAll(':scope > td');
+        return tds.length === 1 && parseInt(tds[0].getAttribute('colspan') || '1', 10) > 1;
+    }
+
+    // Configure sortable headers
+    ths.forEach((th, colIdx) => {
+        const title = (th.innerText || th.textContent || '').trim();
+        const lower = title.toLowerCase();
+        const hasCheckbox = !!th.querySelector('input[type="checkbox"]');
+        if (th.dataset.dtSortable === 'false' || !title || hasCheckbox || lower === 'action' || lower === 'actions') {
+            return;
+        }
+        th.classList.add('dt-sortable');
+        const ind = document.createElement('span');
+        ind.className = 'dt-sort-ind';
+        ind.textContent = '⇅';
+        th.appendChild(ind);
+
+        th.addEventListener('click', function() {
+            if (state.sortCol === colIdx) {
+                state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+            } else {
+                state.sortCol = colIdx;
+                state.sortDir = 'asc';
+            }
+            ths.forEach(h => {
+                h.classList.remove('dt-sort-asc', 'dt-sort-desc');
+                const iEl = h.querySelector('.dt-sort-ind');
+                if (iEl) iEl.textContent = '⇅';
+            });
+            th.classList.add(state.sortDir === 'asc' ? 'dt-sort-asc' : 'dt-sort-desc');
+            ind.textContent = state.sortDir === 'asc' ? '▲' : '▼';
+
+            sortRows();
+            state.page = 1;
+            render();
+        });
+    });
+
+    function sortRows() {
+        if (state.sortCol < 0) return;
+        const rows = getDataRows();
+        if (rows.length <= 1 || (rows.length === 1 && isPlaceholderRow(rows[0]))) return;
+
+        const normalRows = rows.filter(r => !isPlaceholderRow(r));
+        const placeholderRows = rows.filter(r => isPlaceholderRow(r));
+
+        normalRows.sort((a, b) => {
+            const valA = getCellValue(a.children[state.sortCol]);
+            const valB = getCellValue(b.children[state.sortCol]);
+            const pA = parseSortable(valA);
+            const pB = parseSortable(valB);
+
+            let cmp = 0;
+            if (pA.isNum && pB.isNum) {
+                cmp = pA.num - pB.num;
+            } else {
+                cmp = pA.str.localeCompare(pB.str, undefined, { numeric: true, sensitivity: 'base' });
+            }
+            return state.sortDir === 'asc' ? cmp : -cmp;
+        });
+
+        state.internalMutating = true;
+        try {
+            const frag = document.createDocumentFragment();
+            normalRows.forEach(r => frag.appendChild(r));
+            placeholderRows.forEach(r => frag.appendChild(r));
+            tbody.appendChild(frag);
+        } finally {
+            state.internalMutating = false;
+        }
+    }
+
+    function render() {
+        const allRows = getDataRows();
+        const isOnlyPlaceholder = allRows.length === 0 || (allRows.length === 1 && isPlaceholderRow(allRows[0]));
+
+        if (isOnlyPlaceholder) {
+            allRows.forEach(r => r.classList.remove('dt-hidden-search', 'dt-hidden-page'));
+            infoEl.textContent = 'Showing 0 entries';
+            pagEl.innerHTML = '';
+            return;
+        }
+
+        const q = state.search.trim().toLowerCase();
+        const dataRows = allRows.filter(r => !isPlaceholderRow(r));
+        const matchedRows = [];
+
+        dataRows.forEach(r => {
+            if (!q || getRowSearchText(r).includes(q)) {
+                r.classList.remove('dt-hidden-search');
+                matchedRows.push(r);
+            } else {
+                r.classList.add('dt-hidden-search');
+                r.classList.remove('dt-hidden-page');
+            }
+        });
+
+        const totalMatched = matchedRows.length;
+        const totalAll = dataRows.length;
+        const perPage = state.pageLength === 'all' ? (totalMatched || 1) : state.pageLength;
+        const totalPages = Math.max(1, Math.ceil(totalMatched / perPage));
+        if (state.page > totalPages) state.page = totalPages;
+        if (state.page < 1) state.page = 1;
+
+        const startIdx = (state.page - 1) * perPage;
+        const endIdx = state.pageLength === 'all' ? totalMatched : Math.min(startIdx + perPage, totalMatched);
+
+        matchedRows.forEach((r, idx) => {
+            if (state.pageLength === 'all' || (idx >= startIdx && idx < endIdx)) {
+                r.classList.remove('dt-hidden-page');
+            } else {
+                r.classList.add('dt-hidden-page');
+            }
+        });
+
+        if (totalMatched === 0) {
+            infoEl.textContent = `Showing 0 to 0 of 0 entries (filtered from ${totalAll} total entries)`;
+        } else {
+            infoEl.textContent = `Showing ${startIdx + 1} to ${endIdx} of ${totalMatched} entries` +
+                (q ? ` (filtered from ${totalAll} total entries)` : '');
+        }
+
+        renderPagination(totalPages);
+    }
+
+    function renderPagination(totalPages) {
+        pagEl.innerHTML = '';
+        if (totalPages <= 1 || state.pageLength === 'all') return;
+
+        function addPageBtn(label, targetPage, disabled = false, active = false) {
+            const li = document.createElement('li');
+            li.className = 'page-item' + (disabled ? ' disabled' : '') + (active ? ' active' : '');
+            const a = document.createElement('a');
+            a.className = 'page-link';
+            a.href = '#';
+            a.textContent = label;
+            a.addEventListener('click', function(e) {
+                e.preventDefault();
+                if (!disabled && !active) {
+                    state.page = targetPage;
+                    render();
+                }
+            });
+            li.appendChild(a);
+            pagEl.appendChild(li);
+        }
+
+        addPageBtn('Prev', state.page - 1, state.page === 1, false);
+
+        const maxVisible = 5;
+        let startP = Math.max(1, state.page - 2);
+        let endP = Math.min(totalPages, startP + maxVisible - 1);
+        if (endP - startP < maxVisible - 1) {
+            startP = Math.max(1, endP - maxVisible + 1);
+        }
+
+        if (startP > 1) {
+            addPageBtn('1', 1, false, state.page === 1);
+            if (startP > 2) {
+                const dots = document.createElement('li');
+                dots.className = 'page-item disabled';
+                dots.innerHTML = '<span class="page-link">...</span>';
+                pagEl.appendChild(dots);
+            }
+        }
+
+        for (let p = startP; p <= endP; p++) {
+            addPageBtn(String(p), p, false, p === state.page);
+        }
+
+        if (endP < totalPages) {
+            if (endP < totalPages - 1) {
+                const dots = document.createElement('li');
+                dots.className = 'page-item disabled';
+                dots.innerHTML = '<span class="page-link">...</span>';
+                pagEl.appendChild(dots);
+            }
+            addPageBtn(String(totalPages), totalPages, false, state.page === totalPages);
+        }
+
+        addPageBtn('Next', state.page + 1, state.page === totalPages, false);
+    }
+
+    searchInput.addEventListener('input', function() {
+        state.search = this.value;
+        state.page = 1;
+        render();
+    });
+
+    lenSelect.addEventListener('change', function() {
+        state.pageLength = this.value === 'all' ? 'all' : (parseInt(this.value, 10) || 25);
+        state.page = 1;
+        render();
+    });
+
+    // Auto-refresh when tbody is dynamically updated (AJAX / JS rendering)
+    let mutTimer = null;
+    const observer = new MutationObserver(() => {
+        if (state.internalMutating) return;
+        clearTimeout(mutTimer);
+        mutTimer = setTimeout(() => {
+            if (state.sortCol >= 0) sortRows();
+            render();
+        }, 20);
+    });
+    observer.observe(tbody, { childList: true });
+
+    state.render = render;
+    table._dtState = state;
+    render();
 }
