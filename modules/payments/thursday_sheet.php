@@ -217,9 +217,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                     <input type="date" name="date" class="form-control form-control-sm fw-bold" value="<?= clean($sheetDate) ?>" onchange="this.form.submit()" style="width: 150px;">
                 </form>
                 <select id="sheetAccountId" class="form-select form-select-sm fw-semibold" style="width: auto; min-width: 140px;" title="Cash/Bank account to deduct payouts & expenses">
-                    <option value="">-- No Account --</option>
+                    <option value="" data-balance="0">-- No Account --</option>
                     <?php foreach ($accounts as $acc): ?>
-                        <option value="<?= (int)$acc['id'] ?>" <?= (int)$acc['id'] === $defaultAccountId ? 'selected' : '' ?>>
+                        <option value="<?= (int)$acc['id'] ?>" data-name="<?= clean($acc['account_name']) ?>" data-balance="<?= (float)$acc['current_balance'] ?>" <?= (int)$acc['id'] === $defaultAccountId ? 'selected' : '' ?>>
                             <?= clean($acc['account_name']) ?> (Rs. <?= number_format((float)$acc['current_balance'], 0) ?>)
                         </option>
                     <?php endforeach; ?>
@@ -381,10 +381,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <table class="table table-sm table-bordered align-middle mb-0 sheet-table" style="font-size: 0.9rem;">
                             <tbody>
                                 <tr>
-                                    <td class="fw-semibold">Cash Received for Payment</td>
+                                    <td class="fw-semibold">
+                                        Cash Received for Payment
+                                        <div class="small text-muted fw-normal" id="lblCashSourceNote" style="font-size: 0.72rem;"></div>
+                                    </td>
                                     <td style="width: 150px;">
                                         <input type="number" id="cashReceivedInp" class="form-control form-control-sm text-end fw-bold sheet-input"
-                                               min="0" step="100" value="<?= $cashReceived > 0 ? (int)round($cashReceived) : '' ?>" placeholder="0">
+                                               min="0" step="100" value="<?= $cashReceived > 0 ? (int)round($cashReceived) : '' ?>" placeholder="Auto (Account)">
                                     </td>
                                 </tr>
                                 <tr>
@@ -454,11 +457,33 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('totExpAmt').textContent = fmt(totExp);
         document.getElementById('lblExpCount').textContent = document.querySelectorAll('tr.exp-row').length + ' items';
 
-        const cashRec = num(document.getElementById('cashReceivedInp').value);
-        const cashInHand = cashRec - (totPaid + totExp);
+        const accSel = document.getElementById('sheetAccountId');
+        const selOpt = accSel?.options[accSel.selectedIndex];
+        const accBal = selOpt && selOpt.value ? num(selOpt.dataset.balance) : 0;
+        const cashRecRaw = document.getElementById('cashReceivedInp').value.trim();
+        const useManualCash = (cashRecRaw !== '' && num(cashRecRaw) > 0);
+        const cashRec = useManualCash ? num(cashRecRaw) : accBal;
+        // When using selected account balance, backend already deducted paid amounts, so remaining IS account balance
+        const cashInHand = useManualCash ? (cashRec - (totPaid + totExp)) : accBal;
+
+        const srcNote = document.getElementById('lblCashSourceNote');
+        if (srcNote) {
+            srcNote.textContent = useManualCash
+                ? 'Using entered Thursday cash'
+                : (selOpt && selOpt.value ? `Using ${selOpt.dataset.name || 'Account'} live balance` : 'No cash account selected');
+        }
+
         document.getElementById('sumLabourLine').textContent = `${fmt(totPlan)} / ${fmt(totPaid)}`;
         document.getElementById('sumExpLine').textContent = fmt(totExp);
         document.getElementById('sumCashInHand').textContent = fmt(cashInHand);
+
+        function updateAccountBalanceBy(delta) {
+            if (!selOpt || !selOpt.value) return;
+            const nb = num(selOpt.dataset.balance) + delta;
+            selOpt.dataset.balance = String(nb);
+            selOpt.textContent = `${selOpt.dataset.name || 'Account'} (Rs. ${fmt(nb)})`;
+        }
+        window.__updateSheetAccBal = updateAccountBalanceBy;
 
         const actualVal = document.getElementById('cashActualInp').value;
         const statusCell = document.getElementById('sumCashStatus');
@@ -478,6 +503,7 @@ document.addEventListener('DOMContentLoaded', function() {
             recalcAll();
         }
     });
+    document.getElementById('sheetAccountId')?.addEventListener('change', recalcAll);
 
     // Save Cash Received per date
     let cashTimer = null;
@@ -533,6 +559,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 tr.classList.add('table-success', 'bg-opacity-25');
                 this.className = 'btn btn-sm btn-outline-success py-0 px-3 fw-bold btn-pay-worker';
                 this.textContent = 'Pay +';
+                if (accId && window.__updateSheetAccBal) window.__updateSheetAccBal(-amt);
                 recalcAll();
                 showMsg('success', `Paid <strong>Rs. ${fmt(amt)}</strong> to <strong>${wName}</strong> (${data.payment_number || ''}).`);
             } catch (err) {
@@ -580,6 +607,7 @@ document.addEventListener('DOMContentLoaded', function() {
             nameInp.value = '';
             amtInp.value = '';
             nameInp.focus();
+            if (accId && window.__updateSheetAccBal) window.__updateSheetAccBal(-amt);
             recalcAll();
         } catch (err) {
             showMsg('danger', err.message);
@@ -600,10 +628,12 @@ document.addEventListener('DOMContentLoaded', function() {
         const res = await fetch(SELF_URL, { method: 'POST', body: fd });
         const data = await res.json();
         if (data.status === 'success') {
+            const delAmt = num(tr.dataset.amount);
             tr.remove();
             if (!document.querySelector('tr.exp-row')) {
                 document.getElementById('expTbody').innerHTML = `<tr id="expEmptyRow"><td colspan="3" class="text-center text-muted small py-3">No expenses added for this date.</td></tr>`;
             }
+            if (window.__updateSheetAccBal && delAmt > 0) window.__updateSheetAccBal(delAmt);
             recalcAll();
         } else {
             showMsg('danger', data.message || 'Failed to delete expense');
