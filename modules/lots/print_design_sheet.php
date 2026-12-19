@@ -86,6 +86,53 @@ $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDE
 $peStmt->execute([$lot['product_id']]);
 $productElements = filter_lot_included_elements($peStmt->fetchAll(), $lot);
 
+// Helper to clean English display name from "Name (Urdu)"
+$cleanEnName = function(string $raw): string {
+    $en = trim((string)preg_replace('/\([^)]*\)/u', '', $raw));
+    return $en !== '' ? $en : trim($raw);
+};
+
+// Dynamic Operator Copy (Copy #1: Front / Shawl A, B) & Factory Copy (Copy #2: Back, Bazo, Pajama) columns
+$opCopyCols = [];
+$facCopyCols = [];
+if (!empty($productElements)) {
+    foreach ($productElements as $peRow) {
+        $rawName = trim((string)($peRow['element_name'] ?? ''));
+        $enName = $cleanEnName($rawName);
+        $qtyFactor = max(0.0, (float)($peRow['quantity'] ?? 1));
+        if ($qtyFactor <= 0) continue;
+
+        $isSleeves = (bool)preg_match('/(sleeve|bazo|bazu|بازو)/iu', $rawName);
+        $isBack    = (bool)preg_match('/(\bback\b|پچھلا|بیک)/iu', $rawName);
+        $isBottom  = (bool)preg_match('/(pajama|پاجامہ|trouser|pant|shalwar)/iu', $rawName);
+        $isFront   = (bool)preg_match('/(\bfront\b|سامنے|فرنٹ)/iu', $rawName);
+        $isShawl   = (bool)preg_match('/(shawl|شال)/iu', $rawName);
+        $isMinor   = (bool)preg_match('/(moday|armhole|موڈھ|موڈے|neck|gala|collar|گلا|گلہ|pocket|پاکٹ|\bbon\b|belt|بیلٹ)/iu', $rawName);
+
+        if (($isFront || $isShawl) && !$isSleeves && !$isBack && !$isMinor) {
+            $opCopyCols[] = [
+                'label' => $enName . ' Qty',
+                'factor' => $qtyFactor,
+                'is_sleeves' => false,
+            ];
+        } elseif ($isBack || $isSleeves || $isBottom) {
+            $facCopyCols[] = [
+                'label' => $enName . ' Qty',
+                'factor' => $qtyFactor,
+                'is_sleeves' => $isSleeves,
+            ];
+        }
+    }
+}
+
+// Fallbacks if a product has no matching elements
+if (empty($opCopyCols)) {
+    $opCopyCols[] = ['label' => 'Quantity (Pcs)', 'factor' => 1.0, 'is_sleeves' => false];
+}
+if (empty($facCopyCols)) {
+    $facCopyCols[] = ['label' => 'Total Qty', 'factor' => 1.0, 'is_sleeves' => false];
+}
+
 // Anatomy breakdown calculation
 $anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
 $sleevedQty = (int)($anatomyData['with_sleeves'] ?? 0);
@@ -98,12 +145,14 @@ $bandPlateElements = [];
 if (!empty($productElements)) {
     foreach ($productElements as $pe) {
         $name = trim($pe['element_name']);
-        // Exclude main body panels (Front, Back, Pajama/Trouser) & Sleeves from Band Plate / Kharcha slip
+        // Exclude main body panels (Front, Back, Shawl Panel, Pajama/Trouser) & Sleeves from Band Plate / Kharcha slip
         $isFront = (stripos($name, 'front') !== false || stripos($name, 'سامنے') !== false || stripos($name, 'فرنٹ') !== false);
         $isBack = (stripos($name, 'back') !== false || stripos($name, 'پچھلا') !== false || stripos($name, 'بیک') !== false);
         $isSleeves = (stripos($name, 'sleeve') !== false || stripos($name, 'bazo') !== false || stripos($name, 'بازو') !== false);
         $isBottomPanel = (bool)preg_match('/(pajama|پاجامہ|trouser|pant|shalwar)/iu', $name);
-        if ($isFront || $isBack || $isSleeves || $isBottomPanel) {
+        $isShawlPanel = (bool)(preg_match('/(shawl|شال)/iu', $name) && !preg_match('/(dori|ڈوری|border|lace|لیس|pocket|پاکٹ|moday|موڈھ|gala|گلا)/iu', $name))
+            || (bool)preg_match('/\bpanel\b/iu', $name);
+        if ($isFront || $isBack || $isSleeves || $isBottomPanel || $isShawlPanel) {
             continue;
         }
 
@@ -746,14 +795,16 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         </table>
 
         <div class="row g-2 align-items-stretch section-body-row">
-            <!-- Col 1 (Right): Color Table with Piece Breakdown (Clean without duplicate columns) -->
+            <!-- Col 1 (Right): Color Table with Dynamic Operator Copy Elements (Front / Shawl A, B) -->
             <div class="col-5 section-col-flex">
                 <table class="tbl-grid">
                     <thead>
                         <tr>
-                            <th style="width: 28%;">Color Code</th>
-                            <th style="width: 44%;">Color Name</th>
-                            <th style="width: 28%;">Quantity (Pcs)</th>
+                            <th style="width: 22%;">Color Code</th>
+                            <th style="width: <?= count($opCopyCols) > 1 ? '34%' : '48%' ?>;">Color Name</th>
+                            <?php foreach ($opCopyCols as $oc): ?>
+                                <th><?= clean($oc['label']) ?></th>
+                            <?php endforeach; ?>
                         </tr>
                     </thead>
                     <tbody>
@@ -766,17 +817,24 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                                         <span class="fw-bold"><?= clean($cs['color_name']) ?></span>
                                     </div>
                                 </td>
-                                <td class="fw-bold" dir="ltr"><?= (int)$cs['total_qty'] ?></td>
+                                <?php foreach ($opCopyCols as $oc): ?>
+                                    <td class="fw-bold" dir="ltr"><?= (int)round((int)$cs['total_qty'] * $oc['factor']) ?></td>
+                                <?php endforeach; ?>
                             </tr>
                         <?php endforeach; ?>
                         <?php for ($i = count($colorSummary); $i < 4; $i++): ?>
-                            <tr><td>&nbsp;</td><td></td><td></td></tr>
+                            <tr>
+                                <td>&nbsp;</td><td></td>
+                                <?php foreach ($opCopyCols as $oc): ?><td></td><?php endforeach; ?>
+                            </tr>
                         <?php endfor; ?>
                     </tbody>
                     <tfoot>
                         <tr class="table-light fw-bold">
-                            <td colspan="2" class="text-start pe-2">Total Quantity:</td>
-                            <td dir="ltr"><?= (int)$lot['total_pieces'] ?></td>
+                            <td colspan="2" class="text-start pe-2">Total:</td>
+                            <?php foreach ($opCopyCols as $oc): ?>
+                                <td dir="ltr"><?= (int)round((int)$lot['total_pieces'] * $oc['factor']) ?></td>
+                            <?php endforeach; ?>
                         </tr>
                     </tfoot>
                 </table>
@@ -885,15 +943,16 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         </table>
 
         <div class="row g-2 align-items-stretch section-body-row">
-            <!-- Right: Color Breakdown Table (50%) -->
+            <!-- Right: Color Breakdown Table (50%) - Dynamic Factory Elements (Back, Bazo, Pajama) -->
             <div class="col-6 section-col-flex">
                 <table class="tbl-grid">
                     <thead>
                         <tr>
-                            <th style="width: 24%;">Color Code</th>
-                            <th style="width: 40%;">Color Name</th>
-                            <th style="width: 18%;">Panel Qty</th>
-                            <th style="width: 18%;">Sleeves Qty</th>
+                            <th style="width: 20%;">Color Code</th>
+                            <th style="width: <?= count($facCopyCols) >= 3 ? '28%' : (count($facCopyCols) === 2 ? '40%' : '52%') ?>;">Color Name</th>
+                            <?php foreach ($facCopyCols as $fc): ?>
+                                <th><?= clean($fc['label']) ?></th>
+                            <?php endforeach; ?>
                         </tr>
                     </thead>
                     <tbody>
@@ -901,30 +960,41 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                             <tr>
                                 <td class="fw-bold font-monospace" dir="ltr"><?= clean($cs['color_code']) ?></td>
                                 <td class="fw-bold"><?= clean($cs['color_name']) ?></td>
-                                <td class="fw-semibold" dir="ltr"><?= (int)$cs['total_qty'] ?></td>
-                                <td class="fw-semibold" dir="ltr">
-                                    <?php 
-                                    if ($hasAnatomy && $totalLotPieces > 0) {
-                                        $cWithSleeves = round(($sleevedQty / $totalLotPieces) * (int)$cs['total_qty']);
-                                        echo (int)($cWithSleeves * 2);
-                                    } else {
-                                        echo (int)$cs['total_qty'] * 2;
-                                    }
-                                    ?>
-                                </td>
+                                <?php foreach ($facCopyCols as $fc): ?>
+                                    <td class="fw-semibold" dir="ltr">
+                                        <?php
+                                        if ($fc['is_sleeves'] && $hasAnatomy && $totalLotPieces > 0) {
+                                            $cWithSleeves = round(($sleevedQty / $totalLotPieces) * (int)$cs['total_qty']);
+                                            echo (int)round($cWithSleeves * $fc['factor']);
+                                        } else {
+                                            echo (int)round((int)$cs['total_qty'] * $fc['factor']);
+                                        }
+                                        ?>
+                                    </td>
+                                <?php endforeach; ?>
                             </tr>
                         <?php endforeach; ?>
                         <?php for ($i = count($colorSummary); $i < 4; $i++): ?>
-                            <tr><td>&nbsp;</td><td></td><td></td><td></td></tr>
+                            <tr>
+                                <td>&nbsp;</td><td></td>
+                                <?php foreach ($facCopyCols as $fc): ?><td></td><?php endforeach; ?>
+                            </tr>
                         <?php endfor; ?>
                     </tbody>
                     <tfoot>
                         <tr class="table-light fw-bold">
                             <td colspan="2" class="text-start pe-2">Total:</td>
-                            <td dir="ltr"><?= (int)$lot['total_pieces'] ?></td>
-                            <td dir="ltr">
-                                <?= $hasAnatomy ? (int)($sleevedQty * 2) : (int)($lot['total_pieces'] * 2) ?>
-                            </td>
+                            <?php foreach ($facCopyCols as $fc): ?>
+                                <td dir="ltr">
+                                    <?php
+                                    if ($fc['is_sleeves'] && $hasAnatomy) {
+                                        echo (int)round($sleevedQty * $fc['factor']);
+                                    } else {
+                                        echo (int)round((int)$lot['total_pieces'] * $fc['factor']);
+                                    }
+                                    ?>
+                                </td>
+                            <?php endforeach; ?>
                         </tr>
                     </tfoot>
                 </table>

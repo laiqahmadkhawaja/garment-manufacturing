@@ -985,9 +985,18 @@ document.addEventListener('DOMContentLoaded', function() {
         opLotDefaultWorker.innerHTML = buildFilteredWorkerOptions(opId, defaultWId, onlyMatched, '-- Select Worker --');
         updateOpLotSummary(op, opPool, onlyMatched);
 
+        const onlyWorkflowOps = !!document.getElementById('opLotOnlyActiveOps')?.checked;
         const rows = [];
         genState.lots.forEach(l => {
             const lotId = parseInt(l.id, 10);
+            if (onlyWorkflowOps) {
+                const wfIds = (genState.lot_workflow_map && Array.isArray(genState.lot_workflow_map[lotId]))
+                    ? genState.lot_workflow_map[lotId]
+                    : [];
+                if (wfIds.length > 0 && !wfIds.includes(opId)) {
+                    return;
+                }
+            }
             const totalPcs = getGenTargetPcs(l, opId);
             const done = genState.done_map[`${lotId}_${opId}`] || 0;
             const pending = Math.max(0, totalPcs - done);
@@ -998,7 +1007,7 @@ document.addEventListener('DOMContentLoaded', function() {
         });
 
         if (rows.length === 0) {
-            opLotTbody.innerHTML = `<tr><td colspan="11" class="text-center py-4 text-muted">All active lots are completed for this operation. Tick <strong>Show Done</strong> to view completed lots.</td></tr>`;
+            opLotTbody.innerHTML = `<tr><td colspan="11" class="text-center py-4 text-muted">No pending lots include this operation in their workflow. Tick <strong>Show Done</strong> if already completed.</td></tr>`;
             btnSaveOpLot.disabled = true;
             document.getElementById('opLotBatchBadge').textContent = 'Entered: 0 pcs | Rs. 0.00';
             return;
@@ -1103,6 +1112,10 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('opLotBatchBadge').textContent = `Entered: ${pcs} pcs | Rs. ${amt.toFixed(2)}`;
     }
 
+    document.getElementById('opLotOnlyActiveOps')?.addEventListener('change', () => {
+        populateOpLotOpSelect();
+        renderOpLotSheet();
+    });
     opLotOpSelect?.addEventListener('change', renderOpLotSheet);
     document.getElementById('opLotFilterWorkers')?.addEventListener('change', renderOpLotSheet);
     document.getElementById('opLotShowCompleted')?.addEventListener('change', renderOpLotSheet);
@@ -1378,6 +1391,36 @@ document.addEventListener('DOMContentLoaded', function() {
         `).join('');
     }
 
+    function populateOpLotOpSelect(preferredOpId = '') {
+        if (!opLotOpSelect) return;
+        const onlyWorkflowOps = !!document.getElementById('opLotOnlyActiveOps')?.checked;
+        const activeOpSet = new Set();
+        if (onlyWorkflowOps && genState.lot_workflow_map) {
+            (genState.lots || []).forEach(l => {
+                const wfIds = genState.lot_workflow_map[parseInt(l.id, 10)];
+                if (Array.isArray(wfIds)) {
+                    wfIds.forEach(oid => activeOpSet.add(parseInt(oid, 10)));
+                }
+            });
+        }
+        const opsList = (genState.operations || []).filter(op => {
+            if (!onlyWorkflowOps || activeOpSet.size === 0) return true;
+            return activeOpSet.has(parseInt(op.id, 10));
+        });
+
+        const prevOp = preferredOpId || opLotOpSelect.value || (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general' ? String(INITIAL_OP_ID) : '');
+        opLotOpSelect.innerHTML = `<option value="">-- Choose Operation (e.g. Cutting, Safety, Button...) --</option>` +
+            opsList.map(op => {
+                const unitTxt = op.is_dozen ? `Rs.${op.raw_rate}/dz` : `Rs.${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
+                return `<option value="${op.id}">${esc(op.name)} [${esc(op.code)}] — ${unitTxt}</option>`;
+            }).join('');
+        if (prevOp && opsList.some(op => String(op.id) === String(prevOp))) {
+            opLotOpSelect.value = prevOp;
+        } else if (opsList.length > 0) {
+            opLotOpSelect.value = opsList[0].id;
+        }
+    }
+
     async function loadGeneralWork(resetRows = false) {
         try {
             const fLot = document.getElementById('genFilterLot').value;
@@ -1400,17 +1443,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
 
             // Populate By-Operation selector preserving current choice
-            const prevOp = opLotOpSelect.value || (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general' ? String(INITIAL_OP_ID) : '');
-            opLotOpSelect.innerHTML = `<option value="">-- Choose Operation (e.g. Cutting, Safety, Button...) --</option>` +
-                (data.operations || []).map(op => {
-                    const unitTxt = op.is_dozen ? `Rs.${op.raw_rate}/dz` : `Rs.${parseFloat(op.per_piece_rate).toFixed(2)}/pc`;
-                    return `<option value="${op.id}">${esc(op.name)} [${esc(op.code)}] — ${unitTxt}</option>`;
-                }).join('');
-            if (prevOp) {
-                opLotOpSelect.value = prevOp;
-            } else if (data.operations && data.operations.length > 0) {
-                opLotOpSelect.value = data.operations[0].id;
-            }
+            populateOpLotOpSelect();
             renderOpLotSheet();
 
             // If user opened directly from a specific operation (e.g. + Record Work on MallPress), show By Operation

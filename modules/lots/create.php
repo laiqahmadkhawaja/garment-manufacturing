@@ -366,6 +366,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         if ($tId > 0) $templateId = $tId;
                     }
                     if ($templateId <= 0) {
+                        $pTypeStmt = $db->prepare("SELECT product_type, name FROM products WHERE id = ?");
+                        $pTypeStmt->execute([$productId]);
+                        $pRow = $pTypeStmt->fetch();
+                        if ($pRow && !empty($pRow['product_type'])) {
+                            $wtStmt = $db->prepare("SELECT id FROM workflow_templates WHERE is_active = 1 AND LOWER(product_type) = LOWER(?) ORDER BY id ASC LIMIT 1");
+                            $wtStmt->execute([trim($pRow['product_type'])]);
+                            $tId = (int)$wtStmt->fetchColumn();
+                            if ($tId > 0) $templateId = $tId;
+                        }
+                    }
+                    if ($templateId <= 0) {
                         $templateId = 1;
                     }
 

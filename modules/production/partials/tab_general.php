@@ -126,6 +126,10 @@
                     </div>
                     <div class="col-12 col-md-3 d-flex flex-wrap justify-content-md-end align-items-center gap-2">
                         <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="opLotOnlyActiveOps" checked>
+                            <label class="form-check-label fw-semibold text-primary" for="opLotOnlyActiveOps" title="Show only operations & lots assigned in active lot workflows">Only Lot Workflow Ops</label>
+                        </div>
+                        <div class="form-check form-check-inline mb-0 small">
                             <input class="form-check-input" type="checkbox" id="opLotFilterWorkers" checked>
                             <label class="form-check-label fw-semibold" for="opLotFilterWorkers" title="Show only workers assigned to this operation or department">Only Dept Workers</label>
                         </div>
