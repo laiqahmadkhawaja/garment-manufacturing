@@ -365,15 +365,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $tId = (int)$pStmt->fetchColumn();
                         if ($tId > 0) $templateId = $tId;
                     }
-                    if ($templateId <= 0) {
-                        $pTypeStmt = $db->prepare("SELECT product_type, name FROM products WHERE id = ?");
-                        $pTypeStmt->execute([$productId]);
-                        $pRow = $pTypeStmt->fetch();
-                        if ($pRow && !empty($pRow['product_type'])) {
+                    $pRow = null;
+                    $pTypeStmt = $db->prepare("SELECT p.product_type, p.name, p.code, pc.name AS category_name FROM products p LEFT JOIN product_categories pc ON p.category_id = pc.id WHERE p.id = ?");
+                    $pTypeStmt->execute([$productId]);
+                    $pRow = $pTypeStmt->fetch();
+
+                    if ($templateId <= 0 && $pRow) {
+                        if (!empty($pRow['product_type'])) {
                             $wtStmt = $db->prepare("SELECT id FROM workflow_templates WHERE is_active = 1 AND LOWER(product_type) = LOWER(?) ORDER BY id ASC LIMIT 1");
                             $wtStmt->execute([trim($pRow['product_type'])]);
                             $tId = (int)$wtStmt->fetchColumn();
                             if ($tId > 0) $templateId = $tId;
+                        }
+                        if ($templateId <= 0) {
+                            $prodText = strtolower(trim(($pRow['name'] ?? '') . ' ' . ($pRow['code'] ?? '') . ' ' . ($pRow['product_type'] ?? '') . ' ' . ($pRow['category_name'] ?? '')));
+                            $matchKeywords = ['shawl' => 'shawl', 'coati' => 'coati', 'fulzip' => 'fulzip', 'zipper' => 'fulzip', 'cordset' => 'cordset', 'sando' => 'sando'];
+                            foreach ($matchKeywords as $needle => $wtNeedle) {
+                                if (strpos($prodText, $needle) !== false) {
+                                    $wtStmt = $db->prepare("SELECT id FROM workflow_templates WHERE is_active = 1 AND (LOWER(name) LIKE ? OR LOWER(product_type) LIKE ?) ORDER BY id ASC LIMIT 1");
+                                    $wtStmt->execute(['%' . $wtNeedle . '%', '%' . $wtNeedle . '%']);
+                                    $tId = (int)$wtStmt->fetchColumn();
+                                    if ($tId > 0) {
+                                        $templateId = $tId;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     if ($templateId <= 0) {
@@ -402,9 +419,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $insertStep->execute([$lotId, $opId, $op['sequence'], $op['is_mandatory']]);
                         }
                     } else {
+                        // Filter out irrelevant neck/moday steps when product elements explicitly exclude them (e.g. Cut Shawl)
+                        $prodTextForFilter = strtolower(trim(($pRow['name'] ?? '') . ' ' . ($pRow['code'] ?? '') . ' ' . ($pRow['category_name'] ?? '')));
+                        $isShawlProduct = (strpos($prodTextForFilter, 'shawl') !== false);
+                        $hasModayEl = false;
+                        $hasVGalaEl = false;
+                        foreach ($prodElementsActive as $peChk) {
+                            $enChk = (string)($peChk['element_name'] ?? '');
+                            if (preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $enChk)) $hasModayEl = true;
+                            if (preg_match('/(\bv\b|vgents|gala|neck|collar|گلا|گلہ)/iu', $enChk)) $hasVGalaEl = true;
+                        }
+
+                        // Load operation codes/names for smart filtering
+                        $opMetaRows = $db->query("SELECT id, code, name FROM operations")->fetchAll(PDO::FETCH_ASSOC);
+                        $opMetaMap = [];
+                        foreach ($opMetaRows as $om) {
+                            $opMetaMap[(int)$om['id']] = $om;
+                        }
+
                         foreach ($templateSteps as $step) {
                             $opId = (int)$step['operation_id'];
                             if (isset($insertedOps[$opId])) continue;
+
+                            $opMeta = $opMetaMap[$opId] ?? null;
+                            if ($opMeta && !empty($prodElementsActive)) {
+                                $opCodeL = strtolower(trim($opMeta['code'] ?? ''));
+                                $opNameL = strtolower(trim($opMeta['name'] ?? ''));
+                                // Skip VGents on Shawl products without V/Gala elements
+                                if ($isShawlProduct && !$hasVGalaEl && (strpos($opCodeL, 'vgents') !== false || strpos($opNameL, 'vgents') !== false)) {
+                                    continue;
+                                }
+                                // Skip moday if product has no Moday element and no sleeveless anatomy
+                                if (!$hasModayEl && (!$hasAnatomy || $sleevelessQty <= 0) && (strpos($opCodeL, 'moday') !== false || strpos($opNameL, 'moday') !== false)) {
+                                    continue;
+                                }
+                            }
+
                             $insertedOps[$opId] = true;
                             $insertStep->execute([$lotId, $opId, $step['sequence'], $step['is_mandatory']]);
                         }

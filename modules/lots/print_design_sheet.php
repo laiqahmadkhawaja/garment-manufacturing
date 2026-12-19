@@ -129,9 +129,7 @@ if (!empty($productElements)) {
 if (empty($opCopyCols)) {
     $opCopyCols[] = ['label' => 'Quantity (Pcs)', 'factor' => 1.0, 'is_sleeves' => false];
 }
-if (empty($facCopyCols)) {
-    $facCopyCols[] = ['label' => 'Total Qty', 'factor' => 1.0, 'is_sleeves' => false];
-}
+$hasFactoryCopyCols = !empty($facCopyCols);
 
 // Anatomy breakdown calculation
 $anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
@@ -187,7 +185,8 @@ if (!empty($productElements)) {
     }
 }
 
-if (empty($bandPlateElements)) {
+// Only fall back to default Band Plate items if the product has NO elements configured at all (legacy products)
+if (empty($bandPlateElements) && empty($productElements)) {
     $bandPlateElements = [
         ['name' => 'Pocket (پاکٹ)', 'qty' => 0.5, 'is_sleeves' => false, 'is_gala' => false],
         ['name' => 'Gol Gala (گول گلا)', 'qty' => 1.0, 'is_sleeves' => false, 'is_gala' => true],
@@ -945,6 +944,11 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         <div class="row g-2 align-items-stretch section-body-row">
             <!-- Right: Color Breakdown Table (50%) - Dynamic Factory Elements (Back, Bazo, Pajama) -->
             <div class="col-6 section-col-flex">
+                <?php if (!$hasFactoryCopyCols): ?>
+                    <div class="border rounded p-3 text-center text-muted small h-100 d-flex align-items-center justify-content-center bg-light">
+                        No Back / Sleeves / Pajama components for this product (all panels are on Operator Copy).
+                    </div>
+                <?php else: ?>
                 <table class="tbl-grid">
                     <thead>
                         <tr>
@@ -998,6 +1002,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                         </tr>
                     </tfoot>
                 </table>
+                <?php endif; ?>
             </div>
 
             <!-- Left: Side-by-side Palla & Bazo Measurements (50%) with Size Auto Pick -->
@@ -1200,7 +1205,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
     <!-- ======================================================================= -->
     <!-- SECTION 4: BAND PLATE / HAND PRINT EXPENSE -->
     <!-- ======================================================================= -->
-    <?php if (in_array($copyFilter, ['all', 'bandplate'])):
+    <?php if (in_array($copyFilter, ['all', 'bandplate']) && !empty($bandPlateElements)):
         $bpCompact = (count($colorSummary) > 4);
         $colSums = array_fill(0, count($bandPlateElements), 0);
     ?>
