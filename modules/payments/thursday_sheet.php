@@ -104,6 +104,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['sheet_action'])) {
             exit;
         }
 
+        if ($sAction === 'save_draft_plan') {
+            $key = 'thursday_planned_labour_' . $sheetDate;
+            $planJson = $_POST['plan_json'] ?? '{}';
+            $decoded = json_decode($planJson, true);
+            if (!is_array($decoded)) {
+                throw new Exception('Invalid draft payload.');
+            }
+            $cleanPlan = [];
+            foreach ($decoded as $wId => $amt) {
+                $wIdInt = (int)$wId;
+                $amtFloat = max(0, round((float)$amt, 2));
+                if ($wIdInt > 0) {
+                    $cleanPlan[(string)$wIdInt] = $amtFloat;
+                }
+            }
+            $upd = $db->prepare("INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?)
+                                 ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)");
+            $upd->execute([$key, json_encode($cleanPlan)]);
+            echo json_encode(['status' => 'success', 'count' => count($cleanPlan), 'plan' => $cleanPlan]);
+            exit;
+        }
+
         throw new Exception('Unknown action.');
     } catch (Throwable $e) {
         if ($db->inTransaction()) $db->rollBack();
@@ -159,6 +181,14 @@ $cashKey = 'thursday_cash_received_' . $sheetDate;
 $cashStmt = $db->prepare("SELECT setting_value FROM system_settings WHERE setting_key = ?");
 $cashStmt->execute([$cashKey]);
 $cashReceived = (float)($cashStmt->fetchColumn() ?: 0);
+
+// Saved draft planned labour amounts for this date
+$planKey = 'thursday_planned_labour_' . $sheetDate;
+$planStmt = $db->prepare("SELECT setting_value FROM system_settings WHERE setting_key = ?");
+$planStmt->execute([$planKey]);
+$rawPlan = $planStmt->fetchColumn();
+$savedDraftPlan = $rawPlan ? (json_decode((string)$rawPlan, true) ?: []) : [];
+$hasSavedDraft = !empty($savedDraftPlan);
 
 require_once __DIR__ . '/../../includes/header.php';
 require_once __DIR__ . '/../../includes/sidebar.php';
@@ -224,6 +254,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </option>
                     <?php endforeach; ?>
                 </select>
+                <button type="button" id="btnSaveDraftPlan" class="btn btn-primary btn-sm fw-bold shadow-sm">
+                    <i class="bi bi-save2-fill me-1"></i> Save Draft
+                </button>
                 <button type="button" onclick="window.print()" class="btn btn-success btn-sm fw-bold shadow-sm">
                     <i class="bi bi-printer-fill me-1"></i> Print Sheet
                 </button>
@@ -247,7 +280,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             <div class="col-12 col-lg-7 print-col-left">
                 <div class="card-modern shadow-sm sheet-card">
                     <div class="card-modern-header py-2 px-3 bg-light d-flex justify-content-between align-items-center">
-                        <h6 class="fw-bold mb-0 text-dark">Labour Sheet (Date: <?= date('d M Y', strtotime($sheetDate)) ?>)</h6>
+                        <h6 class="fw-bold mb-0 text-dark">
+                            Labour Sheet (Date: <?= date('d M Y', strtotime($sheetDate)) ?>)
+                            <?php if ($hasSavedDraft): ?>
+                                <span class="badge bg-info-subtle text-info-emphasis border ms-1 no-print" id="lblDraftSavedBadge" style="font-size: 0.72rem;">Draft Saved</span>
+                            <?php else: ?>
+                                <span class="badge bg-secondary-subtle text-secondary border ms-1 no-print d-none" id="lblDraftSavedBadge" style="font-size: 0.72rem;">Draft Saved</span>
+                            <?php endif; ?>
+                        </h6>
                         <span class="badge bg-primary-subtle text-primary border" id="lblWorkerCount"><?= count($allWorkers) ?> Workers</span>
                     </div>
                     <div class="card-modern-body p-0">
@@ -272,7 +312,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <?php else: foreach ($gWorkers as $w):
                                             $bal = (float)$w['current_balance'];
                                             $paidToday = (float)$w['paid_today'];
-                                            $defaultPay = $bal > 0 ? round($bal, 2) : 0;
+                                            $wKey = (string)(int)$w['id'];
+                                            if (array_key_exists($wKey, $savedDraftPlan)) {
+                                                $defaultPay = (float)$savedDraftPlan[$wKey];
+                                            } else {
+                                                $defaultPay = $bal > 0 ? round($bal, 2) : 0;
+                                            }
                                         ?>
                                             <tr class="worker-pay-row <?= $paidToday > 0 ? 'table-success bg-opacity-25' : '' ?>"
                                                 data-worker-id="<?= (int)$w['id'] ?>"
@@ -505,6 +550,43 @@ document.addEventListener('DOMContentLoaded', function() {
     });
     document.getElementById('sheetAccountId')?.addEventListener('change', recalcAll);
 
+    // Save Draft Planned Labour Amounts (persisted per date)
+    async function persistDraftPlan(silent = false) {
+        const plan = {};
+        document.querySelectorAll('tr.worker-pay-row').forEach(tr => {
+            const wId = tr.dataset.workerId;
+            const raw = tr.querySelector('.pay-amt-inp')?.value.trim() || '';
+            plan[wId] = raw === '' ? 0 : num(raw);
+        });
+        const fd = new FormData();
+        fd.append('sheet_action', 'save_draft_plan');
+        fd.append('plan_json', JSON.stringify(plan));
+        const res = await fetch(SELF_URL, { method: 'POST', body: fd });
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.message || 'Failed to save draft');
+        const badge = document.getElementById('lblDraftSavedBadge');
+        if (badge) {
+            badge.classList.remove('d-none');
+            badge.className = 'badge bg-info-subtle text-info-emphasis border ms-1 no-print';
+            badge.textContent = 'Draft Saved';
+        }
+        if (!silent) {
+            const totPlanTxt = document.getElementById('totPlannedLabour')?.textContent || '0';
+            showMsg('success', `Draft saved! Planned Total Labour: <strong>Rs. ${totPlanTxt}</strong> (${SHEET_DATE}).`);
+        }
+    }
+
+    document.getElementById('btnSaveDraftPlan')?.addEventListener('click', async function() {
+        this.disabled = true;
+        try {
+            await persistDraftPlan(false);
+        } catch (err) {
+            showMsg('danger', err.message);
+        } finally {
+            this.disabled = false;
+        }
+    });
+
     // Save Cash Received per date
     let cashTimer = null;
     document.getElementById('cashReceivedInp')?.addEventListener('input', function() {
@@ -561,6 +643,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 this.textContent = 'Pay +';
                 if (accId && window.__updateSheetAccBal) window.__updateSheetAccBal(-amt);
                 recalcAll();
+                persistDraftPlan(true).catch(() => {});
                 showMsg('success', `Paid <strong>Rs. ${fmt(amt)}</strong> to <strong>${wName}</strong> (${data.payment_number || ''}).`);
             } catch (err) {
                 showMsg('danger', err.message);

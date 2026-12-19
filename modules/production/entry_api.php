@@ -944,6 +944,16 @@ if ($action === 'get_general_work_init') {
         }
     }
 
+    $lotWorkflowMap = [];
+    $lwsRows = $db->query("SELECT lws.lot_id, lws.operation_id
+                           FROM lot_workflow_steps lws
+                           JOIN operations o ON lws.operation_id = o.id
+                           WHERE o.code NOT IN ('OP-OPERATOR', 'OP-PPRESS')
+                           ORDER BY lws.lot_id ASC, lws.sequence ASC")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($lwsRows as $lw) {
+        $lotWorkflowMap[(int)$lw['lot_id']][] = (int)$lw['operation_id'];
+    }
+
     json_response([
         'status'             => 'success',
         'lots'               => $lots,
@@ -951,6 +961,7 @@ if ($action === 'get_general_work_init') {
         'operations'         => $operations,
         'op_worker_map'      => $opWorkerMap,
         'op_target_map'      => $opTargetMap,
+        'lot_workflow_map'   => $lotWorkflowMap,
         'rate_overrides'     => $ovrMap,
         'done_map'           => $doneMap,
         'recent_entries'     => $recentEntries,

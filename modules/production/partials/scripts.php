@@ -659,35 +659,239 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // =========================================================================
-    // TAB 2: GENERAL WORK (SUB-MODE A: BY OPERATION ALL-LOTS + SUB-MODE B: DARZIDETAIL)
+    // TAB 3: GENERAL WORK (BY LOT ALL-OPS | BY OPERATION ALL-LOTS | MULTI-ROW)
     // =========================================================================
+    const genByLotWrapper = document.getElementById('genByLotWrapper');
     const genByOpWrapper = document.getElementById('genByOpWrapper');
     const genMultiRowWrapper = document.getElementById('genMultiRowWrapper');
+    const btnSubByLot = document.getElementById('btnSubByLot');
     const btnSubByOp = document.getElementById('btnSubByOperation');
     const btnSubMultiRow = document.getElementById('btnSubMultiRow');
+    const lotOpLotSelect = document.getElementById('lotOpLotSelect');
+    const lotOpTbody = document.getElementById('lotOpTbody');
     const opLotOpSelect = document.getElementById('opLotOpSelect');
     const opLotDefaultWorker = document.getElementById('opLotDefaultWorker');
     const opLotTbody = document.getElementById('opLotTbody');
     const genTbody = document.getElementById('generalWorkTbody');
 
     function switchGenSubMode(sub) {
+        genByLotWrapper?.classList.add('d-none');
+        genByOpWrapper?.classList.add('d-none');
+        genMultiRowWrapper?.classList.add('d-none');
+        if (btnSubByLot) btnSubByLot.className = 'btn btn-outline-secondary fw-semibold';
+        if (btnSubByOp) btnSubByOp.className = 'btn btn-outline-secondary fw-semibold';
+        if (btnSubMultiRow) btnSubMultiRow.className = 'btn btn-outline-secondary fw-semibold';
+
         if (sub === 'multi') {
-            genByOpWrapper.classList.add('d-none');
-            genMultiRowWrapper.classList.remove('d-none');
-            btnSubMultiRow.className = 'btn btn-success fw-bold';
-            btnSubByOp.className = 'btn btn-outline-secondary fw-semibold';
+            genMultiRowWrapper?.classList.remove('d-none');
+            if (btnSubMultiRow) btnSubMultiRow.className = 'btn btn-success fw-bold';
             document.getElementById('genSubModeHint').textContent = 'Flexible row-by-row entry across multiple operations & lots';
+        } else if (sub === 'by_op') {
+            genByOpWrapper?.classList.remove('d-none');
+            if (btnSubByOp) btnSubByOp.className = 'btn btn-success fw-bold';
+            document.getElementById('genSubModeHint').textContent = 'Pick an operation (e.g. Safty, Katai, MallPress) to see all active lots together';
         } else {
-            genMultiRowWrapper.classList.add('d-none');
-            genByOpWrapper.classList.remove('d-none');
-            btnSubByOp.className = 'btn btn-success fw-bold';
-            btnSubMultiRow.className = 'btn btn-outline-secondary fw-semibold';
-            document.getElementById('genSubModeHint').textContent = 'Pick an operation (e.g. Cutting) to see all active lots & relevant workers in one sheet';
+            genByLotWrapper?.classList.remove('d-none');
+            if (btnSubByLot) btnSubByLot.className = 'btn btn-success fw-bold';
+            document.getElementById('genSubModeHint').textContent = 'Select a lot to see and enter all its operations together';
         }
     }
 
+    btnSubByLot?.addEventListener('click', () => switchGenSubMode('by_lot'));
     btnSubByOp?.addEventListener('click', () => switchGenSubMode('by_op'));
     btnSubMultiRow?.addEventListener('click', () => switchGenSubMode('multi'));
+
+    function recalcLotOpRow(tr) {
+        const opId = parseInt(tr.dataset.opId, 10) || 0;
+        const target = parseInt(tr.dataset.target, 10) || 0;
+        const done = parseInt(tr.dataset.done, 10) || 0;
+        const rate = Math.max(0, parseFloat(tr.querySelector('.lo-rate').value) || 0);
+        const qty = Math.max(0, parseInt(tr.querySelector('.lo-qty').value, 10) || 0);
+        const amt = calcGenRowAmount(opId, rate, qty);
+        tr.querySelector('.lo-amount').textContent = `Rs. ${amt.toFixed(2)}`;
+        const allowExtra = !!document.getElementById('lotOpAllowExtra')?.checked;
+        const statusCell = tr.querySelector('.lo-status');
+        const after = done + qty;
+        if (qty === 0 && done >= target && target > 0) {
+            statusCell.innerHTML = `<span class="badge bg-success">DONE</span>`;
+        } else if (qty === 0) {
+            statusCell.innerHTML = `<span class="text-muted small">—</span>`;
+        } else if (after === target) {
+            statusCell.innerHTML = `<span class="badge bg-success">CLEAR (${after}/${target})</span>`;
+        } else if (after > target) {
+            statusCell.innerHTML = `<span class="badge ${allowExtra ? 'bg-warning text-dark' : 'bg-danger'}">EXTRA +${after - target}</span>`;
+        } else {
+            statusCell.innerHTML = `<span class="badge bg-warning-subtle text-warning-emphasis border">Pend ${target - after}</span>`;
+        }
+        let totPcs = 0, totAmt = 0;
+        lotOpTbody?.querySelectorAll('tr.lo-row').forEach(r => {
+            const q = Math.max(0, parseInt(r.querySelector('.lo-qty').value, 10) || 0);
+            const rt = Math.max(0, parseFloat(r.querySelector('.lo-rate').value) || 0);
+            const oid = parseInt(r.dataset.opId, 10) || 0;
+            totPcs += q;
+            totAmt += calcGenRowAmount(oid, rt, q);
+        });
+        const badge = document.getElementById('lotOpBatchBadge');
+        if (badge) badge.textContent = `Entered: ${totPcs} pcs | Rs. ${totAmt.toFixed(2)}`;
+    }
+
+    function renderLotOpSheet() {
+        if (!lotOpTbody || !lotOpLotSelect) return;
+        const lotId = parseInt(lotOpLotSelect.value, 10) || 0;
+        const onlyMatched = !!document.getElementById('lotOpFilterWorkers')?.checked;
+        const showCompleted = !!document.getElementById('lotOpShowCompleted')?.checked;
+        const btnSave = document.getElementById('btnSaveLotOpBatch');
+        const summaryEl = document.getElementById('lotOpSummary');
+
+        if (!lotId) {
+            lotOpTbody.innerHTML = `<tr><td colspan="10" class="text-center py-5 text-muted">Select a lot above to load all its operations.</td></tr>`;
+            if (btnSave) btnSave.disabled = true;
+            if (summaryEl) summaryEl.textContent = 'Select a lot to load all its workflow operations.';
+            return;
+        }
+        const lot = (genState.lots || []).find(l => parseInt(l.id, 10) === lotId);
+        if (!lot) return;
+
+        const wfIds = (genState.lot_workflow_map && genState.lot_workflow_map[lotId]) ? genState.lot_workflow_map[lotId] : [];
+        let opsToShow = [];
+        if (wfIds.length > 0) {
+            wfIds.forEach(oid => {
+                const found = (genState.operations || []).find(o => parseInt(o.id, 10) === parseInt(oid, 10));
+                if (found) opsToShow.push(found);
+            });
+        } else {
+            opsToShow = (genState.operations || []).filter(o => o.code !== 'OP-PPRESS');
+        }
+
+        const rows = [];
+        opsToShow.forEach(op => {
+            const opId = parseInt(op.id, 10);
+            const target = getGenTargetPcs(lot, opId);
+            const done = (genState.done_map && genState.done_map[`${lotId}_${opId}`]) || 0;
+            const pending = Math.max(0, target - done);
+            if (!showCompleted && target > 0 && pending === 0) return;
+            rows.push({ op, opId, target, done, pending });
+        });
+
+        if (summaryEl) {
+            summaryEl.innerHTML = `<strong>LOT #${esc(lot.lot_number)}</strong> &bull; ${esc(lot.product_name)} &bull; <strong>${lot.total_pieces} pcs</strong> &bull; <span class="text-primary">${rows.length} operation(s)</span>`;
+        }
+        if (rows.length === 0) {
+            lotOpTbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">All operations for this lot are completed! Tick <strong>Show Done</strong> to view.</td></tr>`;
+            if (btnSave) btnSave.disabled = true;
+            document.getElementById('lotOpBatchBadge').textContent = 'Entered: 0 pcs | Rs. 0.00';
+            return;
+        }
+        if (btnSave) btnSave.disabled = false;
+
+        lotOpTbody.innerHTML = rows.map((item, idx) => {
+            const op = item.op;
+            const isComplete = (item.target > 0 && item.pending === 0);
+            const opPool = getWorkersForOperation(item.opId, onlyMatched);
+            const defW = opPool.length === 1 ? parseInt(opPool[0].id, 10) : 0;
+            const r = getEffectiveOpRate(item.opId, defW);
+            const rStr = r.toFixed(4).replace(/\.?0+$/, '');
+            return `
+            <tr class="lo-row ${isComplete ? 'table-success bg-opacity-25' : ''}"
+                data-op-id="${item.opId}" data-target="${item.target}" data-done="${item.done}" data-pending="${item.pending}">
+                <td class="text-center text-muted fw-bold">${idx + 1}</td>
+                <td>
+                    <div class="fw-bold text-dark">${esc(op.name)}</div>
+                    <div class="small text-muted">${esc(op.dept_name || op.code)}</div>
+                </td>
+                <td class="text-center fw-bold">${item.target}</td>
+                <td class="text-center fw-semibold text-success">${item.done}</td>
+                <td class="text-center">
+                    <span class="badge ${isComplete ? 'bg-success' : 'bg-warning-subtle text-warning-emphasis border'}">${isComplete ? 'DONE' : item.pending}</span>
+                </td>
+                <td>
+                    <select class="form-select form-select-sm lo-worker">${buildFilteredWorkerOptions(item.opId, defW, onlyMatched, '-- Select Worker --')}</select>
+                </td>
+                <td><input type="number" class="form-control form-control-sm text-end fw-semibold lo-rate" min="0" step="0.01" value="${rStr}"></td>
+                <td>
+                    <div class="input-group input-group-sm">
+                        <input type="number" class="form-control form-control-sm text-center fw-bold text-primary lo-qty" min="0" step="1" value="" placeholder="0" onfocus="this.select()">
+                        <button type="button" class="btn btn-outline-secondary px-1 lo-fill" title="Fill pending (${item.pending})"><i class="bi bi-arrow-down-short"></i></button>
+                    </div>
+                </td>
+                <td class="text-end fw-bold text-success lo-amount">Rs. 0.00</td>
+                <td class="text-center lo-status"><span class="badge ${isComplete ? 'bg-success' : 'text-muted small'}">${isComplete ? 'DONE' : '—'}</span></td>
+            </tr>`;
+        }).join('');
+
+        lotOpTbody.querySelectorAll('tr.lo-row').forEach(tr => {
+            const opId = parseInt(tr.dataset.opId, 10) || 0;
+            tr.querySelector('.lo-worker')?.addEventListener('change', function() {
+                const wId = parseInt(this.value, 10) || 0;
+                const r = getEffectiveOpRate(opId, wId);
+                tr.querySelector('.lo-rate').value = r.toFixed(4).replace(/\.?0+$/, '');
+                recalcLotOpRow(tr);
+            });
+            tr.querySelector('.lo-rate')?.addEventListener('input', () => recalcLotOpRow(tr));
+            tr.querySelector('.lo-qty')?.addEventListener('input', () => recalcLotOpRow(tr));
+            tr.querySelector('.lo-fill')?.addEventListener('click', () => {
+                tr.querySelector('.lo-qty').value = tr.dataset.pending || 0;
+                recalcLotOpRow(tr);
+            });
+        });
+        document.getElementById('lotOpBatchBadge').textContent = 'Entered: 0 pcs | Rs. 0.00';
+    }
+
+    lotOpLotSelect?.addEventListener('change', renderLotOpSheet);
+    document.getElementById('lotOpFilterWorkers')?.addEventListener('change', renderLotOpSheet);
+    document.getElementById('lotOpShowCompleted')?.addEventListener('change', renderLotOpSheet);
+    document.getElementById('lotOpAllowExtra')?.addEventListener('change', () => {
+        lotOpTbody?.querySelectorAll('tr.lo-row').forEach(tr => recalcLotOpRow(tr));
+    });
+
+    document.getElementById('btnSaveLotOpBatch')?.addEventListener('click', async function() {
+        const lotId = parseInt(lotOpLotSelect?.value || '0', 10) || 0;
+        const entryDate = document.getElementById('lotOpDate')?.value;
+        if (!lotId) return;
+        const rows = [];
+        let missingWorkerOp = '';
+        lotOpTbody?.querySelectorAll('tr.lo-row').forEach(tr => {
+            const qty = Math.max(0, parseInt(tr.querySelector('.lo-qty').value, 10) || 0);
+            if (qty <= 0) return;
+            const wId = parseInt(tr.querySelector('.lo-worker').value, 10) || 0;
+            if (wId <= 0) {
+                missingWorkerOp = tr.querySelector('.fw-bold.text-dark')?.textContent || 'an operation';
+                return;
+            }
+            rows.push({
+                entry_date: entryDate,
+                lot_id: lotId,
+                sub_lot_label: '',
+                worker_id: wId,
+                operation_id: parseInt(tr.dataset.opId, 10),
+                rate: parseFloat(tr.querySelector('.lo-rate').value) || 0,
+                qty,
+                notes: ''
+            });
+        });
+        if (missingWorkerOp) {
+            showAlert('danger', `Please select a Worker for ${missingWorkerOp}.`);
+            return;
+        }
+        if (rows.length === 0) {
+            showAlert('danger', 'Please enter Qty > 0 for at least one operation.');
+            return;
+        }
+        const btn = this;
+        btn.disabled = true;
+        try {
+            const res = await apiPost('save_general_work_batch', {
+                rows,
+                allow_extra: document.getElementById('lotOpAllowExtra')?.checked ? 1 : 0
+            });
+            showAlert('success', res.message);
+            await loadGeneralWork(false);
+        } catch (err) {
+            showAlert('danger', err.message);
+        } finally {
+            btn.disabled = false;
+        }
+    });
 
     function getWorkersForOperation(opId, onlyMatched = true) {
         const mapped = (opId > 0 && genState.op_worker_map && genState.op_worker_map[opId]) ? genState.op_worker_map[opId] : [];
@@ -1182,6 +1386,19 @@ document.addEventListener('DOMContentLoaded', function() {
             genState = Object.assign({}, data, { loaded: true });
             renderGenHistory(data.recent_entries);
 
+            // Populate By-Lot selector preserving current choice
+            if (lotOpLotSelect) {
+                const prevLot = lotOpLotSelect.value || (INITIAL_LOT_ID > 0 ? String(INITIAL_LOT_ID) : '');
+                lotOpLotSelect.innerHTML = `<option value="">-- Choose Active Lot --</option>` +
+                    (data.lots || []).map(l => `<option value="${l.id}">LOT #${esc(l.lot_number)} — ${esc(l.product_name)} (${l.total_pieces} pcs)</option>`).join('');
+                if (prevLot && (data.lots || []).some(l => String(l.id) === String(prevLot))) {
+                    lotOpLotSelect.value = prevLot;
+                } else if (data.lots && data.lots.length > 0) {
+                    lotOpLotSelect.value = data.lots[0].id;
+                }
+                renderLotOpSheet();
+            }
+
             // Populate By-Operation selector preserving current choice
             const prevOp = opLotOpSelect.value || (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general' ? String(INITIAL_OP_ID) : '');
             opLotOpSelect.innerHTML = `<option value="">-- Choose Operation (e.g. Cutting, Safety, Button...) --</option>` +
@@ -1195,6 +1412,16 @@ document.addEventListener('DOMContentLoaded', function() {
                 opLotOpSelect.value = data.operations[0].id;
             }
             renderOpLotSheet();
+
+            // If user opened directly from a specific operation (e.g. + Record Work on MallPress), show By Operation
+            if (!genState._subInitDone) {
+                genState._subInitDone = true;
+                if (INITIAL_OP_ID > 0 && INITIAL_TAB === 'general') {
+                    switchGenSubMode('by_op');
+                } else {
+                    switchGenSubMode('by_lot');
+                }
+            }
 
             if (resetRows || genTbody.children.length === 0) {
                 genTbody.innerHTML = '';

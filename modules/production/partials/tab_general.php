@@ -4,14 +4,17 @@
         <div class="card-modern-header py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div class="d-flex flex-wrap align-items-center gap-2">
                 <div class="btn-group btn-group-sm" role="group">
-                    <button type="button" class="btn btn-success fw-bold" id="btnSubByOperation">
-                        <i class="bi bi-list-task me-1"></i> By Operation (All Active Lots)
+                    <button type="button" class="btn btn-success fw-bold" id="btnSubByLot">
+                        <i class="bi bi-layers-fill me-1"></i> By Lot (All Operations)
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnSubByOperation">
+                        <i class="bi bi-list-task me-1"></i> By Operation (All Lots)
                     </button>
                     <button type="button" class="btn btn-outline-secondary fw-semibold" id="btnSubMultiRow">
-                        <i class="bi bi-table me-1"></i> Multi-Operation Sheet (DarziDetail)
+                        <i class="bi bi-table me-1"></i> Multi-Operation Sheet
                     </button>
                 </div>
-                <span class="text-muted small d-none d-md-inline" id="genSubModeHint">Pick an operation (e.g. Cutting) to see all active lots &amp; relevant workers in one sheet</span>
+                <span class="text-muted small d-none d-md-inline" id="genSubModeHint">Select a lot to see and enter all its operations together</span>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-2">
                 <div class="d-flex flex-wrap align-items-center gap-2 bg-light border rounded-3 px-2 py-1" title="Choose where the Piece Rate comes from">
@@ -34,8 +37,72 @@
             </div>
         </div>
 
+        <!-- SUB-MODE 0 (DEFAULT): BY LOT — ALL OPERATIONS -->
+        <div id="genByLotWrapper">
+            <div class="card-modern-body p-3 bg-light border-bottom">
+                <div class="row g-2 align-items-end">
+                    <div class="col-6 col-md-2">
+                        <label class="form-label small fw-semibold mb-1">Entry Date *</label>
+                        <input type="date" id="lotOpDate" class="form-control form-control-sm fw-semibold" value="<?= date('Y-m-d') ?>">
+                    </div>
+                    <div class="col-12 col-md-4">
+                        <label class="form-label small fw-semibold mb-1">Select Lot *</label>
+                        <select id="lotOpLotSelect" class="form-select form-select-sm fw-bold text-primary">
+                            <option value="">-- Choose Active Lot --</option>
+                        </select>
+                    </div>
+                    <div class="col-12 col-md-6 d-flex flex-wrap justify-content-md-end align-items-center gap-3">
+                        <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="lotOpFilterWorkers" checked>
+                            <label class="form-check-label fw-semibold" for="lotOpFilterWorkers">Only Dept Workers</label>
+                        </div>
+                        <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="lotOpShowCompleted" checked>
+                            <label class="form-check-label text-muted" for="lotOpShowCompleted">Show Done</label>
+                        </div>
+                        <div class="form-check form-check-inline mb-0 small">
+                            <input class="form-check-input" type="checkbox" id="lotOpAllowExtra">
+                            <label class="form-check-label fw-semibold text-danger" for="lotOpAllowExtra">Allow Extra</label>
+                        </div>
+                    </div>
+                </div>
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2 pt-2 border-top">
+                    <span class="text-muted small" id="lotOpSummary">Select a lot to load all its workflow operations.</span>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge bg-white text-dark border py-2 px-3" id="lotOpBatchBadge">Entered: 0 pcs | Rs. 0.00</span>
+                        <button type="button" class="btn btn-success btn-sm fw-bold px-4 shadow-sm" id="btnSaveLotOpBatch" disabled>
+                            <i class="bi bi-check2-all me-1"></i> Save All Operations
+                        </button>
+                    </div>
+                </div>
+            </div>
+            <div class="card-modern-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-bordered table-hover align-middle mb-0" id="lotOpTable" style="font-size: 0.83rem;">
+                        <thead class="table-light text-center">
+                            <tr>
+                                <th style="width: 40px;">#</th>
+                                <th class="text-start" style="min-width: 175px;">Operation</th>
+                                <th style="width: 80px;">Target</th>
+                                <th style="width: 80px;">Done</th>
+                                <th style="width: 85px;">Pending</th>
+                                <th style="min-width: 190px;">Worker</th>
+                                <th style="min-width: 100px; width: 100px;">Rate / pc</th>
+                                <th style="min-width: 120px; width: 120px;">Today Qty</th>
+                                <th class="text-end" style="width: 110px;">Amount</th>
+                                <th style="min-width: 115px;">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lotOpTbody">
+                            <tr><td colspan="10" class="text-center py-5 text-muted">Select a lot above to load all its operations.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
         <!-- SUB-MODE A: BY OPERATION — ALL ACTIVE LOTS -->
-        <div id="genByOpWrapper">
+        <div id="genByOpWrapper" class="d-none">
             <div class="card-modern-body p-3 bg-light border-bottom">
                 <div class="row g-2 align-items-end">
                     <div class="col-6 col-md-2">

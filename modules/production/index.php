@@ -33,7 +33,7 @@ if ($preselectedMode === 'press' || $preselectedMode === 'lala') {
     if ($opRow) {
         $opCode = strtoupper((string)$opRow['code']);
         $opName = strtolower((string)$opRow['name']);
-        if ($opCode === 'OP-PRESS' || strpos($opName, 'press') !== false) {
+        if ($opCode === 'OP-PPRESS' || $opCode === 'OP-PRESS' || strpos($opName, 'palay') !== false || strpos($opName, 'panel press') !== false) {
             $initialTab = 'press';
         } elseif ($opCode !== 'OP-OPERATOR' && strpos($opName, 'operator') === false && strpos($opName, 'knitt') === false) {
             $initialTab = 'general';
