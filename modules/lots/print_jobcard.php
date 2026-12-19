@@ -82,10 +82,10 @@ if (empty($sizeDisplay)) $sizeDisplay = 'Small / M / L / XL';
 $totalColorsCount = count($colorSummary);
 $pcsPerColor = $totalColorsCount > 0 ? round($lot['total_pieces'] / $totalColorsCount) : $lot['total_pieces'];
 
-// Product anatomy elements (Front, Back, Sleeves, Pocket, Gala)
+// Product anatomy elements (Front, Back, Sleeves, Pocket, Gala — excluding optional parts unchecked on lot)
 $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
 $peStmt->execute([$lot['product_id']]);
-$productElements = $peStmt->fetchAll();
+$productElements = filter_lot_included_elements($peStmt->fetchAll(), $lot);
 if (empty($productElements)) {
     $productElements = [
         ['id' => 1, 'element_name' => 'Front', 'quantity' => 1, 'rate_per_piece' => 28.50],
@@ -97,21 +97,32 @@ if (empty($productElements)) {
 }
 
 // Fetch Stage 1 Operator Element Entries
-$oeStmt = $db->prepare("SELECT oe.*, pe.element_name, pe.quantity AS multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.default_sam_minutes,
+$oeStmt = $db->prepare("SELECT oe.*, COALESCE(pe.element_name, oe.custom_element_name, 'Part') AS element_name,
+                               pe.quantity AS multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla, pe.default_sam_minutes,
                                w1.name AS op1_name, w2.name AS op2_name
                         FROM lot_operator_element_entries oe
-                        JOIN product_elements pe ON oe.element_id = pe.id
+                        LEFT JOIN product_elements pe ON oe.element_id = pe.id
                         LEFT JOIN workers w1 ON oe.operator1_id = w1.id
                         LEFT JOIN workers w2 ON oe.operator2_id = w2.id
                         WHERE oe.lot_id = ?
-                        ORDER BY pe.sort_order ASC, pe.id ASC");
+                        ORDER BY COALESCE(pe.sort_order, 999) ASC, oe.id ASC");
 $oeStmt->execute([$lotId]);
 $operatorEntries = $oeStmt->fetchAll();
 
+$anatomyData = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
+$sleevedQty = isset($anatomyData['with_sleeves']) ? (int)$anatomyData['with_sleeves'] : (isset($anatomyData['sleeved']) ? (int)$anatomyData['sleeved'] : null);
+$sleevelessQty = (int)($anatomyData['sleeveless'] ?? 0);
+$hasAnatomy = !empty($lot['has_anatomy_variants']) && (($sleevedQty ?? 0) > 0 || $sleevelessQty > 0);
+$calcReqJc = calculate_lot_element_requirements($productElements, (int)$lot['total_pieces'], $hasAnatomy, $anatomyData);
+
 // If no entries saved yet, build standard template for preview
 if (empty($operatorEntries)) {
+    $calcReqMap = [];
+    foreach ($calcReqJc['elements'] as $ce) {
+        $calcReqMap[strtolower(trim($ce['element_name']))] = (int)$ce['batch_required'];
+    }
     foreach ($productElements as $se) {
-        $req = (int)round((int)$lot['total_pieces'] * (float)$se['quantity']);
+        $req = $calcReqMap[strtolower(trim($se['element_name']))] ?? (int)round((int)$lot['total_pieces'] * (float)$se['quantity']);
         $operatorEntries[] = [
             'element_id' => $se['id'],
             'element_name' => $se['element_name'],
@@ -122,6 +133,7 @@ if (empty($operatorEntries)) {
             'operator1_pieces' => 0,
             'operator2_pieces' => 0,
             'total_pieces' => 0,
+            'time_minutes' => 0,
             'minutes_spent' => $se['estimated_minutes'] ?? 7,
             'rate_per_piece' => $se['rate_per_piece'] ?? 0,
             'op1_name' => $lot['operator_name'] ?: 'Hashim',
@@ -142,78 +154,80 @@ $op1DisplayName = $lot['operator_name'] ?: 'Hashim (Op 1)';
 $op2DisplayName = $lot['night_operator_name'] ?: 'Adnan / Ali (Op 2)';
 
 $sketchImagePath = (!empty($lot['sketch_image_file']) && file_exists(__DIR__ . '/../../' . $lot['sketch_image_file'])) ? $lot['sketch_image_file'] : null;
-$anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
-$sleevedQty = isset($anatomyData['sleeved']) ? (int)$anatomyData['sleeved'] : null;
 
-// Cutting details
+// Cutting details (Katai / Cut)
 $cutStmt = $db->prepare("SELECT pe.*, w.name AS cutter_name 
                          FROM production_entries pe 
                          JOIN operations o ON pe.operation_id = o.id 
                          JOIN workers w ON pe.worker_id = w.id
-                         WHERE pe.lot_id = ? AND (o.code = 'OP-CUT' OR o.name LIKE '%Cut%')
+                         WHERE pe.lot_id = ? AND (o.code IN ('OP-CUT', 'OP-KATAI') OR o.name LIKE '%Cut%' OR o.name LIKE '%Katai%')
                          ORDER BY pe.entry_date DESC, pe.id DESC LIMIT 1");
 $cutStmt->execute([$lotId]);
 $cuttingEntry = $cutStmt->fetch();
 
 $cuttingMasterName = $cuttingEntry['cutter_name'] ?? 'Ali Raza (Cutting Master)';
 $cuttingDate = !empty($cuttingEntry['entry_date']) ? format_date($cuttingEntry['entry_date']) : date('d/m/Y');
-$cutDoneTotal = (int)$db->query("SELECT COALESCE(SUM(pe.good_qty), 0) FROM production_entries pe JOIN operations o ON pe.operation_id = o.id WHERE pe.lot_id = $lotId AND (o.code = 'OP-CUT' OR o.name LIKE '%Cut%')")->fetchColumn();
+$cutAggStmt = $db->prepare("SELECT COALESCE(SUM(pe.good_qty), 0) AS qty, COALESCE(SUM(pe.labour_amount), 0) AS amt
+                            FROM production_entries pe
+                            JOIN operations o ON pe.operation_id = o.id
+                            WHERE pe.lot_id = ? AND (o.code IN ('OP-CUT', 'OP-KATAI') OR o.name LIKE '%Cut%' OR o.name LIKE '%Katai%')");
+$cutAggStmt->execute([$lotId]);
+$cutAgg = $cutAggStmt->fetch();
+$cutDoneTotal = (int)($cutAgg['qty'] ?? 0);
+$cutLabourTotal = (float)($cutAgg['amt'] ?? 0);
 
-// Fetch Worker Matrix Submissions
+// Panel Press details (LALA Weighted Dozen Formula)
+$pressStmt = $db->prepare("SELECT pe.*, w.name AS worker_name
+                           FROM production_entries pe
+                           JOIN workers w ON pe.worker_id = w.id
+                           WHERE pe.lot_id = ? AND pe.press_details_json IS NOT NULL AND pe.press_details_json != ''
+                           ORDER BY pe.id ASC");
+$pressStmt->execute([$lotId]);
+$panelPressEntries = $pressStmt->fetchAll();
+
+// Fetch Worker Matrix Submissions (General Work & Post-Knitting ops)
 $wMatrixStmt = $db->prepare("SELECT pe.worker_id, w.name AS worker_name, w.code AS worker_code,
-                                    pe.operation_id, o.code AS op_code, o.name AS op_name,
+                                    pe.operation_id, o.code AS op_code, o.name AS op_name, o.sequence AS op_seq,
                                     SUM(pe.good_qty) AS pieces,
+                                    SUM(pe.labour_amount) AS labour_rs,
                                     MAX(pe.entry_date) AS last_date
                              FROM production_entries pe
                              JOIN workers w ON pe.worker_id = w.id
                              JOIN operations o ON pe.operation_id = o.id
                              WHERE pe.lot_id = ?
+                               AND o.code NOT IN ('OP-OPERATOR', 'OP-CUT', 'OP-KATAI', 'OP-PPRESS')
+                               AND (pe.press_details_json IS NULL OR pe.press_details_json = '')
                              GROUP BY pe.worker_id, pe.operation_id
-                             ORDER BY w.name ASC, o.sequence ASC");
+                             ORDER BY o.sequence ASC, pe.id ASC");
 $wMatrixStmt->execute([$lotId]);
 $wRows = $wMatrixStmt->fetchAll();
 
-// Group into worker rows
+// Group into dynamic worker matrix columns & totals
 $workerGrid = [];
+$dynamicOpCols = [];
 foreach ($wRows as $wr) {
-    $wId = $wr['worker_id'];
+    $opId = (int)$wr['operation_id'];
+    if (!isset($dynamicOpCols[$opId])) {
+        $dynamicOpCols[$opId] = $wr['op_name'];
+    }
+    $wId = (int)$wr['worker_id'];
     if (!isset($workerGrid[$wId])) {
         $workerGrid[$wId] = [
             'name' => $wr['worker_name'],
             'code' => $wr['worker_code'],
             'date' => $wr['last_date'],
+            'ops' => [],
             'total' => 0,
-            'gala' => 0,
-            'pocket' => 0,
-            'safety' => 0,
-            'taanke' => 0,
-            'button' => 0,
-            'kaj' => 0,
-            'press' => 0,
-            'packing' => 0
+            'labour_rs' => 0.0,
         ];
     }
     $pcs = (int)$wr['pieces'];
-    $opLower = strtolower($wr['op_name'] . ' ' . $wr['op_code']);
-    
-    if (strpos($opLower, 'gala') !== false || strpos($opLower, 'neck') !== false) {
-        $workerGrid[$wId]['gala'] += $pcs;
-    } elseif (strpos($opLower, 'pocket') !== false) {
-        $workerGrid[$wId]['pocket'] += $pcs;
-    } elseif (strpos($opLower, 'safe') !== false || strpos($opLower, 'overlock') !== false) {
-        $workerGrid[$wId]['safety'] += $pcs;
-    } elseif (strpos($opLower, 'stitch') !== false || strpos($opLower, 'taank') !== false) {
-        $workerGrid[$wId]['taanke'] += $pcs;
-    } elseif (strpos($opLower, 'btn') !== false || strpos($opLower, 'button') !== false) {
-        $workerGrid[$wId]['button'] += $pcs;
-    } elseif (strpos($opLower, 'kaj') !== false) {
-        $workerGrid[$wId]['kaj'] += $pcs;
-    } elseif (strpos($opLower, 'press') !== false || strpos($opLower, 'iron') !== false) {
-        $workerGrid[$wId]['press'] += $pcs;
-    } elseif (strpos($opLower, 'pack') !== false) {
-        $workerGrid[$wId]['packing'] += $pcs;
-    }
+    $workerGrid[$wId]['ops'][$opId] = ($workerGrid[$wId]['ops'][$opId] ?? 0) + $pcs;
     $workerGrid[$wId]['total'] += $pcs;
+    $workerGrid[$wId]['labour_rs'] += (float)$wr['labour_rs'];
+    if (!empty($wr['last_date']) && $wr['last_date'] > $workerGrid[$wId]['date']) {
+        $workerGrid[$wId]['date'] = $wr['last_date'];
+    }
 }
 ?>
 <!DOCTYPE html>
@@ -441,9 +455,9 @@ foreach ($wRows as $wr) {
 <body>
 
 <!-- Top Navigation Bar (Hidden on Print) -->
-<div class="no-print-bar">
+<div class="no-print-bar" dir="ltr">
     <div class="d-flex align-items-center gap-3">
-        <h5 class="mb-0 fw-bold"><i class="bi bi-card-checklist me-2"></i>Job Card Sheet</h5>
+        <h5 class="mb-0 fw-bold d-flex align-items-center gap-2"><i class="bi bi-card-checklist"></i><span>Job Card Sheet</span></h5>
         <span class="badge bg-primary fs-6 font-monospace" dir="ltr">#<?= clean($lot['lot_number']) ?></span>
     </div>
     <div class="d-flex align-items-center gap-2">
@@ -548,15 +562,28 @@ foreach ($wRows as $wr) {
                                     <?php if ($bal > 0): ?><span style="font-size: 9px; display: block;">(<?= $bal ?> Remaining)</span><?php endif; ?>
                                 </td>
                                 <td class="font-monospace" dir="ltr">
-                                    <?= !empty($oe['rate_per_piece']) ? ('Rs.' . number_format($oe['rate_per_piece'], 2)) : clean($oe['minutes_spent']) . 'm' ?>
+                                    <?php
+                                        $tm = (float)($oe['time_minutes'] ?? 0);
+                                        if ($tm > 0) {
+                                            echo rtrim(rtrim(number_format($tm, 2, '.', ''), '0'), '.') . 'm';
+                                        } elseif (!empty($oe['rate_per_piece'])) {
+                                            echo 'Rs.' . number_format($oe['rate_per_piece'], 2);
+                                        } else {
+                                            echo clean($oe['minutes_spent']) . 'm';
+                                        }
+                                    ?>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
                     </tbody>
                 </table>
                 <div class="px-1 mt-1 d-flex justify-content-between align-items-center" style="font-size: 9px; color: #555;">
-                    <span>⚠️ <strong>if pending highlight:</strong> this work is pending —</span>
-                    <span>12 Vest Sleeves | 12 Jacket</span>
+                    <?php if ($hasPending): ?>
+                        <span>⚠️ <strong>Yellow highlight:</strong> Pending pieces</span>
+                    <?php else: ?>
+                        <span class="text-success fw-bold">✓ All Knitting Parts Complete</span>
+                    <?php endif; ?>
+                    <span dir="ltr"><?= $hasAnatomy ? ('With Sleeves: ' . (int)$sleevedQty . ' | Sleeveless: ' . (int)$sleevelessQty) : clean($lot['product_name']) ?></span>
                 </div>
             </div>
 
@@ -638,37 +665,67 @@ foreach ($wRows as $wr) {
                         </tr>
                     </thead>
                     <tbody>
+                        <?php foreach ($calcReqJc['elements'] as $cEl):
+                            $elReq = (int)$cEl['batch_required'];
+                            $perCol = $totalColorsCount > 0 ? round($elReq / $totalColorsCount, 1) : $elReq;
+                            $perColDisp = rtrim(rtrim(number_format((float)$perCol, 1, '.', ''), '0'), '.');
+                        ?>
                         <tr>
-                            <td class="fw-bold">Front</td>
-                            <td dir="ltr" class="font-monospace fw-semibold"><?= $pcsPerColor ?> &times; <?= $totalColorsCount ?> Color = <?= (int)$lot['total_pieces'] ?></td>
+                            <td class="fw-bold"><?= clean($cEl['element_name']) ?></td>
+                            <td dir="ltr" class="font-monospace fw-semibold"><?= $perColDisp ?> &times; <?= $totalColorsCount ?> Color = <?= $elReq ?></td>
                             <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
                         </tr>
-                        <tr>
-                            <td class="fw-bold">Back</td>
-                            <td dir="ltr" class="font-monospace fw-semibold"><?= $pcsPerColor ?> &times; <?= $totalColorsCount ?> Color = <?= (int)$lot['total_pieces'] ?></td>
-                            <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
-                        </tr>
-                        <tr>
-                            <td class="fw-bold">Sleeves</td>
-                            <td dir="ltr" class="font-monospace fw-semibold"><?= $pcsPerColor * 2 ?> &times; <?= $totalColorsCount ?> Color = <?= (int)$lot['total_pieces'] * 2 ?></td>
-                            <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
-                        </tr>
-                        <tr>
-                            <td class="fw-bold">Pocket</td>
-                            <td dir="ltr" class="font-monospace fw-semibold"><?= $pcsPerColor * 2 ?> &times; <?= $totalColorsCount ?> Color = <?= (int)$lot['total_pieces'] * 2 ?></td>
-                            <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
-                        </tr>
-                        <tr>
-                            <td class="fw-bold">Round Gala</td>
-                            <td dir="ltr" class="font-monospace fw-semibold"><?= $pcsPerColor ?> &times; <?= $totalColorsCount ?> Color = <?= (int)$lot['total_pieces'] ?></td>
-                            <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
-                        </tr>
+                        <?php endforeach; ?>
                     </tbody>
                 </table>
             </div>
 
         </div>
     </div>
+
+    <?php if (!empty($panelPressEntries)): ?>
+    <!-- PANEL PRESS (LALA WEIGHTED) BOX -->
+    <div class="section-box p-1">
+        <?php foreach ($panelPressEntries as $ppe):
+            $pd = json_decode($ppe['press_details_json'], true) ?: [];
+            $pParts = $pd['panels'] ?? [];
+            $pColors = (int)($pd['colors'] ?? $totalColorsCount ?: 1);
+            $pRateDz = (float)($pd['rate_per_dz'] ?? 72);
+            $pPerWtRate = $pRateDz / 12.0;
+        ?>
+        <div class="d-flex justify-content-between align-items-center px-1 mb-1">
+            <span class="fw-bold" style="font-size: 11.5px;">Panel Press: <?= clean($ppe['worker_name']) ?></span>
+            <span class="font-monospace small fw-bold" dir="ltr">Rate: Rs.<?= rtrim(rtrim(number_format($pPerWtRate, 2, '.', ''), '0'), '.') ?>/pc (Rs.<?= number_format($pRateDz, 0) ?>/dz) | Total: Rs. <?= number_format((float)$ppe['labour_amount'], 2) ?></span>
+        </div>
+        <table class="tbl-jc" style="font-size: 10px;">
+            <thead>
+                <tr>
+                    <th>Part</th>
+                    <th>Total Panels (<?= $pColors ?> Col)</th>
+                    <th>Divisor (&divide;)</th>
+                    <th>Weighted Pcs</th>
+                    <th>Amount (Rs.)</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($pParts as $pp):
+                    $pTot = (float)$pp['qty'] * $pColors;
+                    $pWt = (float)($pp['weighted'] ?? ($pTot / max(0.1, (float)$pp['divisor'])));
+                    $pAmt = round($pWt * $pPerWtRate, 2);
+                ?>
+                <tr>
+                    <td class="fw-bold"><?= clean($pp['name']) ?></td>
+                    <td class="font-monospace" dir="ltr"><?= rtrim(rtrim(number_format($pTot, 1, '.', ''), '0'), '.') ?></td>
+                    <td class="font-monospace" dir="ltr"><?= $pp['divisor'] ?></td>
+                    <td class="font-monospace fw-bold" dir="ltr"><?= number_format($pWt, 1) ?></td>
+                    <td class="font-monospace fw-bold" dir="ltr"><?= number_format($pAmt, 1) ?></td>
+                </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+        <?php endforeach; ?>
+    </div>
+    <?php endif; ?>
 
     <!-- ======================================================================= -->
     <!-- 2. MIDDLE SECTION: CUTTING MASTER BOX (Ali Raza - Cutting Master)          -->
@@ -680,8 +737,8 @@ foreach ($wRows as $wr) {
                     <th style="width: 22%;">Cutting Master</th>
                     <th style="width: 14%;">Date</th>
                     <th style="width: 14%;">Total Cutting</th>
-                    <th style="width: 16%;">Time (Time per mint)</th>
-                    <th style="width: 34%;">Size Breakdown</th>
+                    <th style="width: 16%;">Labour (Rs.)</th>
+                    <th style="width: 34%;">Style / Size Breakdown</th>
                 </tr>
             </thead>
             <tbody>
@@ -691,14 +748,31 @@ foreach ($wRows as $wr) {
                     <td class="font-monospace fw-bold fs-6 text-primary" dir="ltr">
                         <?= $cutDoneTotal > 0 ? $cutDoneTotal : (int)$lot['total_pieces'] ?> Pcs
                     </td>
-                    <td class="font-monospace" dir="ltr">1 = 50 min</td>
+                    <td class="font-monospace fw-bold" dir="ltr">
+                        <?= $cutLabourTotal > 0 ? ('Rs. ' . number_format($cutLabourTotal, 0)) : '—' ?>
+                    </td>
                     <td>
                         <div class="d-flex justify-content-around font-monospace fw-bold small" dir="ltr">
-                            <span>34/36: <?= round($lot['total_pieces'] * 0.7) ?></span>
-                            <span>|</span>
-                            <span>24/26/28: <?= round($lot['total_pieces'] * 0.3) ?></span>
-                            <span>|</span>
-                            <span class="badge bg-light text-dark border">Short / Long</span>
+                            <?php
+                                $jcSetPieces = get_product_set_pieces((string)($lot['product_type'] ?? ''), (string)($lot['product_name'] ?? ''));
+                            ?>
+                            <?php if ($hasAnatomy): ?>
+                                <span>Gersi (Sleeved): <?= (int)$sleevedQty ?></span>
+                                <span>|</span>
+                                <span>Sando (Sleeveless): <?= $sleevelessQty ?></span>
+                            <?php elseif ($jcSetPieces === 2): ?>
+                                <span>Shirt: <?= (int)$lot['total_pieces'] ?></span>
+                                <span>|</span>
+                                <span>Trouser: <?= (int)$lot['total_pieces'] ?></span>
+                            <?php elseif ($jcSetPieces === 3): ?>
+                                <span>Shirt: <?= (int)$lot['total_pieces'] ?></span>
+                                <span>|</span>
+                                <span>Trouser: <?= (int)$lot['total_pieces'] ?></span>
+                                <span>|</span>
+                                <span>Upper: <?= (int)$lot['total_pieces'] ?></span>
+                            <?php else: ?>
+                                <span><?= clean($sizeDisplay) ?>: <?= (int)$lot['total_pieces'] ?> Pcs</span>
+                            <?php endif; ?>
                         </div>
                     </td>
                 </tr>
@@ -712,10 +786,10 @@ foreach ($wRows as $wr) {
     <div class="section-box p-1" style="flex: 1 1 auto; display: flex; flex-direction: column;">
         <div class="d-flex justify-content-between align-items-center px-1 mb-1">
             <span class="fw-bold" style="font-size: 12.5px;">
-                <i class="bi bi-people-fill me-1"></i> Worker Operation Matrix & Log
+                <i class="bi bi-people-fill me-1"></i> Worker Operation Matrix &amp; Log
             </span>
             <span class="text-muted small">
-                All Tailor, Safety, Button and Packing entries will be recorded in this table.
+                All Tailor, Safety, Tankay, Press and Packing entries for this lot
             </span>
         </div>
 
@@ -723,37 +797,38 @@ foreach ($wRows as $wr) {
             <thead>
                 <tr>
                     <th style="width: 4%;">✓</th>
-                    <th style="width: 10%;">Date</th>
-                    <th style="width: 16%; text-align: start; padding-right: 6px;">Name</th>
-                    <th style="width: 8%;">Gala</th>
-                    <th style="width: 8%;">Pocket</th>
-                    <th style="width: 8%;">Safety</th>
-                    <th style="width: 8%;">Taanke</th>
-                    <th style="width: 8%;">Button</th>
-                    <th style="width: 8%;">Button Hole</th>
-                    <th style="width: 9%;">Pressing</th>
-                    <th style="width: 9%;">Packing</th>
-                    <th style="width: 10%;">Total</th>
+                    <th style="width: 9%;">Date</th>
+                    <th style="width: 17%; text-align: start; padding-right: 6px;">Name</th>
+                    <?php if (!empty($dynamicOpCols)): ?>
+                        <?php foreach ($dynamicOpCols as $dOpName): ?>
+                            <th><?= clean($dOpName) ?></th>
+                        <?php endforeach; ?>
+                        <th style="width: 9%;">Total Pcs</th>
+                        <th style="width: 11%;">Total (Rs.)</th>
+                    <?php else: ?>
+                        <th style="width: 8%;">Gala</th>
+                        <th style="width: 8%;">Pocket</th>
+                        <th style="width: 8%;">Safety</th>
+                        <th style="width: 8%;">Taanke</th>
+                        <th style="width: 8%;">Button</th>
+                        <th style="width: 8%;">Button Hole</th>
+                        <th style="width: 9%;">Pressing</th>
+                        <th style="width: 9%;">Packing</th>
+                        <th style="width: 10%;">Total</th>
+                    <?php endif; ?>
                 </tr>
             </thead>
             <tbody>
-                <!-- 1. Real recorded worker entries from database (if any) -->
-                <?php 
+                <?php
                 $rowCount = 0;
-                $sumGala = 0; $sumPocket = 0; $sumSafety = 0; $sumTaanke = 0;
-                $sumButton = 0; $sumKaj = 0; $sumPress = 0; $sumPacking = 0; $sumGrandTotal = 0;
+                $colTotals = array_fill_keys(array_keys($dynamicOpCols), 0);
+                $sumGrandTotal = 0;
+                $sumGrandRs = 0.0;
 
-                foreach ($workerGrid as $wg): 
+                foreach ($workerGrid as $wg):
                     $rowCount++;
-                    $sumGala += $wg['gala'];
-                    $sumPocket += $wg['pocket'];
-                    $sumSafety += $wg['safety'];
-                    $sumTaanke += $wg['taanke'];
-                    $sumButton += $wg['button'];
-                    $sumKaj += $wg['kaj'];
-                    $sumPress += $wg['press'];
-                    $sumPacking += $wg['packing'];
                     $sumGrandTotal += $wg['total'];
+                    $sumGrandRs += $wg['labour_rs'];
                 ?>
                     <tr>
                         <td><input type="checkbox" checked style="transform: scale(0.85);"></td>
@@ -762,79 +837,55 @@ foreach ($wRows as $wr) {
                             <?= clean($wg['name']) ?>
                             <span class="text-muted font-monospace" style="font-size: 9px;">(<?= clean($wg['code']) ?>)</span>
                         </td>
-                        <td class="font-monospace <?= $wg['gala'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['gala'] > 0 ? $wg['gala'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['pocket'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['pocket'] > 0 ? $wg['pocket'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['safety'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['safety'] > 0 ? $wg['safety'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['taanke'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['taanke'] > 0 ? $wg['taanke'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['button'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['button'] > 0 ? $wg['button'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['kaj'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['kaj'] > 0 ? $wg['kaj'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['press'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['press'] > 0 ? $wg['press'] : '' ?>
-                        </td>
-                        <td class="font-monospace <?= $wg['packing'] > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
-                            <?= $wg['packing'] > 0 ? $wg['packing'] : '' ?>
-                        </td>
-                        <td class="font-monospace fw-bold fs-6 text-primary" dir="ltr"><?= $wg['total'] ?></td>
+                        <?php foreach ($dynamicOpCols as $opIdKey => $dOpName):
+                            $val = (int)($wg['ops'][$opIdKey] ?? 0);
+                            $colTotals[$opIdKey] += $val;
+                        ?>
+                            <td class="font-monospace <?= $val > 0 ? 'fw-bold bg-success-subtle' : 'cell-shaded' ?>" dir="ltr">
+                                <?= $val > 0 ? $val : '' ?>
+                            </td>
+                        <?php endforeach; ?>
+                        <td class="font-monospace fw-bold text-primary" dir="ltr"><?= $wg['total'] ?></td>
+                        <td class="font-monospace fw-bold text-success" dir="ltr">Rs. <?= number_format($wg['labour_rs'], 0) ?></td>
                     </tr>
                 <?php endforeach; ?>
 
-                <!-- 2. Standard Ruled Blank Rows for Factory Pen Writing (matching physical Excel card) -->
-                <?php 
-                $standardWorkerSlots = [
-                    ['name' => 'Arif', 'shade_gala' => false, 'shade_pocket' => false],
-                    ['name' => 'Asad', 'shade_gala' => false, 'shade_pocket' => false],
-                    ['name' => 'Bilal', 'shade_safety' => false],
-                    ['name' => 'Latif', 'shade_taanke' => false, 'shade_button' => false],
-                    ['name' => 'Press Man', 'shade_press' => false],
-                    ['name' => 'Packing Worker', 'shade_packing' => false],
-                ];
-
-                $blankRowsNeeded = max(4, 9 - $rowCount);
-                for ($i = 0; $i < $blankRowsNeeded; $i++): 
-                    $sample = $standardWorkerSlots[$i % count($standardWorkerSlots)];
+                <?php if ($rowCount === 0):
+                    $standardWorkerSlots = ['Arif', 'Asad', 'Bilal', 'Latif', 'Press Man', 'Packing Worker'];
+                    for ($i = 0; $i < 8; $i++):
+                        $wSample = $standardWorkerSlots[$i] ?? '';
                 ?>
                     <tr>
                         <td><input type="checkbox" style="transform: scale(0.85);"></td>
                         <td></td>
-                        <td class="text-start ps-2 text-muted fw-semibold" style="color: #64748b !important;">
-                            <?= ($rowCount == 0) ? $sample['name'] : '' ?>
-                        </td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_gala'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_pocket'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_safety'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_taanke'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_button'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_press'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td class="<?= ($rowCount == 0 && isset($sample['shade_packing'])) ? '' : 'cell-shaded' ?>"></td>
-                        <td></td>
+                        <td class="text-start ps-2 text-muted fw-semibold"><?= $wSample ?></td>
+                        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
                     </tr>
-                <?php endfor; ?>
+                <?php endfor; else:
+                    $blankRowsNeeded = max(1, 6 - $rowCount);
+                    for ($i = 0; $i < $blankRowsNeeded; $i++):
+                ?>
+                    <tr>
+                        <td><input type="checkbox" style="transform: scale(0.85);"></td>
+                        <td></td><td></td>
+                        <?php foreach ($dynamicOpCols as $_): ?><td></td><?php endforeach; ?>
+                        <td></td><td></td>
+                    </tr>
+                <?php endfor; endif; ?>
             </tbody>
             <tfoot>
                 <tr class="table-light fw-bold" style="background: #f1f3f5 !important;">
                     <td colspan="3" class="text-start pe-3">Total Progress:</td>
-                    <td class="font-monospace" dir="ltr"><?= $sumGala > 0 ? $sumGala : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumPocket > 0 ? $sumPocket : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumSafety > 0 ? $sumSafety : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumTaanke > 0 ? $sumTaanke : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumButton > 0 ? $sumButton : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumKaj > 0 ? $sumKaj : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumPress > 0 ? $sumPress : '' ?></td>
-                    <td class="font-monospace" dir="ltr"><?= $sumPacking > 0 ? $sumPacking : '' ?></td>
-                    <td class="font-monospace fs-6 text-primary" dir="ltr"><?= $sumGrandTotal > 0 ? $sumGrandTotal : (int)$lot['total_pieces'] ?></td>
+                    <?php if (!empty($dynamicOpCols)): ?>
+                        <?php foreach ($dynamicOpCols as $opIdKey => $_): ?>
+                            <td class="font-monospace" dir="ltr"><?= $colTotals[$opIdKey] > 0 ? $colTotals[$opIdKey] : '' ?></td>
+                        <?php endforeach; ?>
+                        <td class="font-monospace fs-6 text-primary" dir="ltr"><?= $sumGrandTotal ?></td>
+                        <td class="font-monospace fs-6 text-success" dir="ltr">Rs. <?= number_format($sumGrandRs, 0) ?></td>
+                    <?php else: ?>
+                        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+                        <td class="font-monospace fs-6 text-primary" dir="ltr"><?= (int)$lot['total_pieces'] ?></td>
+                    <?php endif; ?>
                 </tr>
             </tfoot>
         </table>

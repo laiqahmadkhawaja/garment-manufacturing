@@ -221,23 +221,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $singleSizeId = null;
             }
 
+            // Optional elements filter (if user unchecked optional components like Pocket)
+            $includedElementIds = array_map('intval', (array)($_POST['included_elements'] ?? []));
+            $hasElementSelection = !empty($_POST['elements_configured']);
+            $excludedElementIds = [];
+            $prodElementsAll = $productElementsMap[$productId] ?? [];
+            $prodElementsActive = $prodElementsAll;
+            if ($hasElementSelection && !empty($prodElementsAll)) {
+                $prodElementsActive = [];
+                foreach ($prodElementsAll as $peItem) {
+                    $peIdInt = (int)($peItem['id'] ?? 0);
+                    if ($peIdInt > 0 && !in_array($peIdInt, $includedElementIds, true)) {
+                        $excludedElementIds[] = $peIdInt;
+                    } else {
+                        $prodElementsActive[] = $peItem;
+                    }
+                }
+            }
+
             if ($totalPieces <= 0 || empty($validVariants)) {
                 $error = 'Please enter valid planned quantities for at least one color.';
             } elseif ($hasAnatomyVariants && ($sleevedQty + $sleevelessQty) !== $totalPieces) {
                 $error = "Style Anatomy breakdown sum (" . ($sleevedQty + $sleevelessQty) . " pcs) must match Total Planned Pieces ($totalPieces pcs).";
             } else {
                 // Compute calculated element requirements for permanent lot tracking
-                if ($hasAnatomyVariants) {
-                    $prodElements = $productElementsMap[$productId] ?? [];
+                if ($hasAnatomyVariants || !empty($excludedElementIds)) {
+                    $effSleeved = $hasAnatomyVariants ? $sleevedQty : $totalPieces;
+                    $effSleeveless = $hasAnatomyVariants ? $sleevelessQty : 0;
                     $calcReq = calculate_lot_element_requirements(
-                        $prodElements,
+                        $prodElementsActive,
                         $totalPieces,
-                        true,
-                        ['with_sleeves' => $sleevedQty, 'sleeveless' => $sleevelessQty]
+                        (bool)$hasAnatomyVariants,
+                        ['with_sleeves' => $effSleeved, 'sleeveless' => $effSleeveless]
                     );
                     $anatomyBreakdown = json_encode([
-                        'with_sleeves' => $sleevedQty,
-                        'sleeveless' => $sleevelessQty,
+                        'with_sleeves' => $effSleeved,
+                        'sleeveless' => $effSleeveless,
+                        'excluded_elements' => $excludedElementIds,
                         'notes' => trim($_POST['anatomy_notes'] ?? ''),
                         'elements' => $calcReq['elements'],
                         'total_cut_pieces' => $calcReq['total_cut_pieces']
@@ -331,19 +351,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $vStmt->execute([$lotId, $var['color_id'], $cCode, $var['size_id'], $var['quantity']]);
                     }
 
-                    // Assign Workflow Snapshot
-                    $templateId = 1;
+                    // Assign Workflow Snapshot (Design override > Product default > Standard template 1)
+                    $templateId = 0;
                     if ($designId) {
                         $dStmt = $db->prepare("SELECT workflow_template_id FROM designs WHERE id = ?");
                         $dStmt->execute([$designId]);
-                        $tId = $dStmt->fetchColumn();
-                        if ($tId) $templateId = $tId;
+                        $tId = (int)$dStmt->fetchColumn();
+                        if ($tId > 0) $templateId = $tId;
                     }
-                    if (!$templateId) {
+                    if ($templateId <= 0) {
                         $pStmt = $db->prepare("SELECT default_workflow_template_id FROM products WHERE id = ?");
                         $pStmt->execute([$productId]);
-                        $tId = $pStmt->fetchColumn();
-                        if ($tId) $templateId = $tId;
+                        $tId = (int)$pStmt->fetchColumn();
+                        if ($tId > 0) $templateId = $tId;
+                    }
+                    if ($templateId <= 0) {
+                        $templateId = 1;
                     }
 
                     // Get template steps
@@ -651,34 +674,36 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             </div>
                                         </div>
                                     </div>
+                                </div>
 
-                                    <!-- Real-time Automatic Cutting Elements Calculation -->
-                                    <div id="cuttingPartsLivePreview" class="mt-3 pt-3 border-top">
-                                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
-                                            <div class="fw-bold small text-dark d-flex align-items-center gap-1">
-                                                <i class="bi bi-scissors text-primary"></i>
-                                                <span>Automatic Cutting Components Allocation (Automatic Cutting Components Allocation)</span>
-                                            </div>
-                                            <span class="badge bg-primary-subtle text-primary border border-primary-subtle" id="lblTotalCutPcsBadge">
-                                                Total Parts to Cut: 0 pcs
-                                            </span>
+                                <!-- Real-time Automatic Cutting Elements & Optional Components Toggle -->
+                                <div id="cuttingPartsLivePreview" class="mt-3 pt-3 border-top">
+                                    <input type="hidden" name="elements_configured" value="1">
+                                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                                        <div class="fw-bold small text-dark d-flex align-items-center gap-1">
+                                            <i class="bi bi-scissors text-primary"></i>
+                                            <span>Cutting Components &amp; Optional Parts (Uncheck optional parts e.g. Pocket)</span>
                                         </div>
-                                        <div class="table-responsive">
-                                            <table class="table table-sm table-bordered align-middle mb-0 bg-white" style="font-size: 0.82rem;">
-                                                <thead class="table-light">
-                                                    <tr>
-                                                        <th>Component / Component</th>
-                                                        <th class="text-center" style="width: 100px;">Qty / Pc</th>
-                                                        <th class="text-center" style="width: 130px;">Target Pcs</th>
-                                                        <th class="text-center" style="width: 160px;">Batch Cut Qty</th>
-                                                        <th>Formula (Formula)</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody id="tblCuttingPartsBody">
-                                                    <tr><td colspan="5" class="text-center text-muted py-2">Select a product and enter pieces to calculate cutting allocation automatically.</td></tr>
-                                                </tbody>
-                                            </table>
-                                        </div>
+                                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle" id="lblTotalCutPcsBadge">
+                                            Total Parts to Cut: 0 pcs
+                                        </span>
+                                    </div>
+                                    <div class="table-responsive">
+                                        <table class="table table-sm table-bordered align-middle mb-0 bg-white" style="font-size: 0.82rem;">
+                                            <thead class="table-light">
+                                                <tr>
+                                                    <th class="text-center" style="width: 55px;">Use</th>
+                                                    <th>Component</th>
+                                                    <th class="text-center" style="width: 90px;">Qty / Pc</th>
+                                                    <th class="text-center" style="width: 115px;">Target Pcs</th>
+                                                    <th class="text-center" style="width: 135px;">Batch Cut Qty</th>
+                                                    <th>Formula</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="tblCuttingPartsBody">
+                                                <tr><td colspan="6" class="text-center text-muted py-2">Select a product and enter pieces to calculate cutting allocation automatically.</td></tr>
+                                            </tbody>
+                                        </table>
                                     </div>
                                 </div>
                             </div>
@@ -1158,8 +1183,15 @@ document.addEventListener('DOMContentLoaded', function() {
         return text ? String(text).replace(/[&<>"']/g, m => map[m]) : '';
     }
 
+    let lastPreviewProdId = 0;
+    const excludedElementIdsSet = new Set();
+
     function updateCuttingPartsPreview() {
         const prodId = parseInt(productSelect.value, 10) || 0;
+        if (prodId !== lastPreviewProdId) {
+            excludedElementIdsSet.clear();
+            lastPreviewProdId = prodId;
+        }
         const total = parseInt(document.getElementById('lotGrandTotal').textContent, 10) || 0;
         const hasAnatomy = hasAnatomySwitch.checked;
         const s1 = parseInt(withSleevesInput.value, 10) || 0;
@@ -1170,7 +1202,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const elements = productElementsData[prodId] || [];
         if (elements.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="5" class="text-center text-muted py-2">No pattern components configured for this product.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted py-2">No pattern components configured for this product.</td></tr>`;
             if (badge) badge.textContent = `Total Parts to Cut: 0 pcs`;
             return;
         }
@@ -1179,32 +1211,67 @@ document.addEventListener('DOMContentLoaded', function() {
         let html = '';
 
         elements.forEach(el => {
-            const isSleeve = /(sleeve|بازو|bazu|aasteen|آستین)/i.test(el.name);
+            const elId = parseInt(el.id || '0', 10);
+            const isIncluded = !excludedElementIdsSet.has(elId);
+            const isSleeve = /(sleeve|بازو|bazo|bazu|aasteen|آستین)/i.test(el.name);
+            const isModay = /(moday|armhole|موڈھ|موڈے)/i.test(el.name);
+            const isNeck = /(neck|gala|collar|گلا|گلہ|\bv\b)/i.test(el.name);
+            const isCombinedNeckModay = isModay && isNeck;
             let target = total;
+            let batchCut = el.quantity * target;
             let basis = `For all ${total} pieces (${el.quantity} × ${total})`;
+            let highlightClass = 'text-dark';
 
-            if (hasAnatomy && isSleeve) {
+            if (!isIncluded) {
+                target = 0;
+                batchCut = 0;
+                basis = `<span class="badge bg-secondary-subtle text-secondary border">Excluded (Optional)</span>`;
+                highlightClass = 'text-muted';
+            } else if (hasAnatomy && isSleeve) {
                 target = s1;
+                batchCut = el.quantity * s1;
+                highlightClass = 'text-primary';
                 basis = `<span class="badge bg-primary-subtle text-primary border border-primary">${s1} sleeved pieces (${el.quantity} × ${s1})</span>`;
+            } else if (hasAnatomy && isCombinedNeckModay) {
+                target = total;
+                batchCut = total + (2 * s2);
+                highlightClass = 'text-info-emphasis';
+                basis = `<span class="badge bg-info-subtle text-info-emphasis border border-info">Neck (${total} × 1) + Moday (${s2} sleeveless × 2) = ${batchCut}</span>`;
+            } else if (hasAnatomy && isModay) {
+                target = s2;
+                batchCut = el.quantity * s2;
+                highlightClass = 'text-warning-emphasis';
+                basis = `<span class="badge bg-warning-subtle text-warning-emphasis border border-warning">${s2} sleeveless pieces (${el.quantity} × ${s2}; ${s1} sleeved excluded)</span>`;
             }
 
-            const batchCut = el.quantity * target;
+            batchCut = Math.round(batchCut);
             totalCutPcs += batchCut;
 
             html += `
-                <tr>
-                    <td class="fw-bold text-dark">
+                <tr class="${isIncluded ? '' : 'table-light text-muted opacity-75'}">
+                    <td class="text-center">
+                        <input type="checkbox" class="form-check-input lot-el-include-chk" name="included_elements[]" value="${elId}" ${isIncluded ? 'checked' : ''} data-el-id="${elId}" title="Include or exclude this component for this lot">
+                    </td>
+                    <td class="fw-bold ${isIncluded ? 'text-dark' : 'text-muted text-decoration-line-through'}">
                         <i class="bi bi-scissors text-primary me-1"></i> ${escapeHtml(el.name)}
                     </td>
                     <td class="text-center fw-semibold text-muted">${el.quantity} pcs</td>
-                    <td class="text-center fw-bold ${hasAnatomy && isSleeve ? 'text-primary' : 'text-dark'}">${target} pcs</td>
-                    <td class="text-center fw-bold text-success fs-6">${batchCut.toLocaleString()} pcs</td>
+                    <td class="text-center fw-bold ${highlightClass}">${target} pcs</td>
+                    <td class="text-center fw-bold ${isIncluded ? 'text-success fs-6' : 'text-muted'}">${batchCut.toLocaleString()} pcs</td>
                     <td class="small text-muted">${basis}</td>
                 </tr>
             `;
         });
 
         tbody.innerHTML = html;
+        tbody.querySelectorAll('.lot-el-include-chk').forEach(chk => {
+            chk.addEventListener('change', function() {
+                const id = parseInt(this.dataset.elId || '0', 10);
+                if (this.checked) excludedElementIdsSet.delete(id);
+                else excludedElementIdsSet.add(id);
+                updateCuttingPartsPreview();
+            });
+        });
         if (badge) {
             badge.textContent = `Total Parts to Cut: ${totalCutPcs.toLocaleString()} pcs`;
         }

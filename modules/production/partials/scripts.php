@@ -309,13 +309,13 @@ document.addEventListener('DOMContentLoaded', function() {
                                     <thead class="table-light text-center">
                                         <tr>
                                             <th class="text-start" style="min-width: 140px;">Part / Element</th>
-                                            <th style="width: 85px;">Target</th>
-                                            <th style="width: 110px;">Done / Pend</th>
-                                            <th style="width: 90px;">Time (m)</th>
+                                            <th style="min-width: 100px; width: 100px;">Target</th>
+                                            <th style="min-width: 115px; width: 115px;">Done / Pend</th>
+                                            <th style="min-width: 100px; width: 100px;">Time (m)</th>
                                             <th style="min-width: 155px;" class="bg-warning bg-opacity-10">☀️ Sh1 Operator</th>
-                                            <th style="width: 105px;" class="bg-warning bg-opacity-10">☀️ Sh1 Qty</th>
+                                            <th style="min-width: 115px; width: 115px;" class="bg-warning bg-opacity-10">☀️ Sh1 Qty</th>
                                             <th style="min-width: 155px;" class="bg-primary bg-opacity-10">🌙 Sh2 Operator</th>
-                                            <th style="width: 90px;" class="bg-primary bg-opacity-10">🌙 Sh2 Qty</th>
+                                            <th style="min-width: 100px; width: 100px;" class="bg-primary bg-opacity-10">🌙 Sh2 Qty</th>
                                             <th class="text-end" style="min-width: 145px;">Rate &amp; Labour</th>
                                         </tr>
                                     </thead>
@@ -751,6 +751,15 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('opLotRateSummary').innerHTML = `<strong>${esc(op.name)}</strong> &bull; ${srcBadge} &bull; <span class="text-primary">${wCountTxt}</span>`;
     }
 
+    function getGenTargetPcs(lot, opId) {
+        if (!lot) return 0;
+        const key = `${lot.id}_${opId}`;
+        if (genState.op_target_map && genState.op_target_map[key] !== undefined) {
+            return parseInt(genState.op_target_map[key], 10) || 0;
+        }
+        return parseInt(lot.total_pieces, 10) || 0;
+    }
+
     // --- SUB-MODE A: BY OPERATION (ALL ACTIVE LOTS) ---
     function renderOpLotSheet() {
         const opId = parseInt(opLotOpSelect.value, 10) || 0;
@@ -775,7 +784,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const rows = [];
         genState.lots.forEach(l => {
             const lotId = parseInt(l.id, 10);
-            const totalPcs = parseInt(l.total_pieces, 10) || 0;
+            const totalPcs = getGenTargetPcs(l, opId);
             const done = genState.done_map[`${lotId}_${opId}`] || 0;
             const pending = Math.max(0, totalPcs - done);
             if (!showCompleted && totalPcs > 0 && pending === 0) {
@@ -1041,7 +1050,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const statusCell = tr.querySelector('.g-status');
         if (lotId > 0 && opId > 0) {
             const lot = genState.lots.find(l => parseInt(l.id, 10) === lotId);
-            const lotTot = lot ? parseInt(lot.total_pieces, 10) : 0;
+            const lotTot = getGenTargetPcs(lot, opId);
             const prevDone = genState.done_map[`${lotId}_${opId}`] || 0;
             const afterTotal = prevDone + qty;
             if (lotTot > 0) {
@@ -1195,6 +1204,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 addGenRow(firstPrefill);
                 addGenRow({});
                 addGenRow({});
+                updateGenBatchTotal();
             } else {
                 genTbody.querySelectorAll('tr.gen-row').forEach(tr => {
                     const curOp = tr.querySelector('.g-op').value;
@@ -1321,24 +1331,47 @@ document.addEventListener('DOMContentLoaded', function() {
         if (!n) return 2.5;
         if (n.includes('tape') || n.includes('dori') || n.includes('patta')) return 12;
         if (n.includes('pocket')) return 4;
-        if (/\bback\s*2\b/.test(n) || n.includes('back2')) return 1;
+        if (/\bback\s*2\b/.test(n) || n.includes('back2') || n.includes('shawl') || n.includes('شال')) return 1;
         return 2.5;
     }
 
     function makePressPartRowHtml(part) {
         const name = String(part.name || '');
         const qty = parseFloat(part.qty || 0);
-        const div = parseFloat(part.divisor || inferPressDivisor(name)) || 2.5;
+        const fullQty = (part.full_qty !== undefined && part.full_qty !== null) ? parseFloat(part.full_qty) : qty;
+        const lotTotal = parseFloat(part.lot_total_qty || 0);
+        const pressedQty = parseFloat(part.already_pressed_qty || 0);
+        const pendingQty = parseFloat(part.pending_qty ?? lotTotal);
+        const hasDiv = (part.divisor !== undefined && part.divisor !== null && part.divisor !== '');
+        const div = hasDiv ? Math.max(0, parseFloat(part.divisor) || 0) : inferPressDivisor(name);
+        const colors = Math.max(1, parseInt(document.getElementById('pressColors')?.value, 10) || 1);
+        const totalPcs = Math.round(qty * colors * 100) / 100;
+
+        let infoBadge = '';
+        if (lotTotal > 0) {
+            if (pressedQty > 0 && pendingQty <= 0) {
+                infoBadge = `<div class="text-success fw-semibold" style="font-size:0.68rem;">✓ Pressed ${pressedQty}/${lotTotal}</div>`;
+            } else if (pressedQty > 0) {
+                infoBadge = `<div class="text-warning-emphasis fw-semibold" style="font-size:0.68rem;">Lot: ${lotTotal} · Pressed: ${pressedQty} · Pend: ${pendingQty}</div>`;
+            } else {
+                infoBadge = `<div class="text-muted" style="font-size:0.68rem;">Lot Total: ${lotTotal} pcs</div>`;
+            }
+        }
+
         return `
-        <tr class="press-part-row">
+        <tr class="press-part-row" data-full-qty="${fullQty}">
             <td>
                 <input type="text" class="form-control form-control-sm fw-semibold press-part-name" value="${esc(name)}" placeholder="Part name...">
+                ${infoBadge}
             </td>
             <td>
                 <input type="number" class="form-control form-control-sm text-center fw-bold press-part-qty" min="0" step="any" value="${qty}">
             </td>
             <td>
-                <input type="number" class="form-control form-control-sm text-center press-part-div" min="0.1" step="0.1" value="${div}">
+                <input type="number" class="form-control form-control-sm text-center fw-bold text-info-emphasis press-part-total" min="0" step="any" value="${totalPcs}" title="Total pieces across all colors (Qty × Colors)">
+            </td>
+            <td>
+                <input type="number" class="form-control form-control-sm text-center press-part-div" min="0" step="any" value="${div}" title="2.5, 2, 1, 4, 12 or 0 (Skip)">
             </td>
             <td class="text-end fw-semibold text-primary press-row-weighted">0.00</td>
             <td class="text-center">
@@ -1382,17 +1415,21 @@ document.addEventListener('DOMContentLoaded', function() {
         document.querySelectorAll('#pressPanelsTbody tr.press-part-row').forEach(tr => {
             const name = tr.querySelector('.press-part-name')?.value.trim() || 'Part';
             const qty = Math.max(0, parseFloat(tr.querySelector('.press-part-qty')?.value) || 0);
-            let div = parseFloat(tr.querySelector('.press-part-div')?.value) || 1;
-            if (div <= 0) div = 1;
+            const totInp = tr.querySelector('.press-part-total');
+            if (totInp && document.activeElement !== totInp) {
+                totInp.value = Math.round(qty * c * 100) / 100;
+            }
+            const rawDiv = tr.querySelector('.press-part-div')?.value;
+            const div = (rawDiv !== undefined && rawDiv !== '') ? Math.max(0, parseFloat(rawDiv) || 0) : 1;
 
-            const w = (c > 0 && qty > 0) ? ((qty * c) / div) : 0;
+            const w = (c > 0 && qty > 0 && div > 0) ? ((qty * c) / div) : 0;
             weightedTotal += w;
             const wCell = tr.querySelector('.press-row-weighted');
             if (wCell) wCell.textContent = w.toFixed(2);
 
             if (qty > 0) {
                 const divFmt = Number.isInteger(div) ? String(div) : String(parseFloat(div.toFixed(2)));
-                activeRows.push({ name, qty, div: divFmt, weighted: w });
+                activeRows.push({ name, qty, div: divFmt, isZeroDiv: (div === 0), weighted: w });
             }
         });
 
@@ -1403,7 +1440,7 @@ document.addEventListener('DOMContentLoaded', function() {
             } else {
                 brkTbody.innerHTML = activeRows.map(r => `
                     <tr>
-                        <td class="text-muted">${esc(r.name)} (${r.qty} × ${c} ÷ ${r.div})</td>
+                        <td class="text-muted">${esc(r.name)} (${r.isZeroDiv ? `${r.qty} × ${c} · Div 0 = Skip` : `${r.qty} × ${c} ÷ ${r.div}`})</td>
                         <td class="text-end fw-bold">${r.weighted.toFixed(2)}</td>
                     </tr>`).join('');
             }
@@ -1443,7 +1480,12 @@ document.addEventListener('DOMContentLoaded', function() {
     pressPanelsTbodyEl?.addEventListener('input', function(e) {
         const tr = e.target.closest('tr.press-part-row');
         if (!tr) return;
-        if (e.target.classList.contains('press-part-div')) {
+        if (e.target.classList.contains('press-part-total')) {
+            const c = Math.max(1, parseInt(document.getElementById('pressColors')?.value, 10) || 1);
+            const tot = Math.max(0, parseFloat(e.target.value) || 0);
+            const qtyInp = tr.querySelector('.press-part-qty');
+            if (qtyInp) qtyInp.value = Math.round((tot / c) * 10000) / 10000;
+        } else if (e.target.classList.contains('press-part-div')) {
             e.target.dataset.manualDiv = '1';
         } else if (e.target.classList.contains('press-part-name')) {
             const divInp = tr.querySelector('.press-part-div');
@@ -1487,6 +1529,17 @@ document.addEventListener('DOMContentLoaded', function() {
         pressPanelsTbodyEl.insertAdjacentHTML('beforeend', makePressPartRowHtml({ name: '', qty: 0, divisor: 2.5 }));
         const lastRow = pressPanelsTbodyEl.querySelector('tr.press-part-row:last-child .press-part-name');
         lastRow?.focus();
+        recalcPressPreview();
+    });
+
+    document.getElementById('btnFillFullLotPress')?.addEventListener('click', function() {
+        document.querySelectorAll('#pressPanelsTbody tr.press-part-row').forEach(tr => {
+            const fullQty = parseFloat(tr.dataset.fullQty || '0');
+            const qtyInp = tr.querySelector('.press-part-qty');
+            if (qtyInp && fullQty > 0) {
+                qtyInp.value = fullQty;
+            }
+        });
         recalcPressPreview();
     });
 
@@ -1557,7 +1610,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
             if (pressPanelsTbodyEl) {
                 const hasRows = !!pressPanelsTbodyEl.querySelector('tr.press-part-row');
-                if (lSel && lSel.value && ((refreshParts && !hasEnteredPressQty()) || !hasRows)) {
+                if (lSel && lSel.value && (!hasEnteredPressQty() || !hasRows)) {
                     await loadLotPressParts(lSel.value);
                 } else if (!hasRows) {
                     renderPressPanelRows(STANDARD_PRESS_PARTS, 'standard', 'Standard LALA');
@@ -1600,7 +1653,8 @@ document.addEventListener('DOMContentLoaded', function() {
         document.querySelectorAll('#pressPanelsTbody tr.press-part-row').forEach(tr => {
             const name = tr.querySelector('.press-part-name')?.value.trim() || 'Part';
             const qty = Math.max(0, parseFloat(tr.querySelector('.press-part-qty')?.value) || 0);
-            const divisor = parseFloat(tr.querySelector('.press-part-div')?.value) || 2.5;
+            const rawDiv = tr.querySelector('.press-part-div')?.value;
+            const divisor = (rawDiv !== undefined && rawDiv !== '') ? Math.max(0, parseFloat(rawDiv) || 0) : 2.5;
             panels.push({ name, qty, divisor });
         });
 

@@ -78,14 +78,15 @@ foreach ($variants as $v) {
 }
 
 // Fetch Stage 1 Operator Element Entries
-$oeStmt = $db->prepare("SELECT oe.*, pe.element_name, pe.quantity AS multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla,
+$oeStmt = $db->prepare("SELECT oe.*, COALESCE(pe.element_name, oe.custom_element_name, 'Part') AS element_name,
+                               pe.quantity AS multiplier, pe.pieces_per_palla, pe.pallas_per_garment, pe.rate_per_palla,
                                w1.name AS op1_name, w2.name AS op2_name
                         FROM lot_operator_element_entries oe
-                        JOIN product_elements pe ON oe.element_id = pe.id
+                        LEFT JOIN product_elements pe ON oe.element_id = pe.id
                         LEFT JOIN workers w1 ON oe.operator1_id = w1.id
                         LEFT JOIN workers w2 ON oe.operator2_id = w2.id
                         WHERE oe.lot_id = ?
-                        ORDER BY pe.sort_order ASC, pe.id ASC");
+                        ORDER BY COALESCE(pe.sort_order, 999) ASC, oe.id ASC");
 $oeStmt->execute([$lotId]);
 $operatorEntries = $oeStmt->fetchAll();
 
@@ -93,7 +94,7 @@ $operatorEntries = $oeStmt->fetchAll();
 if (empty($operatorEntries)) {
     $peStmt = $db->prepare("SELECT id, element_name, quantity AS multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC");
     $peStmt->execute([$lot['product_id']]);
-    $stdElements = $peStmt->fetchAll();
+    $stdElements = filter_lot_included_elements($peStmt->fetchAll(), $lot);
     if (empty($stdElements)) {
         $stdElements = [
             ['id' => 1, 'element_name' => 'Front (Panel)', 'multiplier' => 1, 'pieces_per_palla' => 1, 'pallas_per_garment' => 1, 'rate_per_palla' => 20],
@@ -103,8 +104,16 @@ if (empty($operatorEntries)) {
             ['id' => 5, 'element_name' => 'Gol Gala', 'multiplier' => 1, 'pieces_per_palla' => 1, 'pallas_per_garment' => 1, 'rate_per_palla' => 10],
         ];
     }
+    $anatomyDataJc = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
+    $hasAnatomyJc = !empty($lot['has_anatomy_variants']) && !empty($anatomyDataJc);
+    $calcSrcJc = array_map(fn($se) => ['id' => $se['id'], 'element_name' => $se['element_name'], 'quantity' => $se['multiplier']], $stdElements);
+    $calcResJc = calculate_lot_element_requirements($calcSrcJc, (int)$lot['total_pieces'], $hasAnatomyJc, $anatomyDataJc);
+    $calcReqMapJc = [];
+    foreach ($calcResJc['elements'] as $ce) {
+        $calcReqMapJc[strtolower(trim($ce['element_name']))] = (int)$ce['batch_required'];
+    }
     foreach ($stdElements as $se) {
-        $req = (int)round((int)$lot['total_pieces'] * (float)$se['multiplier']);
+        $req = $calcReqMapJc[strtolower(trim($se['element_name']))] ?? (int)round((int)$lot['total_pieces'] * (float)$se['multiplier']);
         $operatorEntries[] = [
             'element_id' => $se['id'],
             'element_name' => $se['element_name'],
@@ -148,7 +157,7 @@ if (empty($workflowSteps)) {
 
 // Fetch Worker Submissions Matrix for this lot
 $peMatrixStmt = $db->prepare("SELECT pe.worker_id, w.name AS worker_name, w.code AS worker_code,
-                                     pe.operation_id, o.name AS op_name,
+                                     pe.operation_id, o.name AS op_name, o.code AS op_code,
                                      SUM(pe.good_qty) AS pieces,
                                      SUM(pe.labour_amount) AS labour_rs,
                                      SUM(pe.total_minutes) AS minutes,
@@ -158,17 +167,21 @@ $peMatrixStmt = $db->prepare("SELECT pe.worker_id, w.name AS worker_name, w.code
                               JOIN operations o ON pe.operation_id = o.id
                               WHERE pe.lot_id = ?
                               GROUP BY pe.worker_id, pe.operation_id
-                              ORDER BY w.name ASC, o.sequence ASC");
+                              ORDER BY o.sequence ASC, w.name ASC");
 $peMatrixStmt->execute([$lotId]);
 $workerMatrixEntries = $peMatrixStmt->fetchAll();
 
-// Group by worker
+// Group by worker and include all recorded operations dynamically
 $workerGrid = [];
 $activeOpsInLot = [];
 foreach ($workflowSteps as $ws) {
     $activeOpsInLot[$ws['operation_id']] = $ws['op_name'];
 }
 foreach ($workerMatrixEntries as $wme) {
+    $opIdInt = (int)$wme['operation_id'];
+    if (!isset($activeOpsInLot[$opIdInt])) {
+        $activeOpsInLot[$opIdInt] = $wme['op_name'];
+    }
     $wId = $wme['worker_id'];
     if (!isset($workerGrid[$wId])) {
         $workerGrid[$wId] = [
@@ -181,7 +194,7 @@ foreach ($workerMatrixEntries as $wme) {
             'last_date' => $wme['last_date']
         ];
     }
-    $workerGrid[$wId]['operations'][$wme['operation_id']] = (int)$wme['pieces'];
+    $workerGrid[$wId]['operations'][$opIdInt] = (int)$wme['pieces'];
     $workerGrid[$wId]['total_pieces'] += (int)$wme['pieces'];
     $workerGrid[$wId]['total_rs'] += (float)$wme['labour_rs'];
     $workerGrid[$wId]['total_mins'] += (float)$wme['minutes'];
@@ -190,18 +203,38 @@ foreach ($workerMatrixEntries as $wme) {
     }
 }
 
-// Find cutting operation stats
+// Find cutting operation stats (Katai / Cut)
 $cuttingDone = 0;
 $cuttingDate = 'Pending';
-foreach ($workflowSteps as $ws) {
-    if (stripos($ws['op_name'], 'cut') !== false) {
-        $cuttingDone = (int)$ws['total_done'];
-        $cDateStmt = $db->prepare("SELECT MAX(entry_date) FROM production_entries WHERE lot_id = ? AND operation_id = ?");
-        $cDateStmt->execute([$lotId, $ws['operation_id']]);
-        $cuttingDate = $cDateStmt->fetchColumn() ?: 'In Progress';
-        break;
+$cuttingMaster = 'Pending';
+$cutRowStmt = $db->prepare("SELECT pe.entry_date, pe.good_qty, pe.labour_amount, w.name AS worker_name
+                            FROM production_entries pe
+                            JOIN operations o ON pe.operation_id = o.id
+                            JOIN workers w ON pe.worker_id = w.id
+                            WHERE pe.lot_id = ? AND (o.code IN ('OP-CUT', 'OP-KATAI') OR o.name LIKE '%Cut%' OR o.name LIKE '%Katai%')
+                            ORDER BY pe.id DESC");
+$cutRowStmt->execute([$lotId]);
+$cutRows = $cutRowStmt->fetchAll();
+if (!empty($cutRows)) {
+    $cuttingMaster = $cutRows[0]['worker_name'];
+    $cuttingDate = format_date($cutRows[0]['entry_date']);
+    foreach ($cutRows as $cr) {
+        $cuttingDone += (int)$cr['good_qty'];
     }
 }
+
+// Fetch Panel Press breakdown entries (LALA Weighted Formula)
+$pressStmt = $db->prepare("SELECT pe.*, w.name AS worker_name
+                           FROM production_entries pe
+                           JOIN workers w ON pe.worker_id = w.id
+                           WHERE pe.lot_id = ? AND pe.press_details_json IS NOT NULL AND pe.press_details_json != ''
+                           ORDER BY pe.id ASC");
+$pressStmt->execute([$lotId]);
+$panelPressEntries = $pressStmt->fetchAll();
+
+$anatomyDataView = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
+$sleevedView = (int)($anatomyDataView['with_sleeves'] ?? $anatomyDataView['sleeved'] ?? 0);
+$sleevelessView = (int)($anatomyDataView['sleeveless'] ?? 0);
 
 require_once __DIR__ . '/../../includes/header.php';
 require_once __DIR__ . '/../../includes/sidebar.php';
@@ -274,7 +307,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <?= $cuttingDone ?> / <?= (int)$lot['total_pieces'] ?> pcs
                         </div>
                         <div class="small text-muted">
-                            Master: <strong>Ali Raza</strong> | Date: <?= clean($cuttingDate) ?>
+                            Master: <strong><?= clean($cuttingMaster) ?></strong> | Date: <?= clean($cuttingDate) ?>
+                            <?php if (!empty($lot['has_anatomy_variants'])): ?>
+                                <div class="mt-1">
+                                    <span class="badge bg-primary-subtle text-primary border">Gersi: <?= $sleevedView ?></span>
+                                    <span class="badge bg-warning-subtle text-warning-emphasis border">Sando: <?= $sleevelessView ?></span>
+                                </div>
+                            <?php endif; ?>
                         </div>
                     </div>
                     <div class="col-12 col-md-3">
@@ -334,23 +373,21 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <tr class="<?= $pending > 0 ? 'table-warning' : '' ?>">
                                             <td class="text-start fw-bold text-dark">
                                                 <?= clean($oe['element_name']) ?>
-                                                <?php 
-                                                    $ppp = (float)($oe['pieces_per_palla'] ?? 1);
-                                                    $ppg = (float)($oe['pallas_per_garment'] ?? 1);
-                                                    $rpp = (float)($oe['rate_per_palla'] ?? 0);
-                                                ?>
-                                                <?php if ($ppp != 1): ?>
-                                                    <span class="badge bg-light text-muted border small ms-1" style="font-size: 0.72rem;">1 Palla = <?= $ppp ?> pcs</span>
+                                                <?php if ((float)($oe['time_minutes'] ?? 0) > 0): ?>
+                                                    <span class="badge bg-info-subtle text-info-emphasis border ms-1" style="font-size: 0.72rem;"><?= rtrim(rtrim(number_format((float)$oe['time_minutes'], 2, '.', ''), '0'), '.') ?>m</span>
                                                 <?php endif; ?>
                                             </td>
                                             <td class="fw-bold text-muted">
                                                 <?= $req ?>
-                                                <?php if ($ppp > 1): ?>
-                                                    <div class="small text-muted" style="font-size: 0.70rem;"><?= round($req / $ppp, 1) ?> Pallas</div>
-                                                <?php endif; ?>
                                             </td>
-                                            <td class="fw-semibold"><?= (int)$oe['operator1_pieces'] ?></td>
-                                            <td class="fw-semibold"><?= (int)$oe['operator2_pieces'] ?></td>
+                                            <td class="fw-semibold">
+                                                <?= (int)$oe['operator1_pieces'] ?>
+                                                <?php if (!empty($oe['op1_name'])): ?><div class="text-muted" style="font-size: 0.70rem;"><?= clean($oe['op1_name']) ?></div><?php endif; ?>
+                                            </td>
+                                            <td class="fw-semibold">
+                                                <?= (int)$oe['operator2_pieces'] ?>
+                                                <?php if (!empty($oe['op2_name'])): ?><div class="text-muted" style="font-size: 0.70rem;"><?= clean($oe['op2_name']) ?></div><?php endif; ?>
+                                            </td>
                                             <td class="fw-bold text-primary"><?= $done ?></td>
                                             <td class="fw-bold text-success"><?= $cutPcs ?></td>
                                             <td class="fw-bold <?= $cutPending > 0 ? 'text-danger' : 'text-success' ?>">
@@ -456,6 +493,66 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                     </div>
                 </div>
             </div>
+
+            <!-- PANEL PRESS (LALA WEIGHTED DOZEN) BREAKDOWN IF PRESENT -->
+            <?php if (!empty($panelPressEntries)): ?>
+            <div class="col-12">
+                <div class="card-modern shadow-sm border-info-subtle">
+                    <div class="card-modern-header py-2 px-3 bg-info bg-opacity-10 d-flex justify-content-between align-items-center">
+                        <h6 class="fw-bold mb-0 text-dark">
+                            <i class="bi bi-iron text-info me-1"></i> Panel Press Breakdown (Weighted Dozen Formula)
+                        </h6>
+                        <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lotId ?>&tab=press" class="btn btn-xs btn-outline-info py-0 px-2 fw-semibold">+ Panel Press Entry</a>
+                    </div>
+                    <div class="card-modern-body p-0">
+                        <div class="table-responsive">
+                            <table class="table table-sm table-bordered align-middle mb-0 text-center" style="font-size: 0.84rem;">
+                                <thead class="table-light">
+                                    <tr>
+                                        <th class="text-start">Worker</th>
+                                        <th>Date</th>
+                                        <th>Part Breakdown</th>
+                                        <th>Weighted Pcs</th>
+                                        <th>Dozens</th>
+                                        <th>Rate / Dozen</th>
+                                        <th class="table-success">Labour Amount (Rs.)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach ($panelPressEntries as $ppe):
+                                        $pd = json_decode($ppe['press_details_json'], true) ?: [];
+                                        $pParts = $pd['panels'] ?? [];
+                                        $pColors = (int)($pd['colors'] ?? $lot['total_colors'] ?? 1);
+                                        $pRateDz = (float)($pd['rate_per_dz'] ?? 72);
+                                        $pPerWtRate = $pRateDz / 12.0;
+                                    ?>
+                                    <tr>
+                                        <td class="text-start fw-bold"><?= clean($ppe['worker_name']) ?></td>
+                                        <td class="small text-muted"><?= format_date($ppe['entry_date']) ?></td>
+                                        <td class="text-start">
+                                            <?php foreach ($pParts as $pp):
+                                                $pTotal = (float)$pp['qty'] * $pColors;
+                                                $pWt = (float)($pp['weighted'] ?? ($pTotal / max(0.1, (float)$pp['divisor'])));
+                                                $pAmt = round($pWt * $pPerWtRate, 2);
+                                            ?>
+                                                <span class="badge bg-light text-dark border me-1 mb-1">
+                                                    <?= clean($pp['name']) ?>: <?= rtrim(rtrim(number_format($pTotal, 1, '.', ''), '0'), '.') ?> &divide; <?= $pp['divisor'] ?> = <strong><?= number_format($pWt, 1) ?></strong> (&times;<?= rtrim(rtrim(number_format($pPerWtRate, 2, '.', ''), '0'), '.') ?> = Rs.<?= number_format($pAmt, 1) ?>)
+                                                </span>
+                                            <?php endforeach; ?>
+                                        </td>
+                                        <td class="fw-bold text-primary"><?= number_format((float)($pd['weighted_pcs'] ?? $ppe['good_qty']), 2) ?></td>
+                                        <td class="fw-semibold"><?= number_format((float)($pd['dozens'] ?? 0), 2) ?> dz</td>
+                                        <td class="small">Rs. <?= number_format($pRateDz, 2) ?>/dz</td>
+                                        <td class="table-success fw-bold text-success"><?= format_currency($ppe['labour_amount']) ?></td>
+                                    </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <?php endif; ?>
 
             <!-- 4. BOTTOM FULL WIDTH: WORKER OPERATIONS GRID (EXCEL SHEET BOTTOM SECTION) -->
             <div class="col-12">

@@ -81,10 +81,10 @@ foreach ($variants as $v) {
     $sizesUsed[$v['size_id']] = $v['size_name'] . ' (' . $v['size_code'] . ')';
 }
 
-// Product pattern elements (Front, Back, Sleeve, Pocket, Gola)
+// Product pattern elements (Front, Back, Sleeve, Pocket, Gola — excluding optional parts unchecked on lot)
 $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
 $peStmt->execute([$lot['product_id']]);
-$productElements = $peStmt->fetchAll();
+$productElements = filter_lot_included_elements($peStmt->fetchAll(), $lot);
 
 // Anatomy breakdown calculation
 $anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
@@ -98,19 +98,21 @@ $bandPlateElements = [];
 if (!empty($productElements)) {
     foreach ($productElements as $pe) {
         $name = trim($pe['element_name']);
-        // Exclude main body panels (Front, Back) & Sleeves from Band Plate / Kharcha slip
+        // Exclude main body panels (Front, Back, Pajama/Trouser) & Sleeves from Band Plate / Kharcha slip
         $isFront = (stripos($name, 'front') !== false || stripos($name, 'سامنے') !== false || stripos($name, 'فرنٹ') !== false);
         $isBack = (stripos($name, 'back') !== false || stripos($name, 'پچھلا') !== false || stripos($name, 'بیک') !== false);
         $isSleeves = (stripos($name, 'sleeve') !== false || stripos($name, 'bazo') !== false || stripos($name, 'بازو') !== false);
-        if ($isFront || $isBack || $isSleeves) {
+        $isBottomPanel = (bool)preg_match('/(pajama|پاجامہ|trouser|pant|shalwar)/iu', $name);
+        if ($isFront || $isBack || $isSleeves || $isBottomPanel) {
             continue;
         }
 
         $rawQty = (float)($pe['quantity'] ?? 1);
         $ppg = isset($pe['pallas_per_garment']) ? (float)$pe['pallas_per_garment'] : 0.0;
         $isPocket = (stripos($name, 'pocket') !== false || strpos($name, 'پاکٹ') !== false);
-        $isModay = (stripos($name, 'moday') !== false || stripos($name, 'armhole') !== false || strpos($name, 'موڈھ') !== false);
-        $isGala = (stripos($name, 'gala') !== false || stripos($name, 'neck') !== false || stripos($name, 'collar') !== false || strpos($name, 'گلا') !== false || strpos($name, 'گلہ') !== false);
+        $isModay = (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
+        $isGala = (bool)preg_match('/(gala|neck|collar|گلا|گلہ|\bv\b)/iu', $name);
+        $isCombinedNeckModay = ($isModay && $isGala);
 
         if ($ppg > 0 && $ppg < 1) {
             // e.g. Pockets yielding 4 pcs/palla = 0.5 palla per garment (72 -> 36, 36 -> 18)
@@ -118,8 +120,8 @@ if (!empty($productElements)) {
         } elseif ($isPocket && $rawQty >= 2) {
             // Standard Pocket Band: 1 palla serves 2 garments (0.5 per garment)
             $factor = 0.5;
-        } elseif ($isModay) {
-            // Armhole / Moday Tape: 2 strips per garment (72 -> 144, 36 -> 72)
+        } elseif ($isModay && !$isCombinedNeckModay) {
+            // Armhole / Moday Tape: 2 strips per sleeveless garment
             $factor = ($rawQty >= 2) ? $rawQty : 2.0;
         } else {
             $factor = ($rawQty > 0) ? $rawQty : 1.0;
@@ -130,6 +132,8 @@ if (!empty($productElements)) {
             'qty' => $factor,
             'is_sleeves' => false,
             'is_gala' => $isGala,
+            'is_moday' => $isModay,
+            'is_combined_neck_moday' => $isCombinedNeckModay,
         ];
     }
 }
@@ -686,9 +690,9 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
 <body>
 
 <!-- Top Navigation Bar (Hidden on Print) -->
-<div class="no-print-bar">
+<div class="no-print-bar" dir="ltr">
     <div class="d-flex align-items-center gap-3">
-        <h5 class="mb-0 fw-bold"><i class="bi bi-printer me-2"></i>Lot Design Sheet</h5>
+        <h5 class="mb-0 fw-bold d-flex align-items-center gap-2"><i class="bi bi-printer"></i><span>Lot Design Sheet</span></h5>
         <span class="badge bg-primary fs-6 font-monospace" dir="ltr">#<?= clean($lot['lot_number']) ?></span>
     </div>
     <div class="d-flex align-items-center gap-2">
@@ -1175,14 +1179,38 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 </tr>
             </thead>
             <tbody>
-                <?php 
-                foreach ($colorSummary as $cs): 
+                <?php
+                $bpColorCount = count($colorSummary);
+                $bpSumBazo = 0;
+                $bpSumSando = 0;
+                $bpIdx = 0;
+                foreach ($colorSummary as $cs):
+                    $bpIdx++;
                     $cQty = (int)$cs['total_qty'];
+                    if ($hasAnatomy && $totalLotPieces > 0) {
+                        if ($bpIdx === $bpColorCount) {
+                            $cSando = max(0, $sleevelessQty - $bpSumSando);
+                            $cBazo = max(0, $sleevedQty - $bpSumBazo);
+                        } else {
+                            $cBazo = (int)round(($sleevedQty / $totalLotPieces) * $cQty);
+                            $cSando = max(0, $cQty - $cBazo);
+                        }
+                        $bpSumBazo += $cBazo;
+                        $bpSumSando += $cSando;
+                    } else {
+                        $cSando = $cQty;
+                    }
                 ?>
                     <tr>
                         <td class="fw-bold font-monospace" dir="ltr"><?= clean($cs['color_code']) ?> (<?= clean($cs['color_name']) ?>)</td>
-                        <?php foreach ($bandPlateElements as $eIdx => $elem): 
-                            $ePieces = (int)round($cQty * (float)$elem['qty']);
+                        <?php foreach ($bandPlateElements as $eIdx => $elem):
+                            if ($hasAnatomy && !empty($elem['is_combined_neck_moday'])) {
+                                $ePieces = $cQty + (int)round($cSando * 2.0);
+                            } elseif ($hasAnatomy && !empty($elem['is_moday'])) {
+                                $ePieces = (int)round($cSando * (float)$elem['qty']);
+                            } else {
+                                $ePieces = (int)round($cQty * (float)$elem['qty']);
+                            }
                             $colSums[$eIdx] += $ePieces;
                         ?>
                             <td class="fw-semibold" dir="ltr"><?= $ePieces ?></td>

@@ -57,6 +57,10 @@ $activeNav = $activeNav ?? 'dashboard';
             <i class="bi bi-people-fill"></i>
             <span>Workers & Ledgers</span>
         </a>
+        <a href="<?= BASE_URL ?>modules/payments/thursday_sheet.php" class="nav-link <?= $activeNav === 'thursday_sheet' ? 'active' : '' ?>">
+            <i class="bi bi-calendar2-check-fill text-success"></i>
+            <span>Thursday Payment Sheet</span>
+        </a>
         <a href="<?= BASE_URL ?>modules/payments/weekly.php" class="nav-link <?= $activeNav === 'weekly_payments' ? 'active' : '' ?>">
             <i class="bi bi-calendar2-week-fill text-warning"></i>
             <span>Weekly Payments</span>

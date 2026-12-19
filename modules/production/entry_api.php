@@ -52,7 +52,10 @@ function resolve_operator_operation_id(PDO $db): int {
  * Helper: resolve OP-PRESS operation ID
  */
 function resolve_press_operation_id(PDO $db): int {
-    $id = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-PRESS' OR name LIKE '%Press%' ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();
+    $id = (int)$db->query("SELECT id FROM operations WHERE code IN ('OP-PPRESS', 'OP-PRESS') OR name LIKE '%Palay%' OR name LIKE '%Panel%' ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();
+    if ($id <= 0) {
+        $id = (int)$db->query("SELECT id FROM operations WHERE name LIKE '%Press%' AND code != 'OP-MPRESS' ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();
+    }
     if ($id <= 0) {
         $id = (int)$db->query("SELECT id FROM operations WHERE is_active = 1 ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();
     }
@@ -85,10 +88,10 @@ if ($action === 'save_settings') {
 function build_lot_knitting_elements(PDO $db, array $lot, int $opId, array $rateSettings): array {
     $lotId = (int)$lot['id'];
 
-    // Fetch product elements for this lot's product
+    // Fetch product elements for this lot's product (excluding optional parts unchecked on lot)
     $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
     $peStmt->execute([$lot['product_id']]);
-    $prodElements = $peStmt->fetchAll(PDO::FETCH_ASSOC);
+    $prodElements = filter_lot_included_elements($peStmt->fetchAll(PDO::FETCH_ASSOC), $lot);
 
     // Fallback: if product_elements is empty, load elements from lot's Design or product's primary Design
     $designElements = [];
@@ -625,8 +628,8 @@ if ($action === 'save_knitting_entries') {
                 if ($sh2Qty > 0 && $sh2WId <= 0) {
                     throw new Exception("Lot #{$lot['lot_number']} '$elName': Please select Shift 2 Operator ($sh2Qty pcs).");
                 }
-                if (($sh1Qty > 0 || $sh2Qty > 0) && $timeMins <= 0) {
-                    throw new Exception("Lot #{$lot['lot_number']} '$elName': Please enter Time (minutes/pc).");
+                if ($timeMins < 0) {
+                    $timeMins = 0.0;
                 }
 
                 // Load or create lot_operator_element_entries row
@@ -788,13 +791,19 @@ if ($action === 'save_knitting_entries') {
                     $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, 'Draft', 'In Production', 'Knitting entries recorded', ?)")
                        ->execute([$lotId, $_SESSION['user_id'] ?? null]);
                 }
+            }
 
-                $remStmt = $db->prepare("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = ? AND required_pieces > 0 AND total_pieces < required_pieces");
-                $remStmt->execute([$lotId]);
-                $remCnt = (int)$remStmt->fetchColumn();
-                $stepStatus = ($remCnt === 0) ? 'Completed' : 'In Progress';
-                $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
-                   ->execute([$stepStatus, $lotId, $opId]);
+            if ($lotSavedCount > 0 || $metaUpdatedCount > 0) {
+                $hasEntriesStmt = $db->prepare("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = ? AND total_pieces > 0");
+                $hasEntriesStmt->execute([$lotId]);
+                if ((int)$hasEntriesStmt->fetchColumn() > 0) {
+                    $remStmt = $db->prepare("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = ? AND required_pieces > 0 AND total_pieces < required_pieces");
+                    $remStmt->execute([$lotId]);
+                    $remCnt = (int)$remStmt->fetchColumn();
+                    $stepStatus = ($remCnt === 0) ? 'Completed' : 'In Progress';
+                    $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
+                       ->execute([$stepStatus, $lotId, $opId]);
+                }
             }
         }
 
@@ -824,7 +833,8 @@ if ($action === 'save_knitting_entries') {
 // =============================================================================
 if ($action === 'get_general_work_init') {
     $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.total_colors, l.design_number, l.status,
-                               p.name AS product_name, sz.name AS size_name
+                               l.has_anatomy_variants, l.anatomy_breakdown,
+                               p.name AS product_name, p.product_type, sz.name AS size_name
                         FROM lots l
                         JOIN products p ON l.product_id = p.id
                         LEFT JOIN sizes sz ON l.single_size_id = sz.id
@@ -923,12 +933,24 @@ if ($action === 'get_general_work_init') {
     $recStmt->execute($recParams);
     $recentEntries = $recStmt->fetchAll(PDO::FETCH_ASSOC);
 
+    $opTargetMap = [];
+    foreach ($lots as $lItem) {
+        $baseQty = (int)$lItem['total_pieces'];
+        foreach ($operations as $opItem) {
+            $tInfo = get_lot_operation_target($lItem, $opItem);
+            if ($tInfo['target'] !== $baseQty) {
+                $opTargetMap[$lItem['id'] . '_' . $opItem['id']] = $tInfo['target'];
+            }
+        }
+    }
+
     json_response([
         'status'             => 'success',
         'lots'               => $lots,
         'workers'            => $workers,
         'operations'         => $operations,
         'op_worker_map'      => $opWorkerMap,
+        'op_target_map'      => $opTargetMap,
         'rate_overrides'     => $ovrMap,
         'done_map'           => $doneMap,
         'recent_entries'     => $recentEntries,
@@ -1043,7 +1065,7 @@ if ($action === 'save_general_work_batch') {
             }
 
             if (!isset($lotCache[$lotId])) {
-                $st = $db->prepare("SELECT * FROM lots WHERE id = ?");
+                $st = $db->prepare("SELECT l.*, p.name AS product_name, p.product_type FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
                 $st->execute([$lotId]);
                 $lotCache[$lotId] = $st->fetch(PDO::FETCH_ASSOC) ?: null;
             }
@@ -1083,9 +1105,11 @@ if ($action === 'save_general_work_batch') {
                 $batchDoneTracker[$trackKey] = (int)$dSt->fetchColumn();
             }
             $newCum = $batchDoneTracker[$trackKey] + $qty;
-            if (!$allowExtra && (int)$lot['total_pieces'] > 0 && $newCum > (int)$lot['total_pieces']) {
-                $rem = max(0, (int)$lot['total_pieces'] - $batchDoneTracker[$trackKey]);
-                throw new Exception("Row #$rowNum: Lot #{$lot['lot_number']} ({$op['name']}) exceeds Lot total ({$lot['total_pieces']} pcs). Remaining: $rem pcs. Tick 'Allow Extra Qty' if intentional.");
+            $opTargetInfo = get_lot_operation_target($lot, $op);
+            $opTarget = (int)$opTargetInfo['target'];
+            if (!$allowExtra && $opTarget > 0 && $newCum > $opTarget) {
+                $rem = max(0, $opTarget - $batchDoneTracker[$trackKey]);
+                throw new Exception("Row #$rowNum: Lot #{$lot['lot_number']} ({$op['name']}) exceeds target ($opTarget pcs). Remaining: $rem pcs. Tick 'Allow Extra Qty' if intentional.");
             }
             $batchDoneTracker[$trackKey] = $newCum;
 
@@ -1120,7 +1144,7 @@ if ($action === 'save_general_work_batch') {
                 $lotCache[$lotId]['status'] = 'In Production';
             }
 
-            $stepStatus = ($newCum >= (int)$lot['total_pieces']) ? 'Completed' : 'In Progress';
+            $stepStatus = ($newCum >= $opTarget) ? 'Completed' : 'In Progress';
             $db->prepare("UPDATE lot_workflow_steps SET status = ? WHERE lot_id = ? AND operation_id = ?")
                ->execute([$stepStatus, $lotId, $opId]);
 
@@ -1204,10 +1228,16 @@ if ($action === 'get_lot_press_parts') {
         json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
     }
 
+    ensure_garment_element_catalog($db);
+    $colors = max(1, (int)($lot['total_colors'] ?? 1));
     $source = 'product';
-    $peStmt = $db->prepare("SELECT element_name, quantity, press_divisor FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+    $peStmt = $db->prepare("SELECT pe.id, pe.element_name, pe.quantity, pe.press_divisor, gec.default_press_divisor AS catalog_press_divisor
+                            FROM product_elements pe
+                            LEFT JOIN garment_element_catalog gec ON LOWER(TRIM(gec.name)) = LOWER(TRIM(pe.element_name))
+                            WHERE pe.product_id = ?
+                            ORDER BY pe.sort_order ASC, pe.id ASC");
     $peStmt->execute([$lot['product_id']]);
-    $rows = $peStmt->fetchAll(PDO::FETCH_ASSOC);
+    $rows = filter_lot_included_elements($peStmt->fetchAll(PDO::FETCH_ASSOC), $lot);
 
     if (empty($rows)) {
         $targetDesignId = !empty($lot['design_id']) ? (int)$lot['design_id'] : 0;
@@ -1217,7 +1247,11 @@ if ($action === 'get_lot_press_parts') {
             $targetDesignId = (int)$dStmt->fetchColumn();
         }
         if ($targetDesignId > 0) {
-            $deStmt = $db->prepare("SELECT element_name, quantity FROM design_elements WHERE design_id = ? ORDER BY sort_order ASC, id ASC");
+            $deStmt = $db->prepare("SELECT 0 AS id, de.element_name, de.quantity, NULL AS press_divisor, gec.default_press_divisor AS catalog_press_divisor
+                                    FROM design_elements de
+                                    LEFT JOIN garment_element_catalog gec ON LOWER(TRIM(gec.name)) = LOWER(TRIM(de.element_name))
+                                    WHERE de.design_id = ?
+                                    ORDER BY de.sort_order ASC, de.id ASC");
             $deStmt->execute([$targetDesignId]);
             $rows = $deStmt->fetchAll(PDO::FETCH_ASSOC);
             if (!empty($rows)) {
@@ -1225,6 +1259,60 @@ if ($action === 'get_lot_press_parts') {
             }
         }
     }
+
+    // Fetch Knitting Stage 1 actual/required pieces per element for this lot
+    $loeStmt = $db->prepare("SELECT element_id, custom_element_name, required_pieces, total_pieces
+                             FROM lot_operator_element_entries
+                             WHERE lot_id = ?");
+    $loeStmt->execute([$lotId]);
+    $hasAnyKnitted = false;
+    $loeByElemId = [];
+    $loeByCustomName = [];
+    foreach ($loeStmt->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+        if ((int)$lr['total_pieces'] > 0) {
+            $hasAnyKnitted = true;
+        }
+        if (!empty($lr['element_id'])) {
+            $loeByElemId[(int)$lr['element_id']] = $lr;
+        } elseif (!empty($lr['custom_element_name'])) {
+            $loeByCustomName[strtolower(trim((string)$lr['custom_element_name']))] = $lr;
+        }
+    }
+
+    // Fallback planned quantities respecting With Sleeves vs Sleeveless breakdown
+    $anatomyData = !empty($lot['anatomy_breakdown']) ? (json_decode($lot['anatomy_breakdown'], true) ?: []) : [];
+    $hasAnatomy = !empty($lot['has_anatomy_variants']) && !empty($anatomyData);
+    $calcFallback = calculate_lot_element_requirements($rows, (int)$lot['total_pieces'], $hasAnatomy, $anatomyData);
+    $calcByKey = [];
+    foreach ($calcFallback['elements'] as $ce) {
+        $calcByKey[strtolower(trim((string)$ce['element_name']))] = (int)$ce['batch_required'];
+    }
+
+    // Fetch already-pressed totals from prior Panel Press entries on this lot
+    $pressedByKey = [];
+    $prevPressStmt = $db->prepare("SELECT press_details_json FROM production_entries WHERE lot_id = ? AND press_details_json IS NOT NULL AND press_details_json != ''");
+    $prevPressStmt->execute([$lotId]);
+    foreach ($prevPressStmt->fetchAll(PDO::FETCH_COLUMN) as $pJson) {
+        $pd = json_decode((string)$pJson, true);
+        if (!is_array($pd)) continue;
+        $pCol = max(1, (int)($pd['colors'] ?? $colors));
+        foreach (($pd['panels'] ?? []) as $pp) {
+            $pNameKey = strtolower(trim((string)($pp['name'] ?? '')));
+            if ($pNameKey === '') continue;
+            $pQty = max(0.0, (float)($pp['qty'] ?? 0));
+            $pressedByKey[$pNameKey] = ($pressedByKey[$pNameKey] ?? 0.0) + ($pQty * $pCol);
+        }
+    }
+
+    $resolveDiv = static function(array $row, string $partName): float {
+        if (isset($row['press_divisor']) && $row['press_divisor'] !== null && $row['press_divisor'] !== '') {
+            return max(0.0, (float)$row['press_divisor']);
+        }
+        if (isset($row['catalog_press_divisor']) && $row['catalog_press_divisor'] !== null && $row['catalog_press_divisor'] !== '') {
+            return max(0.0, (float)$row['catalog_press_divisor']);
+        }
+        return infer_panel_press_divisor($partName);
+    };
 
     $parts = [];
     $seenNames = [];
@@ -1239,21 +1327,37 @@ if ($action === 'get_lot_press_parts') {
                 continue;
             }
             $seenNames[$nKey] = true;
-            $div = (!empty($r['press_divisor']) && (float)$r['press_divisor'] > 0)
-                ? (float)$r['press_divisor']
-                : infer_panel_press_divisor($name);
+            $elId = (int)($r['id'] ?? 0);
+            if ($elId > 0 && isset($loeByElemId[$elId])) {
+                $lotTotalPartQty = $hasAnyKnitted
+                    ? (int)$loeByElemId[$elId]['total_pieces']
+                    : (int)$loeByElemId[$elId]['required_pieces'];
+            } else {
+                $lotTotalPartQty = $calcByKey[$nKey] ?? (int)round((int)$lot['total_pieces'] * (float)($r['quantity'] ?? 1));
+            }
+            $alreadyPressed = (float)($pressedByKey[$nKey] ?? 0.0);
+            $pendingQty = max(0.0, $lotTotalPartQty - $alreadyPressed);
+
             $parts[] = [
-                'name'          => $name,
-                'qty'           => 0,
-                'divisor'       => $div,
-                'per_piece_qty' => (int)($r['quantity'] ?? 1),
-                'is_custom'     => false,
+                'name'                => $name,
+                'qty'                 => round($pendingQty / $colors, 4),
+                'full_qty'            => round($lotTotalPartQty / $colors, 4),
+                'lot_total_qty'       => (float)$lotTotalPartQty,
+                'already_pressed_qty' => round($alreadyPressed, 2),
+                'pending_qty'         => round($pendingQty, 2),
+                'divisor'             => $resolveDiv($r, $name),
+                'per_piece_qty'       => (int)($r['quantity'] ?? 1),
+                'is_custom'           => false,
             ];
         }
     }
 
     // Also include lot-specific custom parts (added in Knitting or Press for this lot)
-    $customStmt = $db->prepare("SELECT custom_element_name, press_divisor FROM lot_operator_element_entries WHERE lot_id = ? AND element_id IS NULL AND custom_element_name IS NOT NULL AND custom_element_name != '' ORDER BY id ASC");
+    $customStmt = $db->prepare("SELECT loe.custom_element_name, loe.press_divisor, gec.default_press_divisor AS catalog_press_divisor
+                                FROM lot_operator_element_entries loe
+                                LEFT JOIN garment_element_catalog gec ON LOWER(TRIM(gec.name)) = LOWER(TRIM(loe.custom_element_name))
+                                WHERE loe.lot_id = ? AND loe.element_id IS NULL AND loe.custom_element_name IS NOT NULL AND loe.custom_element_name != ''
+                                ORDER BY loe.id ASC");
     $customStmt->execute([$lotId]);
     foreach ($customStmt->fetchAll(PDO::FETCH_ASSOC) as $cr) {
         $cName = trim((string)$cr['custom_element_name']);
@@ -1265,15 +1369,23 @@ if ($action === 'get_lot_press_parts') {
             continue;
         }
         $seenNames[$cKey] = true;
-        $div = (!empty($cr['press_divisor']) && (float)$cr['press_divisor'] > 0)
-            ? (float)$cr['press_divisor']
-            : infer_panel_press_divisor($cName);
+        $lr = $loeByCustomName[$cKey] ?? null;
+        $lotTotalPartQty = $lr
+            ? ($hasAnyKnitted ? (int)$lr['total_pieces'] : (int)$lr['required_pieces'])
+            : (int)$lot['total_pieces'];
+        $alreadyPressed = (float)($pressedByKey[$cKey] ?? 0.0);
+        $pendingQty = max(0.0, $lotTotalPartQty - $alreadyPressed);
+
         $parts[] = [
-            'name'          => $cName,
-            'qty'           => 0,
-            'divisor'       => $div,
-            'per_piece_qty' => 1,
-            'is_custom'     => true,
+            'name'                => $cName,
+            'qty'                 => round($pendingQty / $colors, 4),
+            'full_qty'            => round($lotTotalPartQty / $colors, 4),
+            'lot_total_qty'       => (float)$lotTotalPartQty,
+            'already_pressed_qty' => round($alreadyPressed, 2),
+            'pending_qty'         => round($pendingQty, 2),
+            'divisor'             => $resolveDiv($cr, $cName),
+            'per_piece_qty'       => 1,
+            'is_custom'           => true,
         ];
     }
 
@@ -1326,10 +1438,9 @@ if ($action === 'save_panel_press') {
             }
             $name = trim((string)($p['name'] ?? 'Part'));
             $qty = max(0.0, (float)($p['qty'] ?? 0));
-            $div = (float)($p['divisor'] ?? infer_panel_press_divisor($name));
-            if ($div <= 0) {
-                $div = 1.0;
-            }
+            $div = (isset($p['divisor']) && $p['divisor'] !== '')
+                ? max(0.0, (float)$p['divisor'])
+                : infer_panel_press_divisor($name);
             $panelsInput[] = ['name' => ($name !== '' ? $name : 'Part'), 'qty' => $qty, 'divisor' => $div];
         }
     } else {

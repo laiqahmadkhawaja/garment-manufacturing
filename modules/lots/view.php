@@ -115,6 +115,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
     redirect("modules/lots/view.php?id=$lotId");
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'sync_workflow_from_product') {
+    check_csrf();
+    $templateId = 0;
+    if (!empty($lot['design_id'])) {
+        $dSt = $db->prepare("SELECT workflow_template_id FROM designs WHERE id = ?");
+        $dSt->execute([$lot['design_id']]);
+        $templateId = (int)$dSt->fetchColumn();
+    }
+    if ($templateId <= 0) {
+        $pSt = $db->prepare("SELECT default_workflow_template_id FROM products WHERE id = ?");
+        $pSt->execute([$lot['product_id']]);
+        $templateId = (int)$pSt->fetchColumn();
+    }
+    if ($templateId <= 0) {
+        $templateId = 1;
+    }
+
+    $stepQuery = $db->prepare("SELECT wts.*, o.code AS op_code, o.name AS op_name FROM workflow_template_steps wts JOIN operations o ON wts.operation_id = o.id WHERE wts.template_id = ? ORDER BY wts.sequence ASC");
+    $stepQuery->execute([$templateId]);
+    $templateSteps = $stepQuery->fetchAll();
+
+    if (empty($templateSteps)) {
+        set_flash('warning', 'Selected workflow template has no steps configured.');
+        redirect("modules/lots/view.php?id=$lotId#tab-production");
+    }
+
+    $abSync = (!empty($lot['has_anatomy_variants']) && !empty($lot['anatomy_breakdown']))
+        ? (json_decode($lot['anatomy_breakdown'], true) ?: [])
+        : [];
+    $hasAbSync = !empty($abSync);
+    $sleevedSync = (int)($abSync['with_sleeves'] ?? $abSync['sleeved'] ?? 0);
+    $sleevelessSync = (int)($abSync['sleeveless'] ?? 0);
+
+    $db->beginTransaction();
+    try {
+        $db->prepare("DELETE FROM lot_workflow_steps WHERE lot_id = ?")->execute([$lotId]);
+        $insSt = $db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, ?, ?, ?, ?)");
+        $doneSt = $db->prepare("SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = ? AND operation_id = ?");
+        $seen = [];
+        foreach ($templateSteps as $st) {
+            $opId = (int)$st['operation_id'];
+            if (isset($seen[$opId])) continue;
+            $seen[$opId] = true;
+
+            $doneSt->execute([$lotId, $opId]);
+            $doneQty = (int)$doneSt->fetchColumn();
+
+            $tInfo = get_lot_operation_target($lot, $st);
+            $targetQty = (int)$tInfo['target'];
+
+            if ($st['op_code'] === 'OP-OPERATOR') {
+                $remOp = (int)$db->query("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = $lotId AND required_pieces > 0 AND total_pieces < required_pieces")->fetchColumn();
+                $totOp = (int)$db->query("SELECT COALESCE(SUM(total_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = $lotId")->fetchColumn();
+                $statusVal = ($totOp > 0 && $remOp === 0) ? 'Completed' : ($totOp > 0 ? 'In Progress' : 'Pending');
+            } else {
+                $statusVal = ($targetQty > 0 && $doneQty >= $targetQty) ? 'Completed' : ($doneQty > 0 ? 'In Progress' : 'Pending');
+            }
+            $insSt->execute([$lotId, $opId, (int)$st['sequence'], (int)$st['is_mandatory'], $statusVal]);
+        }
+        $db->commit();
+        set_flash('success', 'Lot workflow stages synced from Product Workflow Template!');
+    } catch (Exception $e) {
+        $db->rollBack();
+        set_flash('danger', 'Failed to sync workflow: ' . $e->getMessage());
+    }
+    redirect("modules/lots/view.php?id=$lotId#tab-production");
+}
+
 // Measurements update handler (Enterable & Editable from Lot Dashboard)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_measurements'])) {
     check_csrf();
@@ -613,13 +681,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <?php if (!empty($productElements)): 
                     $anatomyData = !empty($lot['anatomy_breakdown']) ? json_decode($lot['anatomy_breakdown'], true) : [];
                     $hasAnatomy = !empty($lot['has_anatomy_variants']) && !empty($anatomyData);
+                    $includedProductElements = filter_lot_included_elements($productElements, $lot);
                     $calcBreakdown = calculate_lot_element_requirements(
-                        $productElements,
+                        $includedProductElements,
                         (int)$lot['total_pieces'],
                         $hasAnatomy,
                         $anatomyData
                     );
-                    $totalElemPcs = array_sum(array_column($productElements, 'quantity'));
+                    $totalElemPcs = array_sum(array_column($includedProductElements, 'quantity'));
                     $batchTotalPcs = $calcBreakdown['total_cut_pieces'];
                 ?>
                     <div class="card-modern mb-4">
@@ -872,12 +941,31 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
             <!-- TAB 2: PRODUCTION STAGES & RECONCILIATION -->
             <div class="tab-pane fade" id="tab-production">
+                <?php
+                $abStage = (!empty($lot['has_anatomy_variants']) && !empty($lot['anatomy_breakdown']))
+                    ? (json_decode($lot['anatomy_breakdown'], true) ?: [])
+                    : [];
+                $hasAbStage = !empty($abStage);
+                $sleevedStage = (int)($abStage['with_sleeves'] ?? $abStage['sleeved'] ?? 0);
+                $sleevelessStage = (int)($abStage['sleeveless'] ?? 0);
+                $knitRemStage = (int)$db->query("SELECT COUNT(*) FROM lot_operator_element_entries WHERE lot_id = $lotId AND required_pieces > 0 AND total_pieces < required_pieces")->fetchColumn();
+                $knitDoneStage = (int)$db->query("SELECT COALESCE(SUM(total_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = $lotId")->fetchColumn();
+                ?>
                 <div class="card-modern">
-                    <div class="card-modern-header d-flex justify-content-between align-items-center">
+                    <div class="card-modern-header d-flex flex-wrap justify-content-between align-items-center gap-2">
                         <h6 class="fw-bold mb-0 text-dark">Stage-wise Quantity Reconciliation & Pending Discrepancies</h6>
-                        <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lotId ?>" class="btn btn-sm btn-primary">
-                            <i class="bi bi-plus-lg me-1"></i> Add Work Entry
-                        </a>
+                        <div class="d-flex align-items-center gap-2">
+                            <form method="POST" action="" class="d-inline" onsubmit="return confirm('Sync this lot\'s workflow stages from its Product default workflow template?');">
+                                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                                <input type="hidden" name="action" value="sync_workflow_from_product">
+                                <button type="submit" class="btn btn-sm btn-outline-secondary" title="Update stages from Product Workflow Template">
+                                    <i class="bi bi-arrow-repeat me-1"></i> Sync Product Workflow
+                                </button>
+                            </form>
+                            <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lotId ?>" class="btn btn-sm btn-primary">
+                                <i class="bi bi-plus-lg me-1"></i> Add Work Entry
+                            </a>
+                        </div>
                     </div>
                     <div class="card-modern-body p-0">
                         <div class="table-responsive">
@@ -899,13 +987,39 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 </thead>
                                 <tbody>
                                     <?php foreach ($workflowSteps as $ws): 
-                                        $pending = max(0, $lot['total_pieces'] - (int)$ws['good_done']);
-                                        $isShortage = ((int)$ws['good_done'] > 0 && (int)$ws['good_done'] < $lot['total_pieces']);
+                                        $tInfo = get_lot_operation_target($lot, $ws);
+                                        $stepTarget = (int)$tInfo['target'];
+                                        $stepUnitNote = $tInfo['unit_note'];
+                                        $goodDisp = (int)$ws['good_done'];
+                                        if ($ws['op_code'] === 'OP-OPERATOR' && $knitDoneStage > 0) {
+                                            $knitReqTotal = (int)$db->query("SELECT COALESCE(SUM(required_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = $lotId")->fetchColumn();
+                                            if ($knitReqTotal > 0) {
+                                                $stepTarget = $knitReqTotal;
+                                                $goodDisp = $knitDoneStage;
+                                                $stepUnitNote = 'Parts';
+                                            }
+                                            $pending = $knitRemStage === 0 ? 0 : max(0, $stepTarget - $goodDisp);
+                                            $isDoneStep = ($knitRemStage === 0);
+                                        } elseif ($ws['op_code'] === 'OP-PPRESS' && $goodDisp > 0 && ($ws['status'] ?? '') === 'Completed') {
+                                            $stepTarget = $goodDisp;
+                                            $stepUnitNote = 'Weighted Pcs';
+                                            $pending = 0;
+                                            $isDoneStep = true;
+                                        } else {
+                                            $pending = max(0, $stepTarget - $goodDisp);
+                                            $isDoneStep = ($goodDisp >= $stepTarget);
+                                        }
+                                        $isShortage = (!$isDoneStep && $goodDisp > 0 && $goodDisp < $stepTarget);
                                     ?>
                                         <tr>
                                             <td><span class="badge bg-light text-dark border"><?= $ws['sequence'] ?></span></td>
                                             <td>
-                                                <div class="fw-bold text-dark"><?= clean($ws['op_name']) ?></div>
+                                                <div class="fw-bold text-dark">
+                                                    <?= clean($ws['op_name']) ?>
+                                                    <?php if ($stepUnitNote !== ''): ?>
+                                                        <span class="badge bg-info-subtle text-info-emphasis border fw-normal ms-1" style="font-size: 0.68rem;"><?= clean($stepUnitNote) ?></span>
+                                                    <?php endif; ?>
+                                                </div>
                                                 <div class="text-muted small">Standard Rate: Rs. <?= number_format($ws['default_rate'], 2) ?></div>
                                                 <?php if (!empty($adjByOpId[(int)$ws['operation_id']])):
                                                     $opAdjs = $adjByOpId[(int)$ws['operation_id']];
@@ -919,8 +1033,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 <?php endif; ?>
                                             </td>
                                             <td><?= clean($ws['dept_name']) ?></td>
-                                            <td class="text-center fw-bold"><?= number_format($lot['total_pieces']) ?></td>
-                                            <td class="text-center fw-bold text-success"><?= number_format($ws['good_done']) ?></td>
+                                            <td class="text-center fw-bold"><?= number_format($stepTarget) ?></td>
+                                            <td class="text-center fw-bold text-success"><?= number_format($goodDisp) ?></td>
                                             <td class="text-center <?= (int)$ws['rejected_done'] > 0 ? 'text-danger fw-bold' : 'text-muted' ?>">
                                                 <?= number_format($ws['rejected_done']) ?>
                                             </td>
@@ -928,7 +1042,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 <?= number_format($ws['rework_done']) ?>
                                             </td>
                                             <td class="text-center">
-                                                <?php if ($pending > 0): ?>
+                                                <?php if (!$isDoneStep): ?>
                                                     <span class="badge bg-warning-subtle text-warning-emphasis fw-bold">
                                                         <?php if ($isShortage): ?><span class="pulse-indicator me-1"></span><?php endif; ?>
                                                         <?= number_format($pending) ?> Pending
@@ -939,9 +1053,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             </td>
                                             <td class="text-end fw-bold text-dark"><?= format_currency($ws['labour_total']) ?></td>
                                             <td>
-                                                <?php if ((int)$ws['good_done'] >= $lot['total_pieces']): ?>
+                                                <?php if ($isDoneStep): ?>
                                                     <span class="badge-status badge-completed"><i class="bi bi-check-circle-fill"></i> Completed</span>
-                                                <?php elseif ((int)$ws['good_done'] > 0): ?>
+                                                <?php elseif ($goodDisp > 0): ?>
                                                     <span class="badge-status badge-progress"><i class="bi bi-arrow-repeat"></i> In Progress</span>
                                                 <?php else: ?>
                                                     <span class="badge-status badge-draft"><i class="bi bi-hourglass"></i> Not Started</span>

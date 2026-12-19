@@ -202,7 +202,7 @@ if (!function_exists('infer_panel_press_divisor')) {
         if (strpos($n, 'pocket') !== false) {
             return 4.0;
         }
-        if (preg_match('/\bback\s*2\b/', $n) || strpos($n, 'back2') !== false) {
+        if (preg_match('/\bback\s*2\b/', $n) || strpos($n, 'back2') !== false || strpos($n, 'shawl') !== false || strpos($n, 'شال') !== false) {
             return 1.0;
         }
         return 2.5;
@@ -227,11 +227,10 @@ if (!function_exists('calculate_dynamic_panel_press_totals')) {
                 $name = 'Part';
             }
             $qty = max(0.0, (float)($p['qty'] ?? 0));
-            $div = (float)($p['divisor'] ?? infer_panel_press_divisor($name));
-            if ($div <= 0) {
-                $div = 1.0;
-            }
-            $weighted = ($c > 0 && $qty > 0) ? (($qty * $c) / $div) : 0.0;
+            $div = (isset($p['divisor']) && $p['divisor'] !== '')
+                ? max(0.0, (float)$p['divisor'])
+                : infer_panel_press_divisor($name);
+            $weighted = ($c > 0 && $qty > 0 && $div > 0) ? (($qty * $c) / $div) : 0.0;
             $weightedTotal += $weighted;
             $normalizedPanels[] = [
                 'name'     => $name,

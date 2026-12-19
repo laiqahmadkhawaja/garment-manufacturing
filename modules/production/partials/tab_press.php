@@ -54,7 +54,10 @@
                             <span class="small fw-bold text-dark">Product Parts / Panels</span>
                             <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle" id="pressPartsSourceBadge">Standard LALA</span>
                         </div>
-                        <div class="d-flex gap-1">
+                        <div class="d-flex gap-1 flex-wrap">
+                            <button type="button" class="btn btn-xs btn-outline-info" id="btnFillFullLotPress" title="Fill full Lot knitted/planned quantities for all parts">
+                                <i class="bi bi-arrow-down-circle me-1"></i> Full Lot Qty
+                            </button>
                             <button type="button" class="btn btn-xs btn-outline-secondary" id="btnLoadStdPressParts" title="Load standard 6 LALA panels">
                                 <i class="bi bi-list-ul me-1"></i> Standard 6 Panels
                             </button>
@@ -69,19 +72,20 @@
                             <thead class="table-light">
                                 <tr>
                                     <th>Part / Element</th>
-                                    <th class="text-center" style="width: 120px;">Qty (per col)</th>
-                                    <th class="text-center" style="width: 110px;" title="LALA Weight Divisor: 2.5 = Body/Sleeve, 4 = Pocket, 12 = Tape/Dori, 1 = Full/Back2">Divisor (÷)</th>
-                                    <th class="text-end" style="width: 110px;">Weighted Pcs</th>
-                                    <th class="text-center" style="width: 44px;"></th>
+                                    <th class="text-center" style="width: 105px;">Qty (per col)</th>
+                                    <th class="text-center" style="width: 105px;" title="Total pieces = Qty (per col) × Colors">Total Pcs</th>
+                                    <th class="text-center" style="width: 100px;" title="LALA Weight Divisor: 2.5, 2, 1, 4, 12, or 0 = Skip">Divisor (÷)</th>
+                                    <th class="text-end" style="width: 105px;">Weighted Pcs</th>
+                                    <th class="text-center" style="width: 40px;"></th>
                                 </tr>
                             </thead>
                             <tbody id="pressPanelsTbody">
-                                <tr><td colspan="5" class="text-center py-3 text-muted">Select a Lot or click Add Part...</td></tr>
+                                <tr><td colspan="6" class="text-center py-3 text-muted">Select a Lot or click Add Part...</td></tr>
                             </tbody>
                         </table>
                     </div>
                     <div class="text-muted" style="font-size: 0.74rem;">
-                        Formula per part: <code>(Qty × Colors) ÷ Divisor</code> &nbsp;|&nbsp; Auto-divisors: Body/Sleeve/Collar = <b>2.5</b>, Pocket = <b>4</b>, Tape/Dori = <b>12</b>, Back 2 = <b>1</b> (editable anytime).
+                        Formula per part: <code>(Qty × Colors) ÷ Divisor</code> &nbsp;|&nbsp; Set per-element defaults in <strong>Settings &rarr; Products / Edit Product</strong> (<code>LALA Div</code>: <b>2.5</b>, <b>2</b>, <b>1</b>, <b>4</b>, <b>12</b>, or <b>0</b> = Skip).
                     </div>
                 </div>
             </div>

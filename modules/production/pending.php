@@ -18,12 +18,16 @@ $lots = $db->query("SELECT id, lot_number, total_pieces FROM lots WHERE status !
 
 // Fetch all active lots with their workflow stages
 $sql = "SELECT l.id AS lot_id, l.lot_number, l.lot_date, l.total_pieces, l.status AS lot_status,
-               p.name AS product_name, d.design_number,
-               lws.sequence, lws.is_mandatory,
-               o.id AS operation_id, o.name AS op_name, dep.name AS dept_name,
+               l.has_anatomy_variants, l.anatomy_breakdown,
+               p.name AS product_name, p.product_type, d.design_number,
+               lws.sequence, lws.is_mandatory, lws.status AS step_status,
+               o.id AS operation_id, o.code AS op_code, o.name AS op_name, dep.name AS dept_name,
                (SELECT COALESCE(SUM(good_qty), 0) FROM production_entries WHERE lot_id = l.id AND operation_id = o.id) AS good_done,
                (SELECT COALESCE(SUM(rejected_qty), 0) FROM production_entries WHERE lot_id = l.id AND operation_id = o.id) AS rejected_done,
-               (SELECT COALESCE(SUM(rework_qty), 0) FROM production_entries WHERE lot_id = l.id AND operation_id = o.id) AS rework_done
+               (SELECT COALESCE(SUM(rework_qty), 0) FROM production_entries WHERE lot_id = l.id AND operation_id = o.id) AS rework_done,
+               (SELECT COUNT(*) FROM production_entries WHERE lot_id = l.id AND operation_id = o.id AND press_details_json IS NOT NULL AND press_details_json != '') AS press_json_cnt,
+               (SELECT COALESCE(SUM(required_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = l.id) AS op_elem_req,
+               (SELECT COALESCE(SUM(total_pieces), 0) FROM lot_operator_element_entries WHERE lot_id = l.id) AS op_elem_done
         FROM lots l
         JOIN products p ON l.product_id = p.id
         LEFT JOIN designs d ON l.design_id = d.id
@@ -49,7 +53,10 @@ foreach ($allStages as $stg) {
         'total_pieces' => $stg['total_pieces'],
         'lot_status' => $stg['lot_status'],
         'product_name' => $stg['product_name'],
-        'design_number' => $stg['design_number']
+        'product_type' => $stg['product_type'],
+        'design_number' => $stg['design_number'],
+        'has_anatomy_variants' => $stg['has_anatomy_variants'],
+        'anatomy_breakdown' => $stg['anatomy_breakdown'],
     ];
     $grouped[$stg['lot_id']]['steps'][] = $stg;
 }
@@ -144,7 +151,19 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <tbody>
                                     <?php foreach ($steps as $st): 
                                         $good = (int)$st['good_done'];
-                                        $total = (int)$info['total_pieces'];
+                                        $tInfo = get_lot_operation_target($info, $st);
+                                        $total = (int)$tInfo['target'];
+                                        $unitNote = $tInfo['unit_note'];
+
+                                        if (($st['op_code'] ?? '') === 'OP-OPERATOR' && (int)($st['op_elem_req'] ?? 0) > 0) {
+                                            $total = (int)$st['op_elem_req'];
+                                            $good = (int)$st['op_elem_done'];
+                                            $unitNote = 'Parts';
+                                        } elseif (((int)($st['press_json_cnt'] ?? 0) > 0 || ($st['op_code'] ?? '') === 'OP-PPRESS') && $good > 0 && ($st['step_status'] ?? '') === 'Completed') {
+                                            $total = $good;
+                                            $unitNote = 'Weighted Pcs';
+                                        }
+
                                         $pending = max(0, $total - $good);
                                         $rej = (int)$st['rejected_done'];
                                         $rew = (int)$st['rework_done'];
@@ -159,6 +178,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             <td class="fw-bold text-center"><?= $st['sequence'] ?></td>
                                             <td class="fw-bold text-dark">
                                                 <?= clean($st['op_name']) ?>
+                                                <?php if ($unitNote !== ''): ?>
+                                                    <span class="badge bg-info-subtle text-info-emphasis border fw-normal ms-1" style="font-size: 0.68rem;"><?= $unitNote ?></span>
+                                                <?php endif; ?>
                                                 <?php if (!$st['is_mandatory']): ?>
                                                     <span class="badge bg-light text-secondary border fw-normal" style="font-size: 0.7rem;">Optional</span>
                                                 <?php endif; ?>

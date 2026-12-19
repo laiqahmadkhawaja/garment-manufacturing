@@ -641,19 +641,26 @@ function calculate_lot_element_requirements(array $productElements, int $totalPi
     $sleevelessQty = (int)($anatomyBreakdown['sleeveless'] ?? 0);
 
     foreach ($productElements as $pe) {
-        $name = trim($pe['element_name'] ?? '');
+        $name = trim($pe['element_name'] ?? $pe['name'] ?? '');
         $qtyPerUnit = (float)($pe['quantity'] ?? 1.0);
-        $isSleeve = (bool)preg_match('/(sleeve|بازو|bazu|aasteen|آستین)/iu', $name);
-        $isNeck = (bool)preg_match('/(neck|gala|collar|گلا)/iu', $name);
+        $isSleeve = (bool)preg_match('/(sleeve|بازو|bazo|bazu|aasteen|آستین)/iu', $name);
+        $isModay = (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
+        $isNeck = (bool)preg_match('/(neck|gala|collar|گلا|گلہ|\bv\b)/iu', $name);
+        $isCombinedNeckModay = ($isModay && $isNeck);
 
         if ($hasAnatomyVariants && $isSleeve) {
             $targetPieces = $sleevedQty;
             $batchCut = (int)round($qtyPerUnit * $sleevedQty);
             $calcNote = "For {$sleevedQty} sleeved pieces ({$qtyPerUnit} × {$sleevedQty} = {$batchCut})";
-        } elseif ($hasAnatomyVariants && $isNeck && $qtyPerUnit <= 1.0 && $sleevelessQty > 0) {
+        } elseif ($hasAnatomyVariants && $isCombinedNeckModay) {
             $targetPieces = $totalPieces;
-            $batchCut = (int)round(($qtyPerUnit * $sleevedQty) + (3.0 * $sleevelessQty));
-            $calcNote = "Sleeved ({$sleevedQty} × 1) + Sleeveless ({$sleevelessQty} × 3) = {$batchCut}";
+            $modayQty = (int)round(2.0 * $sleevelessQty);
+            $batchCut = $totalPieces + $modayQty;
+            $calcNote = "Neck ({$totalPieces} × 1) + Moday ({$sleevelessQty} sleeveless × 2) = {$batchCut}";
+        } elseif ($hasAnatomyVariants && $isModay) {
+            $targetPieces = $sleevelessQty;
+            $batchCut = (int)round($qtyPerUnit * $sleevelessQty);
+            $calcNote = "For {$sleevelessQty} sleeveless pieces ({$qtyPerUnit} × {$sleevelessQty} = {$batchCut}; {$sleevedQty} sleeved excluded)";
         } else {
             $targetPieces = $totalPieces;
             $batchCut = (int)round($qtyPerUnit * $totalPieces);
@@ -669,6 +676,7 @@ function calculate_lot_element_requirements(array $productElements, int $totalPi
             'target_pieces' => $targetPieces,
             'batch_required' => $batchCut,
             'is_sleeve' => $isSleeve,
+            'is_moday' => $isModay,
             'calc_note' => $calcNote,
             'original_notes' => $pe['notes'] ?? ''
         ];
@@ -681,6 +689,94 @@ function calculate_lot_element_requirements(array $productElements, int $totalPi
         'sleeved_qty' => $sleevedQty,
         'sleeveless_qty' => $sleevelessQty
     ];
+}
+
+/**
+ * Determine how many garment pieces make up 1 planned set/unit of a product
+ * (e.g. Cordset 2pc = 2 pieces [Shirt + Trouser], Cordset 3pc = 3 pieces [Shirt + Trouser + Upper]).
+ */
+function get_product_set_pieces(string $productType = '', string $productName = ''): int {
+    $haystack = strtolower(trim($productType . ' ' . $productName));
+    if ($haystack === '') {
+        return 1;
+    }
+    if (preg_match('/\b(3\s*pc|3[\s-]*piece|three[\s-]*piece)\b/i', $haystack)) {
+        return 3;
+    }
+    if (preg_match('/\b(2\s*pc|2[\s-]*piece|two[\s-]*piece|cord\s*set|co-?ord)\b/i', $haystack)) {
+        return 2;
+    }
+    return 1;
+}
+
+/**
+ * Resolve the effective target piece count for a given (lot, operation) pair.
+ * Handles Style Anatomy variants (gersi -> sleeved, sendo -> sleeveless) and
+ * multi-piece Cordsets (per-piece Cutting/Safty/Tankay/MallPress = sets * set_pieces).
+ *
+ * @return array{target:int, unit_note:string}
+ */
+function get_lot_operation_target(array $lot, array $op): array {
+    $base = max(0, (int)($lot['total_pieces'] ?? 0));
+    $opCode = strtolower(trim((string)($op['op_code'] ?? $op['code'] ?? '')));
+    $opName = strtolower(trim((string)($op['op_name'] ?? $op['name'] ?? '')));
+    $opKey = trim($opCode . ' ' . $opName);
+
+    $hasAnatomy = !empty($lot['has_anatomy_variants']) && !empty($lot['anatomy_breakdown']);
+    if ($hasAnatomy) {
+        $ab = is_array($lot['anatomy_breakdown'])
+            ? $lot['anatomy_breakdown']
+            : (json_decode((string)$lot['anatomy_breakdown'], true) ?: []);
+        $sleevedQty = (int)($ab['with_sleeves'] ?? $ab['sleeved'] ?? 0);
+        $sleevelessQty = (int)($ab['sleeveless'] ?? 0);
+        if ($sleevedQty > 0 && strpos($opKey, 'gersi') !== false && strpos($opKey, 'sendo') === false) {
+            return ['target' => $sleevedQty, 'unit_note' => 'Sleeved'];
+        }
+        if ($sleevelessQty > 0 && strpos($opKey, 'sendo') !== false) {
+            return ['target' => $sleevelessQty, 'unit_note' => 'Sleeveless'];
+        }
+        if ($sleevelessQty > 0 && ($opCode === 'op-moday' || (preg_match('/\bmoday\b/i', $opName) && strpos($opKey, 'modaygents') === false))) {
+            return ['target' => $sleevelessQty, 'unit_note' => 'Sleeveless'];
+        }
+        $prodStr = strtolower(trim((string)($lot['product_type'] ?? '') . ' ' . (string)($lot['product_name'] ?? '')));
+        if ($sleevedQty > 0 && strpos($prodStr, 'shawl') !== false && ($opCode === 'op-tankay' || preg_match('/\btankay\b/i', $opName))) {
+            return ['target' => $sleevedQty, 'unit_note' => 'Shawl Bazo'];
+        }
+    }
+
+    $setPieces = get_product_set_pieces((string)($lot['product_type'] ?? ''), (string)($lot['product_name'] ?? ''));
+    if ($setPieces > 1 && $base > 0) {
+        $isMultiPieceOp = (
+            in_array($opCode, ['op-katai', 'op-cut', 'op-safty', 'op-tankay', 'op-mpress'], true)
+            || preg_match('/\b(katai|cutting|safty|safety|overlock|tankay|taanke|mall\s*press|mallpress)\b/i', $opName)
+        );
+        if ($isMultiPieceOp) {
+            return ['target' => $base * $setPieces, 'unit_note' => "{$setPieces}pc Set"];
+        }
+    }
+
+    return ['target' => $base, 'unit_note' => ''];
+}
+
+/**
+ * Filter a product's element rows for a specific lot, excluding any optional
+ * elements unchecked during lot creation (stored in anatomy_breakdown.excluded_elements).
+ */
+function filter_lot_included_elements(array $elements, array $lot): array {
+    if (empty($elements) || empty($lot['anatomy_breakdown'])) {
+        return $elements;
+    }
+    $ab = is_array($lot['anatomy_breakdown'])
+        ? $lot['anatomy_breakdown']
+        : (json_decode((string)$lot['anatomy_breakdown'], true) ?: []);
+    $excluded = array_map('intval', (array)($ab['excluded_elements'] ?? []));
+    if (empty($excluded)) {
+        return $elements;
+    }
+    return array_values(array_filter($elements, function ($el) use ($excluded) {
+        $eid = (int)($el['id'] ?? 0);
+        return $eid <= 0 || !in_array($eid, $excluded, true);
+    }));
 }
 
 /**
@@ -1639,4 +1735,135 @@ function delete_worker_safely(PDO $db, int $workerId): array {
         return ['ok' => false, 'message' => "Failed to delete worker '$wName': " . $e->getMessage()];
     }
 }
+
+/**
+ * Ensure the reusable garment element catalog table exists and is seeded once.
+ */
+function ensure_garment_element_catalog(PDO $db): void {
+    static $ensured = false;
+    if ($ensured) return;
+    $ensured = true;
+
+    $db->exec("CREATE TABLE IF NOT EXISTS `garment_element_catalog` (
+        `id` INT AUTO_INCREMENT PRIMARY KEY,
+        `name` VARCHAR(100) NOT NULL UNIQUE,
+        `default_qty` DECIMAL(8,2) NOT NULL DEFAULT 1.00,
+        `default_pieces_per_palla` DECIMAL(8,2) NOT NULL DEFAULT 1.00,
+        `default_rate_per_palla` DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+        `default_sam_minutes` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+        `default_press_divisor` DECIMAL(6,2) NULL DEFAULT NULL,
+        `default_notes` VARCHAR(255) NULL,
+        `sort_order` INT NOT NULL DEFAULT 0,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    if (!$db->query("SHOW COLUMNS FROM `garment_element_catalog` LIKE 'default_press_divisor'")->fetch()) {
+        $db->exec("ALTER TABLE `garment_element_catalog` ADD COLUMN `default_press_divisor` DECIMAL(6,2) NULL DEFAULT NULL AFTER `default_sam_minutes`");
+    }
+    if (!$db->query("SHOW COLUMNS FROM `product_elements` LIKE 'press_divisor'")->fetch()) {
+        $db->exec("ALTER TABLE `product_elements` ADD COLUMN `press_divisor` DECIMAL(6,2) NULL DEFAULT NULL");
+    }
+
+    $count = (int)$db->query("SELECT COUNT(*) FROM garment_element_catalog")->fetchColumn();
+    if ($count === 0) {
+        $defaults = [
+            ['Front Panel', 1, 1, 20, 3.5, '1 panel = 1 front body', 1],
+            ['Back Panel', 1, 1, 20, 3.5, '1 panel = 1 back body', 2],
+            ['Bazo / Sleeves', 2, 2, 20, 4.0, '1 panel yields 2 sleeves', 3],
+            ['Sleeves', 2, 2, 20, 4.0, 'Left & right sleeves', 4],
+            ['V-Neck Trim', 1, 1, 10, 1.0, 'V-Gala rib', 5],
+            ['Gol Gala', 1, 1, 10, 1.5, 'Round neck rib', 6],
+            ['Moday', 2, 2, 10, 1.0, 'Armhole trim (sleeveless/sando only)', 7],
+            ['Pockets', 2, 4, 20, 0.5, '1 panel yields 4 pockets', 8],
+            ['Single Pocket', 1, 2, 20, 0.5, '1 panel yields 2 pockets', 9],
+            ['Bon', 2, 2, 15, 2.0, 'Ribbed bon', 10],
+            ['Cuffs', 2, 2, 10, 1.0, 'Sleeve cuffs', 11],
+            ['Bottom Hem', 1, 1, 10, 1.0, 'Waist rib', 12],
+            ['Stand Collar', 1, 1, 10, 1.5, 'Stand collar', 13],
+            ['Hood', 1, 1, 15, 2.0, 'Attached hood', 14],
+            ['Zipper Placket', 1, 1, 10, 1.5, 'Front zipper placket', 15],
+            ['Button Placket', 1, 1, 10, 1.5, 'Front button placket', 16],
+            ['Waistband', 1, 1, 10, 1.0, 'Waistband trim', 17],
+            ['Belt', 1, 1, 10, 1.0, 'Waist belt', 18],
+            ['Inner Lining', 1, 1, 15, 2.0, 'Inner lining', 19],
+        ];
+        $ins = $db->prepare("INSERT IGNORE INTO garment_element_catalog
+            (name, default_qty, default_pieces_per_palla, default_rate_per_palla, default_sam_minutes, default_notes, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)");
+        foreach ($defaults as $d) {
+            $ins->execute($d);
+        }
+
+        // Also seed any existing distinct element names from product_elements
+        $existing = $db->query("SELECT element_name,
+                MAX(quantity) AS qty,
+                MAX(pieces_per_palla) AS ppp,
+                MAX(rate_per_palla) AS rpp,
+                MAX(default_sam_minutes) AS sam,
+                MAX(notes) AS notes
+            FROM product_elements
+            WHERE TRIM(element_name) != ''
+            GROUP BY element_name
+            ORDER BY element_name ASC")->fetchAll(PDO::FETCH_ASSOC);
+        $sort = 100;
+        foreach ($existing as $row) {
+            $ins->execute([
+                trim($row['element_name']),
+                max(0, (float)($row['qty'] ?? 1)),
+                max(0.01, (float)($row['ppp'] ?? 1)),
+                max(0, (float)($row['rpp'] ?? 0)),
+                max(0, (float)($row['sam'] ?? 0)),
+                trim((string)($row['notes'] ?? '')),
+                $sort++
+            ]);
+        }
+    }
+}
+
+/**
+ * Fetch all garment element catalog entries with product usage counts.
+ */
+function get_garment_element_catalog(PDO $db): array {
+    ensure_garment_element_catalog($db);
+    $sql = "SELECT c.*, COUNT(DISTINCT pe.product_id) AS product_count
+            FROM garment_element_catalog c
+            LEFT JOIN product_elements pe ON LOWER(TRIM(pe.element_name)) = LOWER(TRIM(c.name))
+            GROUP BY c.id
+            ORDER BY c.sort_order ASC, c.name ASC";
+    return $db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+}
+
+/**
+ * Auto-register newly saved product element names into garment_element_catalog.
+ */
+function sync_garment_element_catalog_items(PDO $db, array $items): void {
+    if (empty($items)) return;
+    ensure_garment_element_catalog($db);
+    $ins = $db->prepare("INSERT IGNORE INTO garment_element_catalog
+        (name, default_qty, default_pieces_per_palla, default_rate_per_palla, default_sam_minutes, default_press_divisor, default_notes, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 200)");
+    $fillDiv = $db->prepare("UPDATE garment_element_catalog
+        SET default_press_divisor = ?
+        WHERE LOWER(TRIM(name)) = LOWER(?) AND default_press_divisor IS NULL");
+    foreach ($items as $item) {
+        $name = trim((string)($item['name'] ?? ''));
+        if ($name === '') continue;
+        $pressDiv = (isset($item['press_divisor']) && $item['press_divisor'] !== '' && $item['press_divisor'] !== null)
+            ? max(0, (float)$item['press_divisor'])
+            : null;
+        $ins->execute([
+            $name,
+            max(0, (float)($item['qty'] ?? 1)),
+            max(0.01, (float)($item['ppp'] ?? 1)),
+            max(0, (float)($item['rpp'] ?? 0)),
+            max(0, (float)($item['sam'] ?? 0)),
+            $pressDiv,
+            trim((string)($item['notes'] ?? '')),
+        ]);
+        if ($pressDiv !== null) {
+            $fillDiv->execute([$pressDiv, $name]);
+        }
+    }
+}
+
 

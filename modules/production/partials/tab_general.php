@@ -151,8 +151,8 @@
                                 <th style="width: 95px;">Sub-Lot / Des.</th>
                                 <th style="min-width: 210px;">Work Code / Operation</th>
                                 <th style="min-width: 175px;">Worker</th>
-                                <th style="width: 95px;">Rate / pc</th>
-                                <th style="width: 95px;">Qty (pcs)</th>
+                                <th style="min-width: 110px; width: 110px;">Rate / pc</th>
+                                <th style="min-width: 110px; width: 110px;">Qty (pcs)</th>
                                 <th style="width: 110px;" class="text-end">Amount</th>
                                 <th style="min-width: 135px;">Lot Status</th>
                                 <th style="min-width: 110px;">Note</th>

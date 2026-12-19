@@ -49,6 +49,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'updat
     $elemPallasPerGarment = $_POST['pallas_per_garment'] ?? [];
     $elemRatePerPalla = $_POST['rate_per_palla'] ?? [];
     $elemSams = $_POST['element_sam'] ?? [];
+    $elemPressDivs = $_POST['press_divisor'] ?? [];
     $elemNotes = $_POST['element_notes'] ?? [];
 
     if (empty($code) || empty($name)) {
@@ -61,13 +62,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'updat
             $uStmt = $db->prepare("UPDATE products SET code = ?, name = ?, category_id = ?, product_type = ?, description = ?, default_workflow_template_id = ?, is_active = ? WHERE id = ?");
             $uStmt->execute([$code, $name, $categoryId, $productType, $desc, $templateId, $isActive, $productId]);
 
-            // 2. Synchronize Product Elements
-            $db->prepare("DELETE FROM product_elements WHERE product_id = ?")->execute([$productId]);
+            // 2. Synchronize Product Elements cleanly without breaking foreign keys on existing lots
+            $existingStmt = $db->prepare("SELECT id, element_name FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+            $existingStmt->execute([$productId]);
+            $existingByName = [];
+            $existingRows = $existingStmt->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($existingRows as $er) {
+                $key = strtolower(trim($er['element_name']));
+                if ($key !== '' && !isset($existingByName[$key])) {
+                    $existingByName[$key] = (int)$er['id'];
+                }
+            }
 
+            $updElem = $db->prepare("UPDATE product_elements
+                SET element_name = ?, quantity = ?, multiplier = ?, pieces_per_palla = ?, pallas_per_garment = ?, rate_per_palla = ?, default_sam_minutes = ?, press_divisor = ?, notes = ?, sort_order = ?
+                WHERE id = ? AND product_id = ?");
             $insElem = $db->prepare("INSERT INTO product_elements 
-                (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, default_sam_minutes, notes, sort_order) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, default_sam_minutes, press_divisor, notes, sort_order) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             $savedCount = 0;
+            $keptIds = [];
+            $catalogSyncItems = [];
             if (is_array($elemNames) && !empty($elemNames)) {
                 $sort = 1;
                 foreach ($elemNames as $idx => $eName) {
@@ -78,13 +93,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'updat
                     $ppg = isset($elemPallasPerGarment[$idx]) && $elemPallasPerGarment[$idx] !== '' ? max(0, (float)$elemPallasPerGarment[$idx]) : ($ppp > 0 ? round($q / $ppp, 4) : $q);
                     $rpp = max(0, (float)($elemRatePerPalla[$idx] ?? 0.00));
                     $sam = max(0, (float)($elemSams[$idx] ?? 0.00));
+                    $rawDiv = isset($elemPressDivs[$idx]) ? trim((string)$elemPressDivs[$idx]) : '';
+                    $pressDiv = ($rawDiv !== '') ? max(0, (float)$rawDiv) : null;
                     $notes = trim($elemNotes[$idx] ?? '');
-                    $insElem->execute([$productId, $eName, $q, $q, $ppp, $ppg, $rpp, $sam, $notes, $sort++]);
+
+                    $key = strtolower($eName);
+                    if (isset($existingByName[$key]) && !in_array($existingByName[$key], $keptIds, true)) {
+                        $elId = $existingByName[$key];
+                        $updElem->execute([$eName, $q, $q, $ppp, $ppg, $rpp, $sam, $pressDiv, $notes, $sort++, $elId, $productId]);
+                        $keptIds[] = $elId;
+                    } else {
+                        $insElem->execute([$productId, $eName, $q, $q, $ppp, $ppg, $rpp, $sam, $pressDiv, $notes, $sort++]);
+                        $keptIds[] = (int)$db->lastInsertId();
+                    }
+
+                    $catalogSyncItems[] = [
+                        'name' => $eName,
+                        'qty' => $q,
+                        'ppp' => $ppp,
+                        'rpp' => $rpp,
+                        'sam' => $sam,
+                        'press_divisor' => $pressDiv,
+                        'notes' => $notes,
+                    ];
                     $savedCount++;
                 }
             }
 
-            $db->commit();
+            // Safely detach/remove only elements removed from the product
+            $detachLoe = $db->prepare("UPDATE lot_operator_element_entries SET element_id = NULL, custom_element_name = COALESCE(NULLIF(custom_element_name, ''), ?) WHERE element_id = ?");
+            $delWer = $db->prepare("DELETE FROM worker_element_rates WHERE element_id = ?");
+            $delElem = $db->prepare("DELETE FROM product_elements WHERE id = ? AND product_id = ?");
+            foreach ($existingRows as $er) {
+                $erId = (int)$er['id'];
+                if (!in_array($erId, $keptIds, true)) {
+                    $detachLoe->execute([$er['element_name'], $erId]);
+                    $delWer->execute([$erId]);
+                    $delElem->execute([$erId, $productId]);
+                }
+            }
+
+            if ($db->inTransaction()) {
+                $db->commit();
+            }
+            sync_garment_element_catalog_items($db, $catalogSyncItems);
             log_audit('UPDATE', 'products', $productId, null, ['name' => $name, 'code' => $code, 'elements_count' => $savedCount]);
             redirect('modules/settings/products.php', "Product '$name' updated successfully with $savedCount pattern elements!");
         } catch (Exception $e) {
@@ -177,7 +229,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <div class="col-12 col-md-2">
                             <label class="form-label fw-semibold">Product Type</label>
                             <select name="product_type" class="form-select">
-                                <?php foreach (['Coat', 'Sweater', 'Jacket', 'Cardigan', 'Vest', 'Other'] as $pt): ?>
+                                <?php foreach (['Coat', 'Sweater', 'Cordset 2pc', 'Cordset 3pc', 'Jacket', 'Cardigan', 'Vest', 'Other'] as $pt): ?>
                                     <option value="<?= $pt ?>" <?= $product['product_type'] === $pt ? 'selected' : '' ?>><?= $pt ?></option>
                                 <?php endforeach; ?>
                             </select>
@@ -243,7 +295,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <span class="small fw-bold text-dark text-uppercase" style="font-size: 0.75rem;">
                                 <i class="bi bi-plus-circle me-1 text-primary"></i> 1-Click Quick Add Common Garment Parts:
                             </span>
-                            <span class="small text-muted">Click any chip to add immediately</span>
+                            <div class="d-flex align-items-center gap-2">
+                                <span class="small text-muted d-none d-md-inline">Click any chip to add immediately</span>
+                                <button type="button" class="btn btn-sm btn-outline-primary fw-semibold py-0 px-2" data-bs-toggle="modal" data-bs-target="#manageElementsCatalogModal">
+                                    <i class="bi bi-pencil-square me-1"></i> Manage Elements List (Edit / Delete)
+                                </button>
+                            </div>
                         </div>
                         <div class="d-flex flex-wrap gap-2" id="quickChipsContainer">
                             <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Front Panel" data-qty="1" data-ppp="1" data-ppg="1" data-sam="3.5" data-rpp="20" data-notes="1 panel = 1 front body">
@@ -267,12 +324,32 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Gol Gala" data-qty="1" data-ppp="1" data-ppg="1" data-sam="1.5" data-rpp="10" data-notes="Ribbed collar / stand neck">
                                 + Round Neck (1 Palla)
                             </button>
+                            <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="V-Neck Trim" data-qty="1" data-ppp="1" data-ppg="1" data-sam="1.0" data-rpp="10" data-notes="V-Gala rib (applies to both sleeved & sando)">
+                                + V-Neck Trim (1 pc · 1 Palla)
+                            </button>
                             <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Bon" data-qty="2" data-ppp="2" data-ppg="1" data-sam="2.0" data-rpp="15" data-notes="Ribbed bon">
                                 + Bon (2 pcs · 1 Palla)
                             </button>
-                            <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Moday Tape" data-qty="2" data-ppp="2" data-ppg="1" data-sam="1.0" data-rpp="10" data-notes="Armhole tape">
-                                + Armhole Tape (2 pcs · 1 Palla)
+                            <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Moday" data-qty="2" data-ppp="2" data-ppg="1" data-sam="1.0" data-rpp="10" data-notes="Armhole tape (auto-applies to sleeveless/sando only)">
+                                + Moday / Armhole (2 pcs · 1 Palla)
                             </button>
+                        </div>
+                    </div>
+
+                    <!-- Concise Guide: Columns & Sleeved vs Sando Auto-Rule -->
+                    <div class="alert alert-info py-2 px-3 small d-flex flex-column gap-1 mb-3 border-info-subtle">
+                        <div>
+                            <i class="bi bi-info-circle-fill me-1"></i>
+                            <strong>Column Guide:</strong>
+                            <code>Pcs / Garment</code> = 1 sweater ke cut pieces (e.g. 1 Front, 1 V-Neck, 2 Sleeves, 2 Moday) ·
+                            <code>Pcs / Palla</code> = 1 knitted Palle se kitne pieces nikalte hain ·
+                            <code>Pallas / Garment</code> = khud calculate hota hai (<code>Pcs ÷ Pcs/Palla</code>).
+                        </div>
+                        <div>
+                            <i class="bi bi-diagram-3-fill me-1"></i>
+                            <strong>Baazu vs Sando Auto-Rule:</strong>
+                            Yahan sab parts ek saath save karein. Naye Lot mein <strong>Style Anatomy Breakdown</strong> ON karne par
+                            <strong>Sleeves</strong> sirf <em>With Sleeves</em> par, <strong>Moday</strong> sirf <em>Sleeveless (Sando)</em> par, aur <strong>V-Neck / Front / Back</strong> dono par khud lagte hain.
                         </div>
                     </div>
 
@@ -282,12 +359,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <thead class="table-light">
                                 <tr>
                                     <th style="width: 40px;" class="text-center">#</th>
-                                    <th style="min-width: 180px;">Element / Component Name *</th>
-                                    <th style="width: 125px;" class="text-center" title="Number of cut pieces required per finished garment">Pcs / Garment *<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(Pcs / Garment)</span></th>
-                                    <th style="width: 135px;" class="text-center" title="How many cut pieces yielded from 1 knitted panel (Yield pieces per Palla)">Pcs / Palla *<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(Yield / Palla)</span></th>
-                                    <th style="width: 130px;" class="text-center" title="Knitted panels required per garment = Pcs ÷ Yield">Pallas / Garment<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(Pallas / Garment)</span></th>
+                                    <th style="min-width: 195px;">Element / Component Name *</th>
+                                    <th style="width: 135px;" class="text-center" title="Number of cut pieces required per finished garment">Pcs / Garment *<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(1 sweater ke pcs)</span></th>
+                                    <th style="width: 135px;" class="text-center" title="How many cut pieces yielded from 1 knitted panel (Yield pieces per Palla)">Pcs / Palla *<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(1 Palle se pcs)</span></th>
+                                    <th style="width: 135px;" class="text-center" title="Knitted panels required per garment = Pcs ÷ Yield">Pallas / Garment<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(Auto: Pcs ÷ Palla)</span></th>
                                     <th style="width: 140px;" class="text-center" title="Knitting operator rate per Palla">Rate / Palla (Rs.)<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(Rate / Palla)</span></th>
                                     <th style="width: 105px;" class="text-center">⏱️ Est. SAM<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(mins)</span></th>
+                                    <th style="width: 110px;" class="text-center" title="LALA Panel Press Divisor: e.g. 2.5, 2, 1, 4, 12, or 0 (Skip)">LALA Div (÷)<br><span class="text-muted fw-normal" style="font-size: 0.72rem;">(2.5 / 2 / 1 / 0)</span></th>
                                     <th>Specifications & Notes</th>
                                     <th style="width: 60px;" class="text-center">Action</th>
                                 </tr>
@@ -305,7 +383,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <tr class="element-row">
                                             <td class="text-center fw-bold text-muted row-index"><?= $idx + 1 ?></td>
                                             <td>
-                                                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold el-name-input" value="<?= clean($el['element_name']) ?>" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" required>
+                                                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold el-name-input" value="<?= clean($el['element_name']) ?>" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" autocomplete="off" required>
+                                                <div class="el-anatomy-badge mt-1"></div>
                                             </td>
                                             <td>
                                                 <div class="input-group input-group-sm">
@@ -340,6 +419,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                     <input type="number" step="any" min="0" name="element_sam[]" class="form-control text-center fw-bold text-primary el-sam-input" value="<?= (float)($el['default_sam_minutes'] ?? 0.0) ?>" placeholder="0.0">
                                                     <span class="input-group-text px-1 small text-muted">m</span>
                                                 </div>
+                                            </td>
+                                            <td>
+                                                <?php $elDivVal = (isset($el['press_divisor']) && $el['press_divisor'] !== null && $el['press_divisor'] !== '') ? (float)$el['press_divisor'] : ''; ?>
+                                                <input type="number" step="any" min="0" name="press_divisor[]" class="form-control form-control-sm text-center fw-bold text-info-emphasis el-press-div-input" value="<?= $elDivVal ?>" placeholder="Auto" title="LALA Press Divisor (2.5, 2, 1, 4, 12, or 0 = Skip)">
                                             </td>
                                             <td>
                                                 <input type="text" name="element_notes[]" class="form-control form-control-sm el-notes-input" value="<?= clean($el['notes'] ?? '') ?>" placeholder="e.g. 1 panel yields 2 sleeves">
@@ -411,32 +494,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         </form>
     </div>
 
-<!-- Datalist for autocomplete -->
-<datalist id="garmentElementsDatalist">
-    <option value="Front">
-    <option value="Front Panels">
-    <option value="Back">
-    <option value="Sleeves">
-    <option value="Long Sleeves">
-    <option value="Short Sleeves">
-    <option value="Raglan Sleeves">
-    <option value="Pockets">
-    <option value="Chest Pocket">
-    <option value="Side Pockets">
-    <option value="Collar / Neck">
-    <option value="Stand Collar">
-    <option value="V-Neck Trim">
-    <option value="Round Neck Rib">
-    <option value="Hood">
-    <option value="Detachable Hood">
-    <option value="Cuffs">
-    <option value="Bottom Hem">
-    <option value="Inner Lining">
-    <option value="Zipper Placket">
-    <option value="Button Placket">
-    <option value="Waistband">
-    <option value="Belt">
-</datalist>
+<?php require_once __DIR__ . '/../../includes/element_catalog_modal.php'; ?>
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
@@ -456,9 +514,12 @@ document.addEventListener('DOMContentLoaded', function() {
     const btnVest = document.getElementById('btnPresetVest');
     const btnSweater = document.getElementById('btnPresetSweater');
 
-    function createRow(name = '', qty = 1, notes = '', sam = 0.0, ppp = 1.0, ppg = null, rpp = 0.0) {
+    function createRow(name = '', qty = 1, notes = '', sam = 0.0, ppp = 1.0, ppg = null, rpp = 0.0, pressDiv = '') {
         if (ppg === null || ppg === undefined) {
             ppg = (ppp > 0) ? (Math.round((qty / ppp) * 1000) / 1000) : qty;
+        }
+        if ((pressDiv === '' || pressDiv === null || pressDiv === undefined) && name && typeof window.getCatalogPressDivisor === 'function') {
+            pressDiv = window.getCatalogPressDivisor(name);
         }
         const pcRate = (ppp > 0 && rpp > 0) ? (Math.round((rpp / ppp) * 100) / 100) : 0;
         const tr = document.createElement('tr');
@@ -466,7 +527,8 @@ document.addEventListener('DOMContentLoaded', function() {
         tr.innerHTML = `
             <td class="text-center fw-bold text-muted row-index">1</td>
             <td>
-                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold el-name-input" value="${escapeHtml(name)}" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" required>
+                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold el-name-input" value="${escapeHtml(name)}" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" autocomplete="off" required>
+                <div class="el-anatomy-badge mt-1"></div>
             </td>
             <td>
                 <div class="input-group input-group-sm">
@@ -503,6 +565,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
             </td>
             <td>
+                <input type="number" step="any" min="0" name="press_divisor[]" class="form-control form-control-sm text-center fw-bold text-info-emphasis el-press-div-input" value="${escapeHtml(String(pressDiv ?? ''))}" placeholder="Auto" title="LALA Press Divisor (2.5, 2, 1, 4, 12, or 0 = Skip)">
+            </td>
+            <td>
                 <input type="text" name="element_notes[]" class="form-control form-control-sm el-notes-input" value="${escapeHtml(notes)}" placeholder="e.g. Cut 2 sleeves from 1 panel">
             </td>
             <td class="text-center">
@@ -516,7 +581,28 @@ document.addEventListener('DOMContentLoaded', function() {
         recalcTotals();
     }
 
+    function getAnatomyBadgeHtml(name) {
+        const trimmed = (name || '').trim();
+        if (!trimmed) return '';
+        const isSleeve = /(sleeve|بازو|bazu|aasteen|آستین)/i.test(trimmed);
+        const isModay = /(moday|armhole|موڈھ|موڈے)/i.test(trimmed);
+        const isNeck = /(neck|gala|collar|گلا|گلہ|\bv\b)/i.test(trimmed);
+
+        if (isSleeve) {
+            return '<span class="badge bg-primary-subtle text-primary border border-primary-subtle" style="font-size:0.68rem;">With Sleeves Only (Baazu)</span>';
+        }
+        if (isModay && isNeck) {
+            return '<span class="badge bg-info-subtle text-info-emphasis border border-info-subtle" style="font-size:0.68rem;">Neck (All) + Moday (Sando Only)</span>';
+        }
+        if (isModay) {
+            return '<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle" style="font-size:0.68rem;">Sleeveless (Sando) Only · No Sleeves</span>';
+        }
+        return '<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle" style="font-size:0.68rem;">Both (Baazu + Sando)</span>';
+    }
+
     function bindRowEvents(tr) {
+        const nameInput = tr.querySelector('.el-name-input');
+        const anatomyBadge = tr.querySelector('.el-anatomy-badge');
         const minusBtn = tr.querySelector('.btn-qty-minus');
         const plusBtn = tr.querySelector('.btn-qty-plus');
         const qtyInput = tr.querySelector('.el-qty-input');
@@ -524,8 +610,25 @@ document.addEventListener('DOMContentLoaded', function() {
         const ppgInput = tr.querySelector('.el-ppg-input');
         const rppInput = tr.querySelector('.el-rpp-input');
         const samInput = tr.querySelector('.el-sam-input');
+        const pressDivInput = tr.querySelector('.el-press-div-input');
         const removeBtn = tr.querySelector('.btn-remove-row');
         const badge = tr.querySelector('.el-piece-rate-badge');
+
+        function updateAnatomyBadge() {
+            if (anatomyBadge && nameInput) {
+                anatomyBadge.innerHTML = getAnatomyBadgeHtml(nameInput.value);
+            }
+        }
+        updateAnatomyBadge();
+        if (nameInput) {
+            nameInput.addEventListener('input', function() {
+                updateAnatomyBadge();
+                if (pressDivInput && pressDivInput.value === '' && typeof window.getCatalogPressDivisor === 'function') {
+                    const catDiv = window.getCatalogPressDivisor(this.value);
+                    if (catDiv !== '') pressDivInput.value = catDiv;
+                }
+            });
+        }
 
         function updateRowPallaCalc(skipPpg = false) {
             const q = parseFloat(qtyInput ? qtyInput.value : 1) || 0;

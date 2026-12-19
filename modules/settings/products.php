@@ -48,10 +48,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $elemPallasPerGarment = $_POST['pallas_per_garment'] ?? [];
                 $elemRatePerPalla = $_POST['rate_per_palla'] ?? [];
                 $elemSams = $_POST['element_sam'] ?? [];
+                $elemPressDivs = $_POST['press_divisor'] ?? [];
+                $catalogSyncItems = [];
                 if (is_array($elemNames) && !empty($elemNames)) {
                     $insElem = $db->prepare("INSERT INTO product_elements 
-                        (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, default_sam_minutes, notes, sort_order) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                        (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, default_sam_minutes, press_divisor, notes, sort_order) 
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
                     $sort = 1;
                     foreach ($elemNames as $idx => $eName) {
                         $eName = trim($eName);
@@ -61,12 +63,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $ppg = isset($elemPallasPerGarment[$idx]) && $elemPallasPerGarment[$idx] !== '' ? max(0, (float)$elemPallasPerGarment[$idx]) : ($ppp > 0 ? round($q / $ppp, 4) : $q);
                         $rpp = max(0, (float)($elemRatePerPalla[$idx] ?? 0.00));
                         $sam = max(0, (float)($elemSams[$idx] ?? 0.00));
+                        $rawDiv = isset($elemPressDivs[$idx]) ? trim((string)$elemPressDivs[$idx]) : '';
+                        $pressDiv = ($rawDiv !== '') ? max(0, (float)$rawDiv) : null;
                         $notes = trim($elemNotes[$idx] ?? '');
-                        $insElem->execute([$newProductId, $eName, $q, $q, $ppp, $ppg, $rpp, $sam, $notes, $sort++]);
+                        $insElem->execute([$newProductId, $eName, $q, $q, $ppp, $ppg, $rpp, $sam, $pressDiv, $notes, $sort++]);
+                        $catalogSyncItems[] = [
+                            'name' => $eName,
+                            'qty' => $q,
+                            'ppp' => $ppp,
+                            'rpp' => $rpp,
+                            'sam' => $sam,
+                            'press_divisor' => $pressDiv,
+                            'notes' => $notes,
+                        ];
                         $savedElemCount++;
                     }
                 }
 
+                sync_garment_element_catalog_items($db, $catalogSyncItems);
                 $db->commit();
                 log_audit('CREATE', 'products', $newProductId, null, ['name' => $name, 'code' => $code, 'elements' => $savedElemCount]);
                 redirect('modules/settings/products.php#products', "Product '$name' created successfully with $savedElemCount garment elements!");
@@ -507,6 +521,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <select name="product_type" class="form-select">
                                         <option value="Coat">Coat</option>
                                         <option value="Sweater">Sweater</option>
+                                        <option value="Cordset 2pc">Cordset 2pc</option>
+                                        <option value="Cordset 3pc">Cordset 3pc</option>
                                         <option value="Jacket" selected>Jacket</option>
                                         <option value="Cardigan">Cardigan</option>
                                         <option value="Vest">Vest</option>
@@ -548,8 +564,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
                                 <!-- Quick Add 1-Click Chips -->
                                 <div class="p-2 bg-light border rounded-2 mb-3">
-                                    <div class="small fw-bold text-dark text-uppercase mb-2" style="font-size: 0.72rem;">
-                                        <i class="bi bi-plus-circle me-1 text-primary"></i> 1-Click Quick Add Common Garment Parts:
+                                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                                        <span class="small fw-bold text-dark text-uppercase" style="font-size: 0.72rem;">
+                                            <i class="bi bi-plus-circle me-1 text-primary"></i> 1-Click Quick Add Common Garment Parts:
+                                        </span>
+                                        <button type="button" class="btn btn-sm btn-outline-primary fw-semibold py-0 px-2" data-bs-toggle="modal" data-bs-target="#manageElementsCatalogModal">
+                                            <i class="bi bi-pencil-square me-1"></i> Manage Elements List (Edit / Delete)
+                                        </button>
                                     </div>
                                     <div class="d-flex flex-wrap gap-1" id="prodQuickChips">
                                         <button type="button" class="btn btn-sm btn-white border shadow-xs py-1 px-2 prod-quick-chip" data-name="Front Panel" data-qty="1" data-ppp="1" data-ppg="1" data-rpp="20" data-sam="3.5" data-notes="1 panel = 1 front body">+ Front (1 Palla)</button>
@@ -576,6 +597,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 <th style="width: 125px;" class="text-center" title="Pallas required per garment">Pallas / Unit</th>
                                                 <th style="width: 130px;" class="text-center" title="Rate per knitted Palla">Rate / Palla (Rs.)</th>
                                                 <th style="width: 100px;" class="text-center">⏱️ SAM</th>
+                                                <th style="width: 105px;" class="text-center" title="LALA Panel Press Divisor (2.5, 2, 1, 4, 12, or 0 = Skip)">LALA Div (÷)</th>
                                                 <th>Pattern / Fabric Notes</th>
                                                 <th style="width: 50px;" class="text-center">Action</th>
                                             </tr>
@@ -1436,28 +1458,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
     </div>
 </div>
 
-<!-- Datalist for autocomplete -->
-<datalist id="garmentElementsDatalist">
-    <option value="Front">
-    <option value="Front Panels">
-    <option value="Back">
-    <option value="Sleeves">
-    <option value="Long Sleeves">
-    <option value="Short Sleeves">
-    <option value="Pockets">
-    <option value="Side Pockets">
-    <option value="Collar / Neck">
-    <option value="Stand Collar">
-    <option value="V-Neck Trim">
-    <option value="Round Neck Rib">
-    <option value="Hood">
-    <option value="Cuffs">
-    <option value="Bottom Hem">
-    <option value="Inner Lining">
-    <option value="Zipper Placket">
-    <option value="Waistband">
-    <option value="Belt">
-</datalist>
+<?php require_once __DIR__ . '/../../includes/element_catalog_modal.php'; ?>
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
@@ -1480,9 +1481,12 @@ document.addEventListener('DOMContentLoaded', function() {
     const lblSam = document.getElementById('lblProdTotalSam');
     const btnAddProdRow = document.getElementById('btnAddProdElementRow');
 
-    function createProdRow(name = '', qty = 1, notes = '', sam = 0.0, ppp = 1.0, ppg = null, rpp = 0.0) {
+    function createProdRow(name = '', qty = 1, notes = '', sam = 0.0, ppp = 1.0, ppg = null, rpp = 0.0, pressDiv = '') {
         if (ppg === null || ppg === undefined) {
             ppg = (ppp > 0) ? (Math.round((qty / ppp) * 1000) / 1000) : qty;
+        }
+        if ((pressDiv === '' || pressDiv === null || pressDiv === undefined) && name && typeof window.getCatalogPressDivisor === 'function') {
+            pressDiv = window.getCatalogPressDivisor(name);
         }
         const pcRate = (ppp > 0 && rpp > 0) ? (Math.round((rpp / ppp) * 100) / 100) : 0;
         const tr = document.createElement('tr');
@@ -1490,7 +1494,7 @@ document.addEventListener('DOMContentLoaded', function() {
         tr.innerHTML = `
             <td class="text-center fw-bold text-muted p-row-idx">1</td>
             <td>
-                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold" value="${escapeHtml(name)}" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" required>
+                <input type="text" name="element_name[]" class="form-control form-control-sm fw-semibold" value="${escapeHtml(name)}" placeholder="e.g. Front, Sleeves, Pockets" list="garmentElementsDatalist" autocomplete="off" required>
             </td>
             <td>
                 <div class="input-group input-group-sm">
@@ -1527,6 +1531,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
             </td>
             <td>
+                <input type="number" step="any" min="0" name="press_divisor[]" class="form-control form-control-sm text-center fw-bold text-info-emphasis el-press-div-input" value="${escapeHtml(String(pressDiv ?? ''))}" placeholder="Auto" title="LALA Press Divisor (2.5, 2, 1, 4, 12, or 0 = Skip)">
+            </td>
+            <td>
                 <input type="text" name="element_notes[]" class="form-control form-control-sm" value="${escapeHtml(notes)}" placeholder="e.g. Cut 2 panels, ribbed cuffs, welt finish">
             </td>
             <td class="text-center">
@@ -1541,6 +1548,8 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function bindProdRowEvents(tr) {
+        const nameInp = tr.querySelector('input[name="element_name[]"]');
+        const pressDivInp = tr.querySelector('.el-press-div-input');
         const minus = tr.querySelector('.btn-pel-minus');
         const plus = tr.querySelector('.btn-pel-plus');
         const qty = tr.querySelector('.pel-qty-val');
@@ -1550,6 +1559,15 @@ document.addEventListener('DOMContentLoaded', function() {
         const sam = tr.querySelector('.pel-sam-val');
         const remove = tr.querySelector('.btn-pel-remove');
         const badge = tr.querySelector('.pel-piece-rate-badge');
+
+        if (nameInp && pressDivInp) {
+            nameInp.addEventListener('input', function() {
+                if (pressDivInp.value === '' && typeof window.getCatalogPressDivisor === 'function') {
+                    const catDiv = window.getCatalogPressDivisor(this.value);
+                    if (catDiv !== '') pressDivInp.value = catDiv;
+                }
+            });
+        }
 
         function updateRowPallaCalc(skipPpg = false) {
             const q = parseFloat(qty ? qty.value : 1) || 0;
