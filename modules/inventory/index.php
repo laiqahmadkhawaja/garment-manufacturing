@@ -68,7 +68,9 @@ $whFilter = (int)($_GET['warehouse_id'] ?? 0);
 
 $sql = "SELECT fg.*, p.name AS product_name, p.code AS product_code, p.picture AS product_picture,
                d.design_number, c.name AS color_name, c.hex_code, s.name AS size_name, s.code AS size_code,
-               l.lot_number, l.sketch_image, wh.name AS warehouse_name 
+               l.lot_number, l.sketch_image, l.total_pieces AS lot_total_pieces,
+               l.has_anatomy_variants, l.anatomy_breakdown,
+               wh.name AS warehouse_name 
         FROM finished_goods_stock fg 
         JOIN products p ON fg.product_id = p.id 
         LEFT JOIN designs d ON fg.design_id = d.id 
@@ -99,9 +101,47 @@ $stocks = $stmt->fetchAll();
 
 $totalAvailable = 0;
 $totalDispatched = 0;
+$lotStockGroups = [];
 foreach ($stocks as $s) {
-    $totalAvailable += (int)$s['current_stock'];
-    $totalDispatched += (int)$s['dispatched_stock'];
+    $avail = (int)$s['current_stock'];
+    $disp  = (int)$s['dispatched_stock'];
+    $totalAvailable += $avail;
+    $totalDispatched += $disp;
+
+    $lid = (int)$s['lot_id'];
+    if (!isset($lotStockGroups[$lid])) {
+        $ab = (!empty($s['has_anatomy_variants']) && !empty($s['anatomy_breakdown']))
+            ? (json_decode((string)$s['anatomy_breakdown'], true) ?: [])
+            : [];
+        $lotStockGroups[$lid] = [
+            'lot_id'          => $lid,
+            'lot_number'      => $s['lot_number'],
+            'product_name'    => $s['product_name'],
+            'product_code'    => $s['product_code'],
+            'design_number'   => $s['design_number'],
+            'sketch_image'    => $s['sketch_image'],
+            'product_picture' => $s['product_picture'],
+            'lot_total'       => (int)($s['lot_total_pieces'] ?? 0),
+            'has_anatomy'     => !empty($s['has_anatomy_variants']) && !empty($ab),
+            'with_sleeves'    => (int)($ab['with_sleeves'] ?? $ab['sleeved'] ?? 0),
+            'sleeveless'      => (int)($ab['sleeveless'] ?? 0),
+            'current_stock'   => 0,
+            'dispatched_stock'=> 0,
+            'warehouses'      => [],
+            'colors'          => [],
+            'first_stock_id'  => (int)$s['id'],
+        ];
+    }
+    $lotStockGroups[$lid]['current_stock'] += $avail;
+    $lotStockGroups[$lid]['dispatched_stock'] += $disp;
+    if (!empty($s['warehouse_name'])) {
+        $lotStockGroups[$lid]['warehouses'][$s['warehouse_name']] = true;
+    }
+    $cKey = $s['color_name'];
+    if (!isset($lotStockGroups[$lid]['colors'][$cKey])) {
+        $lotStockGroups[$lid]['colors'][$cKey] = ['name' => $s['color_name'], 'hex' => $s['hex_code'], 'qty' => 0];
+    }
+    $lotStockGroups[$lid]['colors'][$cKey]['qty'] += $avail;
 }
 
 $products = $db->query("SELECT id, name FROM products ORDER BY name ASC")->fetchAll();
@@ -201,8 +241,147 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         </div>
 
-        <!-- Stock Table -->
-        <div class="card-modern">
+        <!-- View Switcher Tabs: Lot-Wise Ready Stock vs Color & Size Matrix -->
+        <ul class="nav nav-pills mb-3 gap-2" id="fgStockTabs" role="tablist">
+            <li class="nav-item" role="presentation">
+                <button class="nav-link active fw-bold" id="tabLotSummaryBtn" data-bs-toggle="pill" data-bs-target="#paneLotSummary" type="button" role="tab">
+                    <i class="bi bi-layers-fill me-1"></i> Lot-Wise Ready Stock (<?= count($lotStockGroups) ?> Lots)
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link fw-semibold" id="tabColorMatrixBtn" data-bs-toggle="pill" data-bs-target="#paneColorMatrix" type="button" role="tab">
+                    <i class="bi bi-palette-fill me-1"></i> Color &amp; Size Breakdown (<?= count($stocks) ?> Items)
+                </button>
+            </li>
+        </ul>
+
+        <div class="tab-content">
+            <!-- TAB 1: LOT-WISE READY STOCK SUMMARY (Shows Bazo vs Sendo breakdown per lot) -->
+            <div class="tab-pane fade show active" id="paneLotSummary" role="tabpanel">
+                <div class="card-modern mb-4">
+                    <div class="card-modern-header">
+                        <h6 class="fw-bold mb-0 text-dark">Lot-Wise Ready Stock Summary (<?= count($lotStockGroups) ?> Lots)</h6>
+                    </div>
+                    <div class="card-modern-body p-0">
+                        <div class="table-responsive">
+                            <table class="table table-modern align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th style="width: 64px;" class="text-center">Photo</th>
+                                        <th>Lot # &amp; Design</th>
+                                        <th>Product &amp; Ready Variants (Bazo / Sendo)</th>
+                                        <th>Colors Breakdown</th>
+                                        <th>Warehouse</th>
+                                        <th class="text-end">Available Stock</th>
+                                        <th class="text-end">Dispatched</th>
+                                        <th class="text-end">Quick Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php if (empty($lotStockGroups)): ?>
+                                        <tr><td colspan="8" class="text-center py-4 text-muted">No finished goods in stock. Once lots are packed, ready stock appears here automatically.</td></tr>
+                                    <?php else: ?>
+                                        <?php foreach ($lotStockGroups as $lg):
+                                            $imgRel = !empty($lg['sketch_image']) ? $lg['sketch_image'] : ($lg['product_picture'] ?? '');
+                                            $hasImg = !empty($imgRel) && file_exists(__DIR__ . '/../../' . $imgRel);
+                                            $avail = $lg['current_stock'];
+                                            $slvReady = 0;
+                                            $sandoReady = 0;
+                                            if ($lg['has_anatomy'] && $lg['lot_total'] > 0 && ($lg['with_sleeves'] > 0 || $lg['sleeveless'] > 0)) {
+                                                $slvReady = (int)round(($lg['with_sleeves'] / $lg['lot_total']) * $avail);
+                                                $sandoReady = max(0, $avail - $slvReady);
+                                            }
+                                        ?>
+                                            <tr>
+                                                <td class="text-center">
+                                                    <button type="button" class="btn btn-link p-0 border-0 btn-update-stock-photo"
+                                                            data-lot-id="<?= $lg['lot_id'] ?>"
+                                                            data-lot-num="<?= clean($lg['lot_number']) ?>"
+                                                            data-prod-name="<?= clean($lg['product_name']) ?>"
+                                                            data-img="<?= $hasImg ? BASE_URL . clean($imgRel) : '' ?>"
+                                                            data-has-sketch="<?= !empty($lg['sketch_image']) ? '1' : '0' ?>"
+                                                            title="Click to upload / update ready stock photo">
+                                                        <?php if ($hasImg): ?>
+                                                            <img src="<?= BASE_URL . clean($imgRel) ?>" alt="Garment" class="rounded border shadow-xs" style="width: 48px; height: 48px; object-fit: cover;">
+                                                        <?php else: ?>
+                                                            <span class="d-inline-flex align-items-center justify-content-center rounded border bg-light text-muted" style="width: 48px; height: 48px;">
+                                                                <i class="bi bi-camera fs-5"></i>
+                                                            </span>
+                                                        <?php endif; ?>
+                                                    </button>
+                                                </td>
+                                                <td>
+                                                    <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $lg['lot_id'] ?>" class="fw-bold text-primary text-decoration-none fs-6">
+                                                        LOT #<?= clean($lg['lot_number']) ?>
+                                                    </a>
+                                                    <div class="text-muted small">
+                                                        <?= $lg['design_number'] ? 'Design: #' . clean($lg['design_number']) : '—' ?>
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <div class="fw-bold text-dark"><?= clean($lg['product_name']) ?></div>
+                                                    <?php if ($lg['has_anatomy'] && ($slvReady > 0 || $sandoReady > 0)): ?>
+                                                        <div class="d-flex flex-wrap gap-1 mt-1">
+                                                            <?php if ($slvReady > 0): ?>
+                                                                <span class="badge bg-primary-subtle text-primary border border-primary-subtle">
+                                                                    With Sleeves (Bazo): <strong><?= number_format($slvReady) ?> pcs</strong>
+                                                                </span>
+                                                            <?php endif; ?>
+                                                            <?php if ($sandoReady > 0): ?>
+                                                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">
+                                                                    Sleeveless (Sendo): <strong><?= number_format($sandoReady) ?> pcs</strong>
+                                                                </span>
+                                                            <?php endif; ?>
+                                                        </div>
+                                                    <?php else: ?>
+                                                        <div class="text-muted small"><?= clean($lg['product_code']) ?> · <strong><?= number_format($avail) ?> pcs</strong></div>
+                                                    <?php endif; ?>
+                                                </td>
+                                                <td>
+                                                    <div class="d-flex flex-wrap gap-1">
+                                                        <?php foreach ($lg['colors'] as $cInfo): ?>
+                                                            <span class="badge bg-light text-dark border fw-normal">
+                                                                <span class="d-inline-block rounded-circle border me-1" style="width: 8px; height: 8px; background-color: <?= clean($cInfo['hex']) ?>;"></span>
+                                                                <?= clean($cInfo['name']) ?>: <strong><?= number_format($cInfo['qty']) ?></strong>
+                                                            </span>
+                                                        <?php endforeach; ?>
+                                                    </div>
+                                                </td>
+                                                <td class="small text-muted"><?= clean(implode(', ', array_keys($lg['warehouses'])) ?: 'Main') ?></td>
+                                                <td class="text-end fw-bold fs-6 text-success"><?= number_format($avail) ?> pcs</td>
+                                                <td class="text-end text-muted fw-semibold"><?= number_format($lg['dispatched_stock']) ?> pcs</td>
+                                                <td class="text-end">
+                                                    <div class="btn-group">
+                                                        <button type="button" class="btn btn-sm btn-outline-info py-1 px-2 btn-update-stock-photo"
+                                                                data-lot-id="<?= $lg['lot_id'] ?>"
+                                                                data-lot-num="<?= clean($lg['lot_number']) ?>"
+                                                                data-prod-name="<?= clean($lg['product_name']) ?>"
+                                                                data-img="<?= $hasImg ? BASE_URL . clean($imgRel) : '' ?>"
+                                                                data-has-sketch="<?= !empty($lg['sketch_image']) ? '1' : '0' ?>"
+                                                                title="Update Ready Stock Photo">
+                                                            <i class="bi bi-camera"></i>
+                                                        </button>
+                                                        <a href="<?= BASE_URL ?>modules/inventory/transfer.php?stock_id=<?= $lg['first_stock_id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Transfer Stock">
+                                                            <i class="bi bi-arrow-left-right"></i>
+                                                        </a>
+                                                        <a href="<?= BASE_URL ?>modules/dispatch/create.php?lot_id=<?= $lg['lot_id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Create Dispatch">
+                                                            <i class="bi bi-truck me-1"></i> Dispatch
+                                                        </a>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- TAB 2: COLOR & SIZE BREAKDOWN MATRIX -->
+            <div class="tab-pane fade" id="paneColorMatrix" role="tabpanel">
+                <div class="card-modern">
             <div class="card-modern-header">
                 <h6 class="fw-bold mb-0 text-dark">Finished Products Inventory Matrix (<?= count($stocks) ?> Items)</h6>
             </div>
@@ -302,6 +481,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </div>
             </div>
         </div>
+            </div> <!-- end paneColorMatrix -->
+        </div> <!-- end tab-content -->
 
     </div>
 
