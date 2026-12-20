@@ -104,6 +104,47 @@
     </div>
 </div>
 
+<!-- CHANGE LOT / PRODUCT WORKFLOW MODAL -->
+<div class="modal fade" id="changeLotWorkflowModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-0 shadow-lg rounded-4">
+            <div class="modal-header bg-primary text-white py-2 px-3">
+                <h6 class="modal-title fw-bold mb-0"><i class="bi bi-diagram-3-fill me-2"></i> Change Workflow</h6>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body p-3">
+                <div class="small text-muted mb-2" id="cwLotProductContext"></div>
+                <div class="mb-3">
+                    <label class="form-label small fw-bold mb-1">Select Workflow Template *</label>
+                    <select id="cwTemplateSelect" class="form-select form-select-sm fw-semibold"></select>
+                    <div class="small text-muted mt-1 p-2 bg-light border rounded" id="cwTemplatePreview" style="font-size: 0.78rem;"></div>
+                </div>
+                <div class="border rounded-3 p-2 bg-light">
+                    <div class="small fw-bold text-dark mb-2">Apply this workflow to:</div>
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="radio" name="cwScope" id="cwScopeLot" value="lot" checked>
+                        <label class="form-check-label small" for="cwScopeLot">
+                            <strong class="text-primary">Only this Lot</strong> (<span id="cwLotNumLbl">LOT</span>) — sirf is lot par apply hoga
+                        </label>
+                    </div>
+                    <div class="form-check mb-0">
+                        <input class="form-check-input" type="radio" name="cwScope" id="cwScopeProduct" value="product">
+                        <label class="form-check-label small" for="cwScopeProduct">
+                            <strong class="text-success">This Lot + All Future Lots of <span id="cwProdNameLbl">Product</span></strong> — next time is product ki har nayi lot par bhi yehi workflow lagega
+                        </label>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer bg-light py-2">
+                <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary btn-sm fw-bold px-3" id="btnApplyLotWorkflow">
+                    <i class="bi bi-check2-circle me-1"></i> Apply Workflow
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- QUICK ADD WORK CODE MODAL (TAB 2) -->
 <div class="modal fade" id="quickAddOpModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">

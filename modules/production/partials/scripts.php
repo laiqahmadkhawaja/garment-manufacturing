@@ -743,14 +743,36 @@ document.addEventListener('DOMContentLoaded', function() {
         const btnSave = document.getElementById('btnSaveLotOpBatch');
         const summaryEl = document.getElementById('lotOpSummary');
 
+        const wfBadge = document.getElementById('lotOpWorkflowBadge');
+        const wfBtn = document.getElementById('btnChangeLotWorkflow');
+
         if (!lotId) {
             lotOpTbody.innerHTML = `<tr><td colspan="10" class="text-center py-5 text-muted">Select a lot above to load all its operations.</td></tr>`;
             if (btnSave) btnSave.disabled = true;
             if (summaryEl) summaryEl.textContent = 'Select a lot to load all its workflow operations.';
+            if (wfBadge) wfBadge.classList.add('d-none');
+            if (wfBtn) wfBtn.classList.add('d-none');
             return;
         }
         const lot = (genState.lots || []).find(l => parseInt(l.id, 10) === lotId);
         if (!lot) return;
+
+        // Show active workflow badge & Change Workflow button
+        if (wfBadge) {
+            let wfLabel = lot.product_workflow_name || '';
+            if (!wfLabel && Array.isArray(genState.workflow_templates)) {
+                const pTypeL = String(lot.product_type || '').toLowerCase();
+                const pNameL = String(lot.product_name || '').toLowerCase();
+                const matchedWt = genState.workflow_templates.find(wt =>
+                    (pTypeL && String(wt.product_type || '').toLowerCase() === pTypeL) ||
+                    (pNameL.includes('shawl') && String(wt.name || '').toLowerCase().includes('shawl'))
+                );
+                wfLabel = matchedWt ? matchedWt.name : 'Standard Workflow';
+            }
+            wfBadge.innerHTML = `<i class="bi bi-diagram-3 me-1"></i>Workflow: ${esc(wfLabel || 'Custom')}`;
+            wfBadge.classList.remove('d-none');
+        }
+        if (wfBtn) wfBtn.classList.remove('d-none');
 
         const wfIds = (genState.lot_workflow_map && genState.lot_workflow_map[lotId]) ? genState.lot_workflow_map[lotId] : [];
         let opsToShow = [];
@@ -842,6 +864,76 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('lotOpShowCompleted')?.addEventListener('change', renderLotOpSheet);
     document.getElementById('lotOpAllowExtra')?.addEventListener('change', () => {
         lotOpTbody?.querySelectorAll('tr.lo-row').forEach(tr => recalcLotOpRow(tr));
+    });
+
+    document.getElementById('btnChangeLotWorkflow')?.addEventListener('click', function() {
+        const lotId = parseInt(lotOpLotSelect?.value || '0', 10) || 0;
+        const lot = (genState.lots || []).find(l => parseInt(l.id, 10) === lotId);
+        if (!lot) return;
+
+        const sel = document.getElementById('cwTemplateSelect');
+        const preview = document.getElementById('cwTemplatePreview');
+        const ctxEl = document.getElementById('cwLotProductContext');
+        const lotNumLbl = document.getElementById('cwLotNumLbl');
+        const prodNameLbl = document.getElementById('cwProdNameLbl');
+
+        if (ctxEl) ctxEl.innerHTML = `Changing workflow for <strong class="text-primary">LOT #${esc(lot.lot_number)}</strong> (${esc(lot.product_name)})`;
+        if (lotNumLbl) lotNumLbl.textContent = `LOT #${lot.lot_number}`;
+        if (prodNameLbl) prodNameLbl.textContent = lot.product_name || 'Product';
+        const scopeLotRadio = document.getElementById('cwScopeLot');
+        if (scopeLotRadio) scopeLotRadio.checked = true;
+
+        const templates = genState.workflow_templates || [];
+        if (sel) {
+            sel.innerHTML = templates.map(wt =>
+                `<option value="${wt.id}">${esc(wt.name)} (${wt.step_count} steps · ${esc(wt.product_type || 'General')})</option>`
+            ).join('');
+            if (lot.default_workflow_template_id && templates.some(wt => String(wt.id) === String(lot.default_workflow_template_id))) {
+                sel.value = String(lot.default_workflow_template_id);
+            }
+            const updatePreview = () => {
+                const wt = templates.find(t => String(t.id) === String(sel.value));
+                if (preview) preview.textContent = wt && wt.steps_preview ? wt.steps_preview : 'No steps configured.';
+            };
+            sel.onchange = updatePreview;
+            updatePreview();
+        }
+
+        const modalEl = document.getElementById('changeLotWorkflowModal');
+        if (modalEl && window.bootstrap) {
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        }
+    });
+
+    document.getElementById('btnApplyLotWorkflow')?.addEventListener('click', async function() {
+        const lotId = parseInt(lotOpLotSelect?.value || '0', 10) || 0;
+        const templateId = parseInt(document.getElementById('cwTemplateSelect')?.value || '0', 10) || 0;
+        const scope = document.querySelector('input[name="cwScope"]:checked')?.value || 'lot';
+        if (!lotId || !templateId) return;
+
+        const btn = this;
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Applying...';
+        try {
+            const res = await apiPost({
+                action: 'change_lot_workflow',
+                lot_id: lotId,
+                template_id: templateId,
+                scope: scope
+            });
+            const modalEl = document.getElementById('changeLotWorkflowModal');
+            if (modalEl && window.bootstrap) {
+                bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+            }
+            showAlert('success', res.message || 'Workflow updated successfully!');
+            await loadGeneralWork(false);
+        } catch (err) {
+            showAlert('danger', err.message || 'Failed to change workflow.');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = origHtml;
+        }
     });
 
     document.getElementById('btnSaveLotOpBatch')?.addEventListener('click', async function() {

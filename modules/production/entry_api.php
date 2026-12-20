@@ -834,9 +834,12 @@ if ($action === 'save_knitting_entries') {
 if ($action === 'get_general_work_init') {
     $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.total_colors, l.design_number, l.status,
                                l.has_anatomy_variants, l.anatomy_breakdown,
-                               p.name AS product_name, p.product_type, sz.name AS size_name
+                               l.product_id, p.name AS product_name, p.product_type,
+                               p.default_workflow_template_id, wt.name AS product_workflow_name,
+                               sz.name AS size_name
                         FROM lots l
                         JOIN products p ON l.product_id = p.id
+                        LEFT JOIN workflow_templates wt ON p.default_workflow_template_id = wt.id
                         LEFT JOIN sizes sz ON l.single_size_id = sz.id
                         WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
                         ORDER BY l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
@@ -954,6 +957,25 @@ if ($action === 'get_general_work_init') {
         $lotWorkflowMap[(int)$lw['lot_id']][] = (int)$lw['operation_id'];
     }
 
+    $wfTemplatesRaw = $db->query("SELECT id, name, product_type FROM workflow_templates WHERE is_active = 1 ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+    $wfStepsPreviewMap = [];
+    $wfStepRows = $db->query("SELECT wts.template_id, o.name AS op_name
+                              FROM workflow_template_steps wts
+                              JOIN operations o ON wts.operation_id = o.id
+                              ORDER BY wts.template_id ASC, wts.sequence ASC")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($wfStepRows as $wsr) {
+        $wfStepsPreviewMap[(int)$wsr['template_id']][] = $wsr['op_name'];
+    }
+    $workflowTemplates = [];
+    foreach ($wfTemplatesRaw as $wt) {
+        $tid = (int)$wt['id'];
+        $stepsList = $wfStepsPreviewMap[$tid] ?? [];
+        $wt['step_count'] = count($stepsList);
+        $wt['steps_preview'] = implode(' → ', $stepsList);
+        $wt['op_names_list'] = $stepsList;
+        $workflowTemplates[] = $wt;
+    }
+
     json_response([
         'status'             => 'success',
         'lots'               => $lots,
@@ -962,10 +984,98 @@ if ($action === 'get_general_work_init') {
         'op_worker_map'      => $opWorkerMap,
         'op_target_map'      => $opTargetMap,
         'lot_workflow_map'   => $lotWorkflowMap,
+        'workflow_templates' => $workflowTemplates,
         'rate_overrides'     => $ovrMap,
         'done_map'           => $doneMap,
         'recent_entries'     => $recentEntries,
     ]);
+}
+
+if ($action === 'change_lot_workflow') {
+    $lotId = (int)($postData['lot_id'] ?? 0);
+    $templateId = (int)($postData['template_id'] ?? 0);
+    $scope = ($postData['scope'] ?? 'lot') === 'product' ? 'product' : 'lot';
+
+    if ($lotId <= 0 || $templateId <= 0) {
+        json_response(['status' => 'error', 'message' => 'Please select a valid Lot and Workflow Template.'], 400);
+    }
+
+    $lotStmt = $db->prepare("SELECT l.id, l.lot_number, l.product_id, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
+    $lotStmt->execute([$lotId]);
+    $lotRow = $lotStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$lotRow) {
+        json_response(['status' => 'error', 'message' => 'Lot not found.'], 404);
+    }
+
+    $wtStmt = $db->prepare("SELECT id, name FROM workflow_templates WHERE id = ? AND is_active = 1");
+    $wtStmt->execute([$templateId]);
+    $wtRow = $wtStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$wtRow) {
+        json_response(['status' => 'error', 'message' => 'Workflow template not found or inactive.'], 404);
+    }
+
+    $stepStmt = $db->prepare("SELECT operation_id, sequence, is_mandatory FROM workflow_template_steps WHERE template_id = ? ORDER BY sequence ASC");
+    $stepStmt->execute([$templateId]);
+    $templateSteps = $stepStmt->fetchAll(PDO::FETCH_ASSOC);
+    if (empty($templateSteps)) {
+        json_response(['status' => 'error', 'message' => 'Selected workflow template has no steps configured.'], 400);
+    }
+
+    $db->beginTransaction();
+    try {
+        if ($scope === 'product') {
+            $db->prepare("UPDATE products SET default_workflow_template_id = ? WHERE id = ?")
+               ->execute([$templateId, (int)$lotRow['product_id']]);
+        }
+
+        // Preserve any operations that already have production entries on this lot
+        $doneStmt = $db->prepare("SELECT operation_id, COALESCE(SUM(good_qty), 0) AS qty FROM production_entries WHERE lot_id = ? GROUP BY operation_id");
+        $doneStmt->execute([$lotId]);
+        $existingDoneOps = [];
+        foreach ($doneStmt->fetchAll(PDO::FETCH_ASSOC) as $ed) {
+            if ((int)$ed['qty'] > 0) {
+                $existingDoneOps[(int)$ed['operation_id']] = (int)$ed['qty'];
+            }
+        }
+
+        $db->prepare("DELETE FROM lot_workflow_steps WHERE lot_id = ?")->execute([$lotId]);
+        $insStep = $db->prepare("INSERT INTO lot_workflow_steps (lot_id, operation_id, sequence, is_mandatory, status) VALUES (?, ?, ?, ?, ?)");
+        $inserted = [];
+        $maxSeq = 0;
+
+        foreach ($templateSteps as $st) {
+            $opId = (int)$st['operation_id'];
+            if (isset($inserted[$opId])) continue;
+            $inserted[$opId] = true;
+            $seq = (int)$st['sequence'];
+            if ($seq > $maxSeq) $maxSeq = $seq;
+            $stStatus = isset($existingDoneOps[$opId]) ? 'In Progress' : 'Pending';
+            $insStep->execute([$lotId, $opId, $seq, (int)$st['is_mandatory'], $stStatus]);
+        }
+
+        // Keep any already-entered historical operation steps that were not in the new template
+        foreach ($existingDoneOps as $opId => $qty) {
+            if (!isset($inserted[$opId])) {
+                $maxSeq++;
+                $insStep->execute([$lotId, $opId, $maxSeq, 0, 'In Progress']);
+            }
+        }
+
+        log_audit('UPDATE_WORKFLOW', 'lots', $lotId, null, [
+            'template_id' => $templateId,
+            'template_name' => $wtRow['name'],
+            'scope' => $scope
+        ]);
+
+        $db->commit();
+        $scopeTxt = $scope === 'product'
+            ? "Updated LOT #{$lotRow['lot_number']} and set '{$wtRow['name']}' as default for all future '{$lotRow['product_name']}' lots."
+            : "Updated workflow for LOT #{$lotRow['lot_number']} only to '{$wtRow['name']}'.";
+        json_response(['status' => 'success', 'message' => $scopeTxt]);
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        json_response(['status' => 'error', 'message' => $e->getMessage()], 500);
+    }
 }
 
 if ($action === 'quick_add_operation') {

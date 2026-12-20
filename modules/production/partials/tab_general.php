@@ -67,7 +67,13 @@
                     </div>
                 </div>
                 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2 pt-2 border-top">
-                    <span class="text-muted small" id="lotOpSummary">Select a lot to load all its workflow operations.</span>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span class="text-muted small" id="lotOpSummary">Select a lot to load all its workflow operations.</span>
+                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle py-1 px-2 d-none" id="lotOpWorkflowBadge">Workflow: —</span>
+                        <button type="button" class="btn btn-xs btn-outline-primary fw-semibold py-0 px-2 d-none" id="btnChangeLotWorkflow" title="Change Workflow for this Lot or Product">
+                            <i class="bi bi-diagram-3 me-1"></i>Change Workflow
+                        </button>
+                    </div>
                     <div class="d-flex align-items-center gap-2">
                         <span class="badge bg-white text-dark border py-2 px-3" id="lotOpBatchBadge">Entered: 0 pcs | Rs. 0.00</span>
                         <button type="button" class="btn btn-success btn-sm fw-bold px-4 shadow-sm" id="btnSaveLotOpBatch" disabled>

@@ -295,6 +295,17 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <?php endif; ?>
                             </div>
                             <div class="d-flex align-items-center gap-1">
+                                <button type="button" class="btn btn-sm btn-outline-success py-1 px-2 btn-duplicate-template"
+                                        data-template='<?= htmlspecialchars(json_encode([
+                                            'id' => $tmpl['id'],
+                                            'name' => $tmpl['name'],
+                                            'product_type' => $tmpl['product_type'],
+                                            'description' => $tmpl['description'],
+                                            'steps' => $steps
+                                        ]), ENT_QUOTES, 'UTF-8') ?>'
+                                        title="Duplicate this workflow to create a new one">
+                                    <i class="bi bi-copy me-1"></i> Duplicate
+                                </button>
                                 <button type="button" class="btn btn-sm btn-outline-primary py-1 px-2 btn-edit-template" 
                                         data-template='<?= htmlspecialchars(json_encode([
                                             'id' => $tmpl['id'],
@@ -569,6 +580,45 @@ document.addEventListener('DOMContentLoaded', function() {
             e.preventDefault();
             alert('Please add at least one operation to the execution sequence pipeline.');
         }
+    });
+
+    // Duplicate workflow into top Create Workflow Builder
+    document.querySelectorAll('.btn-duplicate-template').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const data = JSON.parse(this.dataset.template);
+            const createForm = document.getElementById('createWorkflowForm');
+            if (!createForm) return;
+
+            const nameInp = createForm.querySelector('input[name="name"]');
+            const typeInp = createForm.querySelector('input[name="product_type"]');
+            const descInp = createForm.querySelector('input[name="description"]');
+
+            if (nameInp) nameInp.value = (data.name || 'Workflow') + ' (Copy)';
+            if (typeInp) typeInp.value = data.product_type || '';
+            if (descInp) descInp.value = data.description || '';
+
+            createPipelineList.innerHTML = '';
+            if (data.steps && data.steps.length > 0) {
+                data.steps.forEach(st => {
+                    const stepEl = createStepElement(
+                        st.operation_id,
+                        st.op_name,
+                        st.dept_name || 'General',
+                        parseFloat(st.default_rate || 0).toFixed(2)
+                    );
+                    createPipelineList.appendChild(stepEl);
+                });
+            }
+            renumberPipeline(createPipelineList);
+
+            createForm.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            if (nameInp) {
+                setTimeout(() => {
+                    nameInp.focus();
+                    nameInp.select();
+                }, 300);
+            }
+        });
     });
 
     // =========================================================================
