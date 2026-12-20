@@ -34,7 +34,28 @@ $itemsStmt = $db->prepare("SELECT di.*, p.name AS product_name, p.code AS produc
                            JOIN lots l ON di.lot_id = l.id 
                            WHERE di.dispatch_id = ?");
 $itemsStmt->execute([$dispatchId]);
-$items = $itemsStmt->fetchAll();
+$rawItems = $itemsStmt->fetchAll();
+
+// Group dispatch items by Lot + Product + Design + Size + Rate (no color-by-color splitting on Gate Pass / Delivery Note)
+$groupedItemsMap = [];
+foreach ($rawItems as $ri) {
+    $gk = (int)$ri['lot_id'] . '|' . (int)$ri['product_id'] . '|' . (int)($ri['design_id'] ?? 0) . '|' . (int)$ri['size_id'] . '|' . number_format((float)$ri['unit_rate'], 2, '.', '');
+    if (!isset($groupedItemsMap[$gk])) {
+        $groupedItemsMap[$gk] = [
+            'product_name'  => $ri['product_name'],
+            'design_number' => $ri['design_number'],
+            'lot_number'    => $ri['lot_number'],
+            'size_name'     => $ri['size_name'],
+            'size_code'     => $ri['size_code'],
+            'unit_rate'     => (float)$ri['unit_rate'],
+            'quantity'      => 0,
+            'total_amount'  => 0.0,
+        ];
+    }
+    $groupedItemsMap[$gk]['quantity'] += (int)$ri['quantity'];
+    $groupedItemsMap[$gk]['total_amount'] += (float)$ri['total_amount'];
+}
+$items = array_values($groupedItemsMap);
 
 $companyName = get_setting('company_name', 'Ali Garment Manufacturing Ltd.');
 $companyAddress = get_setting('company_address', 'Industrial Area, Karachi / Faisalabad, Pakistan');
@@ -118,10 +139,11 @@ $companyPhone = get_setting('company_phone', '+92 300 1234567');
             <thead>
                 <tr class="bg-light">
                     <th style="width: 35px;">#</th>
-                    <th class="text-start">Product & Design Description</th>
-                    <th style="width: 120px;">Batch / Lot #</th>
-                    <th style="width: 140px;">Color & Size</th>
-                    <th class="text-end" style="width: 110px;">Quantity (Pcs)</th>
+                    <th style="width: 90px;">Qty</th>
+                    <th class="text-start">Item</th>
+                    <th style="width: 120px;">Size</th>
+                    <th style="width: 100px;">Design #</th>
+                    <th style="width: 100px;">Lot #</th>
                     <th class="text-end" style="width: 100px;">Unit Rate</th>
                     <th class="text-end" style="width: 120px;">Total Amount</th>
                 </tr>
@@ -130,13 +152,11 @@ $companyPhone = get_setting('company_phone', '+92 300 1234567');
                 <?php foreach ($items as $idx => $it): ?>
                     <tr>
                         <td><?= $idx + 1 ?></td>
-                        <td class="text-start fw-semibold text-dark">
-                            <?= clean($it['product_name']) ?>
-                            <div class="small text-muted"><?= $it['design_number'] ? 'Design #' . clean($it['design_number']) : 'Standard Design' ?></div>
-                        </td>
-                        <td class="fw-bold text-primary">LOT #<?= clean($it['lot_number']) ?></td>
-                        <td><?= clean($it['color_name']) ?> / <?= clean($it['size_name']) ?> (<?= clean($it['size_code']) ?>)</td>
-                        <td class="text-end fw-bold fs-6 text-dark"><?= number_format($it['quantity']) ?> pcs</td>
+                        <td class="fw-bold fs-6 text-dark"><?= number_format($it['quantity']) ?> pcs</td>
+                        <td class="text-start fw-semibold text-dark"><?= clean($it['product_name']) ?></td>
+                        <td><?= clean($it['size_name']) ?> (<?= clean($it['size_code']) ?>)</td>
+                        <td class="fw-semibold"><?= $it['design_number'] ? clean($it['design_number']) : 'Std' ?></td>
+                        <td class="fw-bold text-primary"><?= clean($it['lot_number']) ?></td>
                         <td class="text-end">Rs. <?= number_format($it['unit_rate'], 2) ?></td>
                         <td class="text-end fw-bold">Rs. <?= number_format($it['total_amount'], 2) ?></td>
                     </tr>
@@ -144,9 +164,9 @@ $companyPhone = get_setting('company_phone', '+92 300 1234567');
             </tbody>
             <tfoot>
                 <tr class="bg-light fw-bold">
-                    <td colspan="4" class="text-end">Total Dispatched Pieces (Total Quantity):</td>
-                    <td class="text-end fs-6 text-success"><?= number_format($dispatch['total_pieces']) ?> pcs</td>
-                    <td class="text-end">Total Value:</td>
+                    <td class="text-end">Total:</td>
+                    <td class="fs-6 text-success"><?= number_format($dispatch['total_pieces']) ?> pcs</td>
+                    <td colspan="5" class="text-end">Total Value:</td>
                     <td class="text-end fs-6 text-primary">Rs. <?= number_format($dispatch['total_value'], 2) ?></td>
                 </tr>
                 <?php 
@@ -157,8 +177,8 @@ $companyPhone = get_setting('company_phone', '+92 300 1234567');
                 $urduStatus = ($pStat === 'Paid') ? 'FULL PAID' : (($pStat === 'Partial') ? 'PARTIAL PAID' : 'UNPAID / CREDIT');
                 ?>
                 <tr class="bg-white">
-                    <td colspan="3" class="text-start py-2">
-                        <div class="small fw-bold text-dark mb-1">Billing & Settlement Status:</div>
+                    <td colspan="4" class="text-start py-2">
+                        <div class="small fw-bold text-dark mb-1">Billing &amp; Settlement Status:</div>
                         <span class="badge <?= $badgeClass ?> fs-6 px-2 py-1">
                             <i class="bi <?= $pStat === 'Paid' ? 'bi-check-circle-fill' : ($pStat === 'Partial' ? 'bi-pie-chart-fill' : 'bi-clock-history') ?> me-1"></i>
                             <?= $urduStatus ?>

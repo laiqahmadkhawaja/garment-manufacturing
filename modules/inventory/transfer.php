@@ -19,7 +19,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     $transferDate = trim($_POST['transfer_date'] ?? date('Y-m-d'));
     $fromWhId = (int)($_POST['from_warehouse_id'] ?? 0);
     $toWhId = (int)($_POST['to_warehouse_id'] ?? 0);
-    $stockId = (int)($_POST['stock_id'] ?? 0);
+    $stockRaw = trim((string)($_POST['stock_id'] ?? ''));
+    $stockId = ctype_digit($stockRaw) ? (int)$stockRaw : 0;
     $qty = (int)($_POST['quantity'] ?? 0);
     $remarks = trim($_POST['remarks'] ?? '');
 
@@ -27,139 +28,150 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         $error = 'Please select both source and target warehouses.';
     } elseif ($fromWhId === $toWhId) {
         $error = 'Source warehouse and target warehouse cannot be the same.';
-    } elseif ($stockId <= 0 || $qty <= 0) {
+    } elseif ($stockRaw === '' || $qty <= 0) {
         $error = 'Please select a finished stock item and valid quantity to transfer.';
     } else {
         $db->beginTransaction();
         try {
-            // Lock source stock item
-            $sStmt = $db->prepare("SELECT fg.*, p.name AS product_name, l.lot_number 
-                                   FROM finished_goods_stock fg 
-                                   JOIN products p ON fg.product_id = p.id 
-                                   JOIN lots l ON fg.lot_id = l.id 
-                                   WHERE fg.id = ? AND fg.warehouse_id = ? FOR UPDATE");
-            $sStmt->execute([$stockId, $fromWhId]);
-            $sourceItem = $sStmt->fetch();
+            $allocRows = [];
+            if ($stockId <= 0 && strpos($stockRaw, '|') !== false) {
+                $parts = explode('|', $stockRaw);
+                $gLotId = (int)($parts[0] ?? 0);
+                $gSizeId = (int)($parts[1] ?? 0);
+                $gStmt = $db->prepare("SELECT fg.*, p.name AS product_name, l.lot_number
+                                       FROM finished_goods_stock fg
+                                       JOIN products p ON fg.product_id = p.id
+                                       JOIN lots l ON fg.lot_id = l.id
+                                       WHERE fg.lot_id = ? AND fg.size_id = ? AND fg.warehouse_id = ? AND fg.current_stock > 0
+                                       ORDER BY fg.current_stock DESC, fg.id ASC FOR UPDATE");
+                $gStmt->execute([$gLotId, $gSizeId, $fromWhId]);
+                $groupRows = $gStmt->fetchAll(PDO::FETCH_ASSOC);
 
-            if (!$sourceItem) {
-                throw new Exception("Finished stock item not found in the selected source warehouse.");
+                $totalAvail = 0;
+                foreach ($groupRows as $gr) $totalAvail += (int)$gr['current_stock'];
+                if (empty($groupRows) || $totalAvail < $qty) {
+                    throw new Exception("Insufficient stock! Available in source warehouse: {$totalAvail} pcs, requested: {$qty} pcs.");
+                }
+
+                $rem = $qty;
+                $cnt = count($groupRows);
+                foreach ($groupRows as $idxG => $gr) {
+                    if ($rem <= 0) break;
+                    $av = (int)$gr['current_stock'];
+                    $take = ($idxG === $cnt - 1) ? min($av, $rem) : max(1, min($av, (int)floor(($av / $totalAvail) * $qty), $rem));
+                    if ($take > 0) {
+                        $allocRows[] = ['item' => $gr, 'take' => $take];
+                        $rem -= $take;
+                    }
+                }
+                if ($rem > 0) {
+                    foreach ($allocRows as &$ar) {
+                        if ($rem <= 0) break;
+                        $room = (int)$ar['item']['current_stock'] - $ar['take'];
+                        if ($room > 0) {
+                            $add = min($room, $rem);
+                            $ar['take'] += $add;
+                            $rem -= $add;
+                        }
+                    }
+                    unset($ar);
+                }
+            } else {
+                // Lock source stock item
+                $sStmt = $db->prepare("SELECT fg.*, p.name AS product_name, l.lot_number 
+                                       FROM finished_goods_stock fg 
+                                       JOIN products p ON fg.product_id = p.id 
+                                       JOIN lots l ON fg.lot_id = l.id 
+                                       WHERE fg.id = ? AND fg.warehouse_id = ? FOR UPDATE");
+                $sStmt->execute([$stockId, $fromWhId]);
+                $sourceItem = $sStmt->fetch();
+
+                if (!$sourceItem) {
+                    throw new Exception("Finished stock item not found in the selected source warehouse.");
+                }
+                if ((int)$sourceItem['current_stock'] < $qty) {
+                    throw new Exception("Insufficient stock! Available in source warehouse: {$sourceItem['current_stock']} pcs, requested: $qty pcs.");
+                }
+                $allocRows[] = ['item' => $sourceItem, 'take' => $qty];
             }
 
-            if ((int)$sourceItem['current_stock'] < $qty) {
-                throw new Exception("Insufficient stock! Available in source warehouse: {$sourceItem['current_stock']} pcs, requested: $qty pcs.");
-            }
+            $firstItem = $allocRows[0]['item'];
 
             // Fetch warehouse names for logging & notes
             $whFrom = $db->query("SELECT name FROM warehouses WHERE id = $fromWhId")->fetchColumn() ?: "WH#$fromWhId";
             $whTo = $db->query("SELECT name FROM warehouses WHERE id = $toWhId")->fetchColumn() ?: "WH#$toWhId";
 
-            $trfNum = generate_doc_number('TRF-', 'warehouse_transfers', 'transfer_number');
+            $baseTrfNum = generate_doc_number('TRF-', 'warehouse_transfers', 'transfer_number');
+            $allocCount = count($allocRows);
 
-            // 1. Deduct from source warehouse
             $upSource = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock - ?, updated_at = NOW() WHERE id = ?");
-            $upSource->execute([$qty, $stockId]);
-
-            // 2. Add / Update in target warehouse
             $checkTarget = $db->prepare("SELECT id FROM finished_goods_stock 
                                          WHERE lot_id = ? AND product_id = ? AND (design_id = ? OR (design_id IS NULL AND ? IS NULL)) 
                                            AND color_id = ? AND size_id = ? AND warehouse_id = ? LIMIT 1");
-            $checkTarget->execute([
-                $sourceItem['lot_id'],
-                $sourceItem['product_id'],
-                $sourceItem['design_id'],
-                $sourceItem['design_id'],
-                $sourceItem['color_id'],
-                $sourceItem['size_id'],
-                $toWhId
-            ]);
-            $targetStkId = $checkTarget->fetchColumn();
-
-            if ($targetStkId) {
-                $upTarget = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?");
-                $upTarget->execute([$qty, $targetStkId]);
-            } else {
-                $insTarget = $db->prepare("INSERT INTO finished_goods_stock 
-                    (product_id, design_id, color_id, size_id, lot_id, warehouse_id, current_stock, dispatched_stock, updated_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW())");
-                $insTarget->execute([
-                    $sourceItem['product_id'],
-                    $sourceItem['design_id'],
-                    $sourceItem['color_id'],
-                    $sourceItem['size_id'],
-                    $sourceItem['lot_id'],
-                    $toWhId,
-                    $qty
-                ]);
-            }
-
-            // 3. Record in warehouse_transfers table
+            $upTarget = $db->prepare("UPDATE finished_goods_stock SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?");
+            $insTarget = $db->prepare("INSERT INTO finished_goods_stock 
+                (product_id, design_id, color_id, size_id, lot_id, warehouse_id, current_stock, dispatched_stock, updated_at) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW())");
             $trfStmt = $db->prepare("INSERT INTO warehouse_transfers 
                 (transfer_number, transfer_date, from_warehouse_id, to_warehouse_id, lot_id, product_id, design_id, color_id, size_id, quantity, remarks, created_by) 
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-            $trfStmt->execute([
-                $trfNum,
-                $transferDate,
-                $fromWhId,
-                $toWhId,
-                $sourceItem['lot_id'],
-                $sourceItem['product_id'],
-                $sourceItem['design_id'],
-                $sourceItem['color_id'],
-                $sourceItem['size_id'],
-                $qty,
-                $remarks,
-                $_SESSION['user_id'] ?? null
-            ]);
-            $transferId = (int)$db->lastInsertId();
-
-            // 4. Record 2 inventory transactions (Transfer Out from Source, Transfer In to Target)
             $txStmt = $db->prepare("INSERT INTO inventory_transactions 
                 (transaction_date, item_type, product_id, design_id, color_id, size_id, lot_id, warehouse_id, transaction_type, quantity_in, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by) 
                 VALUES (?, 'Finished Goods', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, 'WAREHOUSE_TRANSFER', ?, ?, ?)");
 
-            // Outflow from source
-            $txStmt->execute([
-                $transferDate,
-                $sourceItem['product_id'],
-                $sourceItem['design_id'],
-                $sourceItem['color_id'],
-                $sourceItem['size_id'],
-                $sourceItem['lot_id'],
-                $fromWhId,
-                'Transfer Out',
-                0.00,
-                $qty,
-                $transferId,
-                "Transfer #$trfNum: Transferred $qty pcs to $whTo" . ($remarks ? " ($remarks)" : ""),
-                $_SESSION['user_id'] ?? null
-            ]);
+            foreach ($allocRows as $idxA => $ar) {
+                $srcIt = $ar['item'];
+                $takeQty = $ar['take'];
+                $trfNum = ($allocCount > 1) ? ($baseTrfNum . '-' . ($idxA + 1)) : $baseTrfNum;
 
-            // Inflow into target
-            $txStmt->execute([
-                $transferDate,
-                $sourceItem['product_id'],
-                $sourceItem['design_id'],
-                $sourceItem['color_id'],
-                $sourceItem['size_id'],
-                $sourceItem['lot_id'],
-                $toWhId,
-                'Transfer In',
-                $qty,
-                0.00,
-                $transferId,
-                "Transfer #$trfNum: Received $qty pcs from $whFrom" . ($remarks ? " ($remarks)" : ""),
-                $_SESSION['user_id'] ?? null
-            ]);
+                // 1. Deduct from source warehouse
+                $upSource->execute([$takeQty, (int)$srcIt['id']]);
 
-            log_audit('TRANSFER_FINISHED_GOODS', 'warehouse_transfers', $transferId, null, [
-                'from_warehouse' => $whFrom,
-                'to_warehouse' => $whTo,
-                'lot_number' => $sourceItem['lot_number'],
-                'quantity' => $qty
-            ]);
+                // 2. Add / Update in target warehouse
+                $checkTarget->execute([
+                    $srcIt['lot_id'], $srcIt['product_id'], $srcIt['design_id'], $srcIt['design_id'],
+                    $srcIt['color_id'], $srcIt['size_id'], $toWhId
+                ]);
+                $targetStkId = $checkTarget->fetchColumn();
+                if ($targetStkId) {
+                    $upTarget->execute([$takeQty, $targetStkId]);
+                } else {
+                    $insTarget->execute([
+                        $srcIt['product_id'], $srcIt['design_id'], $srcIt['color_id'], $srcIt['size_id'],
+                        $srcIt['lot_id'], $toWhId, $takeQty
+                    ]);
+                }
+
+                // 3. Record in warehouse_transfers table
+                $trfStmt->execute([
+                    $trfNum, $transferDate, $fromWhId, $toWhId,
+                    $srcIt['lot_id'], $srcIt['product_id'], $srcIt['design_id'], $srcIt['color_id'],
+                    $srcIt['size_id'], $takeQty, $remarks, $_SESSION['user_id'] ?? null
+                ]);
+                $transferId = (int)$db->lastInsertId();
+
+                // 4. Record 2 inventory transactions
+                $txStmt->execute([
+                    $transferDate, $srcIt['product_id'], $srcIt['design_id'], $srcIt['color_id'], $srcIt['size_id'],
+                    $srcIt['lot_id'], $fromWhId, 'Transfer Out', 0.00, $takeQty, $transferId,
+                    "Transfer #$trfNum: Transferred $takeQty pcs to $whTo" . ($remarks ? " ($remarks)" : ""), $_SESSION['user_id'] ?? null
+                ]);
+                $txStmt->execute([
+                    $transferDate, $srcIt['product_id'], $srcIt['design_id'], $srcIt['color_id'], $srcIt['size_id'],
+                    $srcIt['lot_id'], $toWhId, 'Transfer In', $takeQty, 0.00, $transferId,
+                    "Transfer #$trfNum: Received $takeQty pcs from $whFrom" . ($remarks ? " ($remarks)" : ""), $_SESSION['user_id'] ?? null
+                ]);
+
+                log_audit('TRANSFER_FINISHED_GOODS', 'warehouse_transfers', $transferId, null, [
+                    'from_warehouse' => $whFrom,
+                    'to_warehouse' => $whTo,
+                    'lot_number' => $srcIt['lot_number'],
+                    'quantity' => $takeQty
+                ]);
+            }
 
             $db->commit();
-            redirect('modules/inventory/transfer.php', "Transfer #$trfNum completed! $qty pcs of {$sourceItem['product_name']} (LOT #{$sourceItem['lot_number']}) successfully transferred from '$whFrom' to '$whTo'.");
+            redirect('modules/inventory/transfer.php', "Transfer #$baseTrfNum completed! $qty pcs of {$firstItem['product_name']} (LOT #{$firstItem['lot_number']}) successfully transferred from '$whFrom' to '$whTo'.");
         } catch (Exception $e) {
             $db->rollBack();
             $error = 'Failed to execute warehouse transfer: ' . $e->getMessage();
@@ -170,26 +182,80 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 // Fetch active warehouses
 $warehouses = $db->query("SELECT * FROM warehouses WHERE is_active = 1 ORDER BY id ASC")->fetchAll();
 
-// Fetch available finished goods stocks for picker
-$stocks = $db->query("SELECT fg.*, p.name AS product_name, d.design_number, c.name AS color_name, s.name AS size_name, s.code AS size_code, l.lot_number, wh.name AS warehouse_name 
-                      FROM finished_goods_stock fg 
-                      JOIN products p ON fg.product_id = p.id 
-                      LEFT JOIN designs d ON fg.design_id = d.id 
-                      JOIN colors c ON fg.color_id = c.id 
-                      JOIN sizes s ON fg.size_id = s.id 
-                      JOIN lots l ON fg.lot_id = l.id 
-                      JOIN warehouses wh ON fg.warehouse_id = wh.id 
-                      WHERE fg.current_stock > 0 
-                      ORDER BY fg.warehouse_id ASC, l.id DESC")->fetchAll();
+// Fetch available finished goods stocks grouped item-wise (Lot + Variant/Bazo-Sendo + Size + Design)
+$rawStocks = $db->query("SELECT fg.*, p.name AS product_name, d.design_number, c.name AS color_name, s.name AS size_name, s.code AS size_code,
+                                l.lot_number, l.total_pieces AS lot_total_pieces, l.has_anatomy_variants, l.anatomy_breakdown,
+                                wh.name AS warehouse_name 
+                         FROM finished_goods_stock fg 
+                         JOIN products p ON fg.product_id = p.id 
+                         LEFT JOIN designs d ON fg.design_id = d.id 
+                         JOIN colors c ON fg.color_id = c.id 
+                         JOIN sizes s ON fg.size_id = s.id 
+                         JOIN lots l ON fg.lot_id = l.id 
+                         JOIN warehouses wh ON fg.warehouse_id = wh.id 
+                         WHERE fg.current_stock > 0 
+                         ORDER BY fg.warehouse_id ASC, l.id DESC")->fetchAll();
 
-// Preselected item info if any
 $preselectedItem = null;
-if ($preselectedStockId > 0) {
-    foreach ($stocks as $stk) {
-        if ((int)$stk['id'] === $preselectedStockId) {
-            $preselectedItem = $stk;
-            break;
+$preselectedGroupKey = '';
+$groupedTrfMap = [];
+foreach ($rawStocks as $rs) {
+    $gk = (int)$rs['lot_id'] . '|' . (int)$rs['size_id'] . '|' . (int)$rs['warehouse_id'];
+    if ($preselectedStockId > 0 && (int)$rs['id'] === $preselectedStockId) {
+        $preselectedItem = $rs;
+        $preselectedGroupKey = $gk;
+    }
+    if (!isset($groupedTrfMap[$gk])) {
+        $ab = (!empty($rs['has_anatomy_variants']) && !empty($rs['anatomy_breakdown']))
+            ? (json_decode((string)$rs['anatomy_breakdown'], true) ?: [])
+            : [];
+        $groupedTrfMap[$gk] = [
+            'lot_id'        => (int)$rs['lot_id'],
+            'lot_number'    => $rs['lot_number'],
+            'product_name'  => $rs['product_name'],
+            'design_number' => $rs['design_number'],
+            'size_id'       => (int)$rs['size_id'],
+            'size_name'     => $rs['size_name'],
+            'size_code'     => $rs['size_code'],
+            'warehouse_id'  => (int)$rs['warehouse_id'],
+            'warehouse_name'=> $rs['warehouse_name'],
+            'lot_total'     => (int)($rs['lot_total_pieces'] ?? 0),
+            'has_anatomy'   => !empty($rs['has_anatomy_variants']) && !empty($ab),
+            'with_sleeves'  => (int)($ab['with_sleeves'] ?? $ab['sleeved'] ?? 0),
+            'sleeveless'    => (int)($ab['sleeveless'] ?? 0),
+            'current_stock' => 0,
+        ];
+    }
+    $groupedTrfMap[$gk]['current_stock'] += (int)$rs['current_stock'];
+}
+
+$stocks = [];
+foreach ($groupedTrfMap as $gk => $g) {
+    $avail = $g['current_stock'];
+    if ($g['has_anatomy'] && $g['lot_total'] > 0 && $g['with_sleeves'] > 0 && $g['sleeveless'] > 0) {
+        $slvQty = (int)round(($g['with_sleeves'] / $g['lot_total']) * $avail);
+        $sandoQty = max(0, $avail - $slvQty);
+        if ($slvQty > 0) {
+            $r1 = $g;
+            $r1['pick_key'] = $gk . '|sleeved';
+            $r1['variant_label'] = 'With Sleeves (Bazo)';
+            $r1['current_stock'] = $slvQty;
+            $stocks[] = $r1;
         }
+        if ($sandoQty > 0) {
+            $r2 = $g;
+            $r2['pick_key'] = $gk . '|sleeveless';
+            $r2['variant_label'] = 'Sleeveless (Sendo)';
+            $r2['current_stock'] = $sandoQty;
+            $stocks[] = $r2;
+        }
+    } else {
+        $r = $g;
+        $r['pick_key'] = $gk . '|all';
+        $r['variant_label'] = ($g['has_anatomy'] && $g['sleeveless'] > 0 && $g['with_sleeves'] <= 0)
+            ? 'Sleeveless (Sendo)'
+            : (($g['has_anatomy'] && $g['with_sleeves'] > 0 && $g['sleeveless'] <= 0) ? 'With Sleeves (Bazo)' : '');
+        $stocks[] = $r;
     }
 }
 
@@ -296,14 +362,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </div>
                         <select name="stock_id" id="stock_id" class="form-select form-select-sm fw-semibold" required>
                             <option value="">-- First Select Source Warehouse Above --</option>
-                            <?php foreach ($stocks as $stk): ?>
-                                <option value="<?= $stk['id'] ?>"
+                            <?php foreach ($stocks as $stk):
+                                $isPre = ($preselectedGroupKey !== '' && strpos($stk['pick_key'], $preselectedGroupKey . '|') === 0);
+                            ?>
+                                <option value="<?= clean($stk['pick_key']) ?>"
                                         data-wh="<?= $stk['warehouse_id'] ?>"
                                         data-max="<?= $stk['current_stock'] ?>"
                                         data-lot="<?= clean($stk['lot_number']) ?>"
                                         data-prod="<?= clean($stk['product_name']) ?>"
-                                        <?= ($preselectedStockId === (int)$stk['id']) ? 'selected' : '' ?>>
-                                    LOT #<?= clean($stk['lot_number']) ?> — <?= clean($stk['product_name']) ?> (Des: <?= $stk['design_number'] ?: 'Std' ?>) | <?= clean($stk['color_name']) ?> / <?= clean($stk['size_name']) ?> [Available: <?= $stk['current_stock'] ?> pcs in <?= clean($stk['warehouse_name']) ?>]
+                                        <?= $isPre ? 'selected' : '' ?>>
+                                    LOT #<?= clean($stk['lot_number']) ?> — <?= clean($stk['product_name']) ?><?= $stk['variant_label'] ? ' (' . clean($stk['variant_label']) . ')' : '' ?> | Size: <?= clean($stk['size_name']) ?> | Des: <?= $stk['design_number'] ? '#' . clean($stk['design_number']) : 'Std' ?> [Available: <?= $stk['current_stock'] ?> pcs in <?= clean($stk['warehouse_name']) ?>]
                                 </option>
                             <?php endforeach; ?>
                         </select>
@@ -502,8 +570,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // Initial trigger if source warehouse is pre-selected
     if (fromWhSel.value) {
         filterStocksBySourceWarehouse();
-        <?php if ($preselectedStockId > 0): ?>
-            stockSel.value = '<?= $preselectedStockId ?>';
+        <?php if ($preselectedStockId > 0 && $preselectedGroupKey !== ''): ?>
+            const matchPre = Array.from(stockSel.options).find(o => o.value.startsWith('<?= clean($preselectedGroupKey) ?>|'));
+            if (matchPre) stockSel.value = matchPre.value;
             updateStockMax();
         <?php endif; ?>
     }

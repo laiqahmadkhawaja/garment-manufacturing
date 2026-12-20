@@ -46,54 +46,119 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             $grandTotalValue = 0.00;
             $affectedLots = [];
 
-            // 1. Verify stock availability with lock for each item
+            // 1. Verify stock availability with lock for each item (supports grouped Lot+Size+Variant OR single stock_id)
             foreach ($rawItems as $row) {
                 $stockId = (int)($row['stock_id'] ?? 0);
+                $lotIdPost = (int)($row['lot_id'] ?? 0);
+                $sizeIdPost = (int)($row['size_id'] ?? 0);
+                $whIdPost = (int)($row['warehouse_id'] ?? 0);
+                $variantLabel = trim((string)($row['variant_label'] ?? ''));
                 $qty = (int)($row['qty'] ?? $row['dispatch_qty'] ?? 0);
                 $rate = (float)($row['unit_rate'] ?? 0.00);
 
-                if ($stockId <= 0 || $qty <= 0) {
+                if ($qty <= 0 || ($stockId <= 0 && ($lotIdPost <= 0 || $sizeIdPost <= 0))) {
                     continue;
                 }
 
-                $sStmt = $db->prepare("SELECT fg.*, p.name AS product_name, l.lot_number, l.total_pieces 
-                                       FROM finished_goods_stock fg 
-                                       JOIN products p ON fg.product_id = p.id 
-                                       JOIN lots l ON fg.lot_id = l.id 
-                                       WHERE fg.id = ? FOR UPDATE");
-                $sStmt->execute([$stockId]);
-                $item = $sStmt->fetch();
+                $allocRows = [];
+                if ($lotIdPost > 0 && $sizeIdPost > 0 && $stockId <= 0) {
+                    $gSql = "SELECT fg.*, p.name AS product_name, l.lot_number, l.total_pieces
+                             FROM finished_goods_stock fg
+                             JOIN products p ON fg.product_id = p.id
+                             JOIN lots l ON fg.lot_id = l.id
+                             WHERE fg.lot_id = ? AND fg.size_id = ? AND fg.current_stock > 0";
+                    $gParams = [$lotIdPost, $sizeIdPost];
+                    if ($whIdPost > 0) {
+                        $gSql .= " AND fg.warehouse_id = ?";
+                        $gParams[] = $whIdPost;
+                    }
+                    $gSql .= " ORDER BY fg.current_stock DESC, fg.id ASC FOR UPDATE";
+                    $gStmt = $db->prepare($gSql);
+                    $gStmt->execute($gParams);
+                    $groupRows = $gStmt->fetchAll(PDO::FETCH_ASSOC);
 
-                if (!$item) {
-                    throw new Exception("Finished stock item #$stockId not found.");
+                    $totalGroupAvail = 0;
+                    foreach ($groupRows as $gr) $totalGroupAvail += (int)$gr['current_stock'];
+                    if (empty($groupRows) || $totalGroupAvail < $qty) {
+                        $pN = $groupRows[0]['product_name'] ?? 'Item';
+                        $lN = $groupRows[0]['lot_number'] ?? $lotIdPost;
+                        throw new Exception("Insufficient stock for {$pN} (LOT #{$lN})! Available: {$totalGroupAvail} pcs, requested: {$qty} pcs.");
+                    }
+
+                    // Distribute qty across color rows proportionally
+                    $remainingToAlloc = $qty;
+                    $rowCount = count($groupRows);
+                    foreach ($groupRows as $idxG => $gr) {
+                        if ($remainingToAlloc <= 0) break;
+                        $availG = (int)$gr['current_stock'];
+                        if ($idxG === $rowCount - 1) {
+                            $take = min($availG, $remainingToAlloc);
+                        } else {
+                            $prop = (int)floor(($availG / $totalGroupAvail) * $qty);
+                            $take = max(1, min($availG, $prop, $remainingToAlloc));
+                        }
+                        if ($take > 0) {
+                            $allocRows[] = ['item' => $gr, 'take' => $take];
+                            $remainingToAlloc -= $take;
+                        }
+                    }
+                    // Second pass if rounding left any remainder
+                    if ($remainingToAlloc > 0) {
+                        foreach ($allocRows as &$ar) {
+                            if ($remainingToAlloc <= 0) break;
+                            $extraRoom = (int)$ar['item']['current_stock'] - $ar['take'];
+                            if ($extraRoom > 0) {
+                                $add = min($extraRoom, $remainingToAlloc);
+                                $ar['take'] += $add;
+                                $remainingToAlloc -= $add;
+                            }
+                        }
+                        unset($ar);
+                    }
+                } else {
+                    $sStmt = $db->prepare("SELECT fg.*, p.name AS product_name, l.lot_number, l.total_pieces 
+                                           FROM finished_goods_stock fg 
+                                           JOIN products p ON fg.product_id = p.id 
+                                           JOIN lots l ON fg.lot_id = l.id 
+                                           WHERE fg.id = ? FOR UPDATE");
+                    $sStmt->execute([$stockId]);
+                    $item = $sStmt->fetch();
+                    if (!$item) {
+                        throw new Exception("Finished stock item #$stockId not found.");
+                    }
+                    if ((int)$item['current_stock'] < $qty) {
+                        throw new Exception("Insufficient stock for {$item['product_name']} (LOT #{$item['lot_number']})! Available: {$item['current_stock']} pcs, requested: $qty pcs.");
+                    }
+                    $allocRows[] = ['item' => $item, 'take' => $qty];
                 }
 
-                if ((int)$item['current_stock'] < $qty) {
-                    throw new Exception("Insufficient stock for {$item['product_name']} (LOT #{$item['lot_number']})! Available: {$item['current_stock']} pcs, requested: $qty pcs.");
-                }
+                foreach ($allocRows as $ar) {
+                    $it = $ar['item'];
+                    $takeQty = $ar['take'];
+                    $lineTotal = round($takeQty * $rate, 2);
+                    $grandTotalPieces += $takeQty;
+                    $grandTotalValue += $lineTotal;
 
-                $lineTotal = round($qty * $rate, 2);
-                $grandTotalPieces += $qty;
-                $grandTotalValue += $lineTotal;
-
-                $validatedItems[] = [
-                    'stock_id' => $stockId,
-                    'item' => $item,
-                    'qty' => $qty,
-                    'unit_rate' => $rate,
-                    'total_amount' => $lineTotal
-                ];
-
-                $lotId = (int)$item['lot_id'];
-                if (!isset($affectedLots[$lotId])) {
-                    $affectedLots[$lotId] = [
-                        'lot_id' => $lotId,
-                        'lot_number' => $item['lot_number'],
-                        'total_pieces' => (int)$item['total_pieces'],
-                        'dispatched_now' => 0
+                    $validatedItems[] = [
+                        'stock_id'      => (int)$it['id'],
+                        'item'          => $it,
+                        'qty'           => $takeQty,
+                        'unit_rate'     => $rate,
+                        'total_amount'  => $lineTotal,
+                        'variant_label' => $variantLabel,
                     ];
+
+                    $lotId = (int)$it['lot_id'];
+                    if (!isset($affectedLots[$lotId])) {
+                        $affectedLots[$lotId] = [
+                            'lot_id'         => $lotId,
+                            'lot_number'     => $it['lot_number'],
+                            'total_pieces'   => (int)$it['total_pieces'],
+                            'dispatched_now' => 0
+                        ];
+                    }
+                    $affectedLots[$lotId]['dispatched_now'] += $takeQty;
                 }
-                $affectedLots[$lotId]['dispatched_now'] += $qty;
             }
 
             if (empty($validatedItems)) {
@@ -289,8 +354,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     }
 }
 
-// Fetch available finished goods stock items across ALL active lots
-$sqlStock = "SELECT fg.*, p.name AS product_name, d.design_number, c.name AS color_name, s.name AS size_name, s.code AS size_code, l.lot_number, wh.name AS warehouse_name 
+// Fetch available finished goods stock grouped item-wise (Lot + Variant/Bazo-Sendo + Size + Design)
+$sqlStock = "SELECT fg.*, p.name AS product_name, d.design_number, c.name AS color_name, s.name AS size_name, s.code AS size_code,
+                    l.lot_number, l.total_pieces AS lot_total_pieces, l.has_anatomy_variants, l.anatomy_breakdown,
+                    wh.name AS warehouse_name 
              FROM finished_goods_stock fg 
              JOIN products p ON fg.product_id = p.id 
              LEFT JOIN designs d ON fg.design_id = d.id 
@@ -304,7 +371,64 @@ if ($preselectedLotId > 0) {
 } else {
     $sqlStock .= " ORDER BY l.id DESC, p.name ASC";
 }
-$availableStocks = $db->query($sqlStock)->fetchAll();
+$rawStocks = $db->query($sqlStock)->fetchAll();
+
+$groupedPickMap = [];
+foreach ($rawStocks as $rs) {
+    $gk = (int)$rs['lot_id'] . '|' . (int)$rs['size_id'] . '|' . (int)$rs['warehouse_id'];
+    if (!isset($groupedPickMap[$gk])) {
+        $ab = (!empty($rs['has_anatomy_variants']) && !empty($rs['anatomy_breakdown']))
+            ? (json_decode((string)$rs['anatomy_breakdown'], true) ?: [])
+            : [];
+        $groupedPickMap[$gk] = [
+            'lot_id'        => (int)$rs['lot_id'],
+            'lot_number'    => $rs['lot_number'],
+            'product_name'  => $rs['product_name'],
+            'design_number' => $rs['design_number'],
+            'size_id'       => (int)$rs['size_id'],
+            'size_name'     => $rs['size_name'],
+            'size_code'     => $rs['size_code'],
+            'warehouse_id'  => (int)$rs['warehouse_id'],
+            'warehouse_name'=> $rs['warehouse_name'],
+            'lot_total'     => (int)($rs['lot_total_pieces'] ?? 0),
+            'has_anatomy'   => !empty($rs['has_anatomy_variants']) && !empty($ab),
+            'with_sleeves'  => (int)($ab['with_sleeves'] ?? $ab['sleeved'] ?? 0),
+            'sleeveless'    => (int)($ab['sleeveless'] ?? 0),
+            'current_stock' => 0,
+        ];
+    }
+    $groupedPickMap[$gk]['current_stock'] += (int)$rs['current_stock'];
+}
+
+$availableStocks = [];
+foreach ($groupedPickMap as $gk => $g) {
+    $avail = $g['current_stock'];
+    if ($g['has_anatomy'] && $g['lot_total'] > 0 && $g['with_sleeves'] > 0 && $g['sleeveless'] > 0) {
+        $slvQty = (int)round(($g['with_sleeves'] / $g['lot_total']) * $avail);
+        $sandoQty = max(0, $avail - $slvQty);
+        if ($slvQty > 0) {
+            $row1 = $g;
+            $row1['pick_key'] = $gk . '|sleeved';
+            $row1['variant_label'] = 'With Sleeves (Bazo)';
+            $row1['current_stock'] = $slvQty;
+            $availableStocks[] = $row1;
+        }
+        if ($sandoQty > 0) {
+            $row2 = $g;
+            $row2['pick_key'] = $gk . '|sleeveless';
+            $row2['variant_label'] = 'Sleeveless (Sendo)';
+            $row2['current_stock'] = $sandoQty;
+            $availableStocks[] = $row2;
+        }
+    } else {
+        $row = $g;
+        $row['pick_key'] = $gk . '|all';
+        $row['variant_label'] = ($g['has_anatomy'] && $g['sleeveless'] > 0 && $g['with_sleeves'] <= 0)
+            ? 'Sleeveless (Sendo)'
+            : (($g['has_anatomy'] && $g['with_sleeves'] > 0 && $g['sleeveless'] <= 0) ? 'With Sleeves (Bazo)' : '');
+        $availableStocks[] = $row;
+    }
+}
 
 // Fetch customers along with current ledger running balance
 $customersSql = "SELECT c.*, 
@@ -412,18 +536,20 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <select id="selStockPicker" class="form-select form-select-sm fw-semibold">
                                     <option value="">-- Choose Lot / Product / Variant from Warehouse --</option>
                                     <?php foreach ($availableStocks as $stk): ?>
-                                        <option value="<?= $stk['id'] ?>"
-                                                data-stock-id="<?= $stk['id'] ?>"
+                                        <option value="<?= clean($stk['pick_key']) ?>"
+                                                data-pick-key="<?= clean($stk['pick_key']) ?>"
                                                 data-lot-id="<?= $stk['lot_id'] ?>"
+                                                data-size-id="<?= $stk['size_id'] ?>"
+                                                data-warehouse-id="<?= $stk['warehouse_id'] ?>"
                                                 data-lot-number="<?= clean($stk['lot_number']) ?>"
                                                 data-product-name="<?= clean($stk['product_name']) ?>"
+                                                data-variant-label="<?= clean($stk['variant_label']) ?>"
                                                 data-design="<?= clean($stk['design_number'] ?: 'Standard') ?>"
-                                                data-color-name="<?= clean($stk['color_name']) ?>"
                                                 data-size-name="<?= clean($stk['size_name']) ?>"
                                                 data-size-code="<?= clean($stk['size_code']) ?>"
                                                 data-max-stock="<?= $stk['current_stock'] ?>"
                                                 data-warehouse="<?= clean($stk['warehouse_name']) ?>">
-                                            LOT #<?= clean($stk['lot_number']) ?> — <?= clean($stk['product_name']) ?> (<?= $stk['design_number'] ? 'Des #' . $stk['design_number'] : 'Std' ?>) | <?= clean($stk['color_name']) ?> / <?= clean($stk['size_name']) ?> [Available: <?= $stk['current_stock'] ?> pcs]
+                                            LOT #<?= clean($stk['lot_number']) ?> — <?= clean($stk['product_name']) ?><?= $stk['variant_label'] ? ' (' . clean($stk['variant_label']) . ')' : '' ?> | Size: <?= clean($stk['size_name']) ?> | Des: <?= $stk['design_number'] ? '#' . clean($stk['design_number']) : 'Std' ?> [Available: <?= $stk['current_stock'] ?> pcs]
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
@@ -453,7 +579,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <th style="width: 40px;" class="text-center">#</th>
                                     <th style="width: 140px;">Lot Number</th>
                                     <th>Product & Design</th>
-                                    <th style="width: 150px;">Color / Size</th>
+                                    <th style="width: 150px;">Size / Variant</th>
                                     <th style="width: 90px;" class="text-center">Available</th>
                                     <th style="width: 120px;" class="text-center">Dispatch Qty *</th>
                                     <th style="width: 130px;" class="text-end">Unit Rate (Rs.)</th>
@@ -725,8 +851,8 @@ document.addEventListener('DOMContentLoaded', function() {
             const idx = rowIndexCounter++;
             const lotNumber = opt.dataset.lotNumber || '';
             const productName = opt.dataset.productName || '';
+            const variantLabel = opt.dataset.variantLabel || '';
             const design = opt.dataset.design || 'Standard';
-            const colorName = opt.dataset.colorName || '';
             const sizeName = opt.dataset.sizeName || '';
             const sizeCode = opt.dataset.sizeCode || '';
             const lineTotal = Math.round(qty * rate * 100) / 100;
@@ -742,15 +868,17 @@ document.addEventListener('DOMContentLoaded', function() {
                     <span class="badge bg-primary-subtle text-primary border border-primary-subtle fw-bold fs-6">
                         LOT #${lotNumber}
                     </span>
-                    <input type="hidden" name="items[${idx}][stock_id]" value="${stockId}">
                     <input type="hidden" name="items[${idx}][lot_id]" value="${opt.dataset.lotId}">
+                    <input type="hidden" name="items[${idx}][size_id]" value="${opt.dataset.sizeId}">
+                    <input type="hidden" name="items[${idx}][warehouse_id]" value="${opt.dataset.warehouseId}">
+                    <input type="hidden" name="items[${idx}][variant_label]" value="${variantLabel}">
                 </td>
                 <td>
-                    <div class="fw-bold text-dark">${productName}</div>
+                    <div class="fw-bold text-dark">${productName}${variantLabel ? ` <span class="badge bg-info-subtle text-info-emphasis border">${variantLabel}</span>` : ''}</div>
                     <div class="small text-muted" style="font-size: 11px;">Design: ${design}</div>
                 </td>
                 <td>
-                    <span class="fw-semibold text-secondary">${colorName} / ${sizeName}</span>
+                    <span class="fw-semibold text-secondary">${sizeName}</span>
                     <span class="badge bg-light text-muted border ms-1">${sizeCode}</span>
                 </td>
                 <td class="text-center text-muted fw-bold">
