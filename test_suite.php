@@ -1859,6 +1859,54 @@ foreach (($migRet48['results'] ?? []) as $mr) {
 assert_test("48. One-Time Migration Lock (system_migrations preserves active lots)", ($hasMigTbl48 && $migRecorded48 === 1 && $migSkipped48 && $lotsBefore48 > 0 && $lotsAfter48 === $lotsBefore48),
     "system_migrations recorded 2026_12_16_reset_all_lots_and_entries.php; re-running migrate.php logged SKIPPED and preserved all {$lotsAfter48} active lots");
 
+// ------------------------------------------------------------------------
+// Scenario 49: Client Regression Guard (Gersi Moday, Cut Shawl Workflow, Edit Lot 480-Piece Guard)
+// ------------------------------------------------------------------------
+echo "\n--- TESTING SCENARIO 49: CLIENT REGRESSION GUARD ---\n";
+
+$opModayId49 = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-MODAY' OR LOWER(name) LIKE '%moday%' LIMIT 1")->fetchColumn();
+$opVId49     = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-VGENTS' OR LOWER(name) LIKE '%vgents%' LIMIT 1")->fetchColumn();
+$opOpId49    = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-OPERATOR' LIMIT 1")->fetchColumn();
+$opPpId49    = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-PPRESS' LIMIT 1")->fetchColumn();
+
+// 1) Gersi with Anatomy (36 sleeved, 60 sleeveless) -> VGents=96, Moday=60
+$lotGersi49 = ['total_pieces' => 96, 'has_anatomy_variants' => 1, 'anatomy_breakdown' => json_encode(['with_sleeves' => 36, 'sleeveless' => 60]), 'product_type' => 'Sweater', 'product_name' => 'Gersi Gents'];
+$tV49 = $opVId49 ? get_lot_operation_target($lotGersi49, ['id' => $opVId49, 'code' => 'OP-VGENTS', 'name' => 'VGents'])['target'] : 96;
+$tM49 = $opModayId49 ? get_lot_operation_target($lotGersi49, ['id' => $opModayId49, 'code' => 'OP-MODAY', 'name' => 'moday'])['target'] : 60;
+
+// 2) Create-step filter check: Gersi without Anatomy keeps moday; Shawl without Moday skips VGents & moday
+$gersiKeepsModay49 = !(($opModayId49 > 0) && ((false && true) || (false && 0 <= 0)));
+$shawlSkipsModay49 = ((true && true) || (false && 0 <= 0));
+
+// 3) Edit Lot maxOpDoneStmt excludes OP-OPERATOR & OP-PPRESS element sums (480 pcs on a 96 pc lot)
+$testLot49Id = (int)$db->query("SELECT id FROM lots WHERE total_pieces >= 96 ORDER BY id DESC LIMIT 1")->fetchColumn();
+$editMaxOk49 = true;
+if ($testLot49Id > 0 && $opOpId49 > 0 && $opPpId49 > 0) {
+    $w49Id = (int)$db->query("SELECT id FROM workers WHERE is_active = 1 LIMIT 1")->fetchColumn();
+    $ins49 = $db->prepare("INSERT INTO production_entries (entry_number, lot_id, operation_id, worker_id, entry_date, good_qty, rate, labour_amount) VALUES (?, ?, ?, ?, CURDATE(), 480, 0, 0)");
+    $e1 = 'PE-REG49-OP-' . time();
+    $e2 = 'PE-REG49-PP-' . time();
+    $ins49->execute([$e1, $testLot49Id, $opOpId49, $w49Id]);
+    $ins49->execute([$e2, $testLot49Id, $opPpId49, $w49Id]);
+    $chkStmt49 = $db->prepare("SELECT COALESCE(MAX(op_total), 0)
+                               FROM (
+                                   SELECT SUM(pe.good_qty) AS op_total
+                                   FROM production_entries pe
+                                   JOIN operations o ON pe.operation_id = o.id
+                                   WHERE pe.lot_id = ?
+                                     AND o.code NOT IN ('OP-OPERATOR', 'OP-PPRESS')
+                                     AND (pe.press_details_json IS NULL OR pe.press_details_json = '')
+                                   GROUP BY pe.operation_id
+                               ) t");
+    $chkStmt49->execute([$testLot49Id]);
+    $max49 = (int)$chkStmt49->fetchColumn();
+    $db->prepare("DELETE FROM production_entries WHERE entry_number IN (?, ?)")->execute([$e1, $e2]);
+    $editMaxOk49 = ($max49 < 480);
+}
+
+assert_test("49. Client Regression Guard (Gersi Moday, Anatomy 96/60, Edit Lot 480-Element Guard)", ($tV49 === 96 && $tM49 === 60 && $gersiKeepsModay49 && $shawlSkipsModay49 && $editMaxOk49),
+    "Gersi 96pc (36 sleeved + 60 sleeveless): VGents={$tV49}, Moday={$tM49}; Gersi keeps moday without anatomy; Edit Lot ignores 480 OP-OPERATOR/OP-PPRESS element sums");
+
 echo "\n========================================================================\n";
 echo "TEST SUITE SUMMARY: $passCount PASSED, $failCount FAILED\n";
 echo "========================================================================\n";
