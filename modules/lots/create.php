@@ -330,6 +330,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ]);
                     $lotId = (int)$db->lastInsertId();
 
+                    // Optional Garment Photo / Sketch Upload
+                    if (isset($_FILES['sketch_image']) && $_FILES['sketch_image']['error'] === UPLOAD_ERR_OK) {
+                        $file = $_FILES['sketch_image'];
+                        $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
+                        $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
+                        if (in_array($ext, $allowedExts, true)) {
+                            $uploadDir = __DIR__ . '/../../uploads/lots';
+                            if (!is_dir($uploadDir)) {
+                                mkdir($uploadDir, 0777, true);
+                            }
+                            $fileName = 'sketch_' . $lotId . '_' . time() . '.' . $ext;
+                            if (move_uploaded_file($file['tmp_name'], $uploadDir . '/' . $fileName)) {
+                                $db->prepare("UPDATE lots SET sketch_image = ? WHERE id = ?")
+                                   ->execute(['uploads/lots/' . $fileName, $lotId]);
+                            }
+                        }
+                    }
+
                     // Purge any stale/orphaned variants for this lot ID
                     $db->prepare("DELETE FROM lot_variants WHERE lot_id = ?")->execute([$lotId]);
 
@@ -449,8 +467,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 if ($isShawlProduct && !$hasVGalaEl && (strpos($opCodeL, 'vgents') !== false || strpos($opNameL, 'vgents') !== false)) {
                                     continue;
                                 }
-                                // Skip moday if product has no Moday element and no sleeveless anatomy
-                                if (!$hasModayEl && (!$hasAnatomy || $sleevelessQty <= 0) && (strpos($opCodeL, 'moday') !== false || strpos($opNameL, 'moday') !== false)) {
+                                // Skip moday only on Shawl products without a Moday element, or when Anatomy is ON with 0 sleeveless pieces
+                                if ((($isShawlProduct && !$hasModayEl) || ($hasAnatomy && $sleevelessQty <= 0)) && (strpos($opCodeL, 'moday') !== false || strpos($opNameL, 'moday') !== false)) {
                                     continue;
                                 }
                             }
@@ -540,7 +558,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
             </div>
         </div>
 
-        <form method="POST" action="" id="lotForm">
+        <form method="POST" action="" id="lotForm" enctype="multipart/form-data">
             <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
             <input type="hidden" name="entry_mode" id="entry_mode" value="single_fast">
 
@@ -700,6 +718,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <div class="col-12 col-md-4">
                             <label class="form-label fw-semibold">Production Instructions / Notes</label>
                             <input type="text" name="instructions" class="form-control" placeholder="Thread shade, special wash, packaging notes" value="<?= clean($_POST['instructions'] ?? '') ?>">
+                        </div>
+
+                        <div class="col-12 col-md-4">
+                            <label class="form-label fw-semibold"><i class="bi bi-image text-primary me-1"></i> Garment Diagram / Sketch Photo</label>
+                            <input type="file" name="sketch_image" class="form-control" accept="image/*">
+                            <div class="form-text small" style="font-size: 11px;">Optional: Upload garment photo/sketch for Design Sheet &amp; Job Card.</div>
                         </div>
 
                         <!-- Style Anatomy Breakdown Option (Sleeves vs Sleeveless) -->

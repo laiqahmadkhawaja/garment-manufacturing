@@ -55,6 +55,72 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($action === 'edit_operation') {
+        check_csrf();
+        $opId = (int)($_POST['operation_id'] ?? 0);
+        $code = strtoupper(trim($_POST['code'] ?? ''));
+        $name = trim($_POST['name'] ?? '');
+        $description = trim($_POST['description'] ?? '');
+        $parentId = !empty($_POST['parent_id']) ? (int)$_POST['parent_id'] : null;
+        if ($parentId === $opId) $parentId = null;
+        $deptId = !empty($_POST['department_id']) ? (int)$_POST['department_id'] : null;
+        $sequence = (int)($_POST['sequence'] ?? 10);
+        $minutes = (float)($_POST['estimated_minutes'] ?? 0.00);
+        $rate = (float)($_POST['default_rate'] ?? 0.00);
+        $unit = trim($_POST['rate_unit'] ?? 'Per piece');
+        $mandatory = isset($_POST['is_mandatory']) ? 1 : 0;
+
+        if ($opId <= 0 || empty($code) || empty($name)) {
+            set_flash('danger', 'Operation code and name are required.');
+        } else {
+            try {
+                $chk = $db->prepare("SELECT id FROM operations WHERE code = ? AND id != ?");
+                $chk->execute([$code, $opId]);
+                if ($chk->fetchColumn()) {
+                    set_flash('danger', "Operation code '$code' already exists.");
+                } else {
+                    $stmt = $db->prepare("UPDATE operations
+                                          SET parent_id = ?, code = ?, name = ?, description = ?, department_id = ?,
+                                              sequence = ?, estimated_minutes = ?, is_mandatory = ?, default_rate = ?, rate_unit = ?
+                                          WHERE id = ?");
+                    $stmt->execute([$parentId, $code, $name, $description, $deptId, $sequence, $minutes, $mandatory, $rate, $unit, $opId]);
+                    log_audit('UPDATE', 'operations', $opId, null, ['code' => $code, 'name' => $name, 'department_id' => $deptId, 'rate' => $rate]);
+                    redirect('modules/settings/operations.php', "Operation '$name' updated successfully!");
+                }
+            } catch (PDOException $e) {
+                set_flash('danger', 'Failed to update operation: ' . $e->getMessage());
+            }
+        }
+    }
+
+    if ($action === 'delete_operation') {
+        check_csrf();
+        $opId = (int)($_POST['operation_id'] ?? 0);
+        if ($opId > 0) {
+            try {
+                $opName = (string)($db->query("SELECT name FROM operations WHERE id = $opId")->fetchColumn() ?: 'Operation');
+                $peCount = (int)$db->query("SELECT COUNT(*) FROM production_entries WHERE operation_id = $opId")->fetchColumn();
+                $lwsCount = (int)$db->query("SELECT COUNT(*) FROM lot_workflow_steps WHERE operation_id = $opId")->fetchColumn();
+                $wtsCount = (int)$db->query("SELECT COUNT(*) FROM workflow_template_steps WHERE operation_id = $opId")->fetchColumn();
+                $subCount = (int)$db->query("SELECT COUNT(*) FROM operations WHERE parent_id = $opId AND is_active = 1")->fetchColumn();
+
+                if ($peCount > 0 || $lwsCount > 0 || $wtsCount > 0 || $subCount > 0) {
+                    $db->prepare("UPDATE operations SET is_active = 0 WHERE id = ?")->execute([$opId]);
+                    log_audit('DEACTIVATE', 'operations', $opId, null, ['reason' => 'Referenced in lots/workflows']);
+                    redirect('modules/settings/operations.php', "Operation '$opName' archived (inactive) because it is used in existing lots/workflows.");
+                } else {
+                    $db->prepare("DELETE FROM worker_operations WHERE operation_id = ?")->execute([$opId]);
+                    $db->prepare("DELETE FROM operation_rates WHERE operation_id = ?")->execute([$opId]);
+                    $db->prepare("DELETE FROM operations WHERE id = ?")->execute([$opId]);
+                    log_audit('DELETE', 'operations', $opId, null, ['name' => $opName]);
+                    redirect('modules/settings/operations.php', "Operation '$opName' deleted successfully!");
+                }
+            } catch (PDOException $e) {
+                set_flash('danger', 'Failed to delete operation: ' . $e->getMessage());
+            }
+        }
+    }
+
     if ($action === 'create_department') {
         check_csrf();
         $name = trim($_POST['name'] ?? '');
@@ -97,6 +163,7 @@ $operations = $db->query("SELECT o.*, p_op.name AS parent_operation_name, p_op.c
                           FROM operations o
                           LEFT JOIN operations p_op ON o.parent_id = p_op.id
                           LEFT JOIN departments d ON o.department_id = d.id
+                          WHERE o.is_active = 1
                           ORDER BY COALESCE(o.parent_id, o.id) ASC, (o.parent_id IS NOT NULL) ASC, o.sequence ASC")->fetchAll();
 
 $parentOperations = $db->query("SELECT id, name, code, department_id FROM operations WHERE parent_id IS NULL AND is_active = 1 ORDER BY sequence ASC, name ASC")->fetchAll();
@@ -256,10 +323,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <th>Operation / Sub-Part Name</th>
                                         <th>Hierarchy</th>
                                         <th>Department</th>
-                                        <th class="text-center" style="width: 140px;">Standard Time (SAM)</th>
-                                        <th class="text-end" style="width: 130px;">Base Rate</th>
+                                        <th class="text-center" style="width: 120px;">SAM</th>
+                                        <th class="text-end" style="width: 110px;">Base Rate</th>
                                         <th>Artisans</th>
-                                        <th class="text-end" style="width: 260px;">Quick Update (Time & Rate)</th>
+                                        <th class="text-end" style="width: 340px;">Actions (Save / Edit / Duplicate / Delete)</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -311,25 +378,56 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 </span>
                                             </td>
                                             <td class="text-end">
-                                                <form method="POST" action="" class="d-inline-flex gap-1 justify-content-end align-items-center">
-                                                    <input type="hidden" name="action" value="update_rate">
-                                                    <input type="hidden" name="operation_id" value="<?= $op['id'] ?>">
-                                                    <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
-                                                    
-                                                    <div class="input-group input-group-sm" style="width: 105px;" title="Estimated Minutes">
-                                                        <input type="number" name="estimated_minutes" class="form-control text-center" step="any" min="0" value="<?= (float)$op['estimated_minutes'] ?>" placeholder="Min">
-                                                        <span class="input-group-text px-1 small">m</span>
-                                                    </div>
+                                                <div class="d-inline-flex gap-1 justify-content-end align-items-center flex-nowrap">
+                                                    <form method="POST" action="" class="d-inline-flex gap-1 align-items-center">
+                                                        <input type="hidden" name="action" value="update_rate">
+                                                        <input type="hidden" name="operation_id" value="<?= $op['id'] ?>">
+                                                        <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                                                        
+                                                        <div class="input-group input-group-sm" style="width: 82px;" title="Estimated Minutes">
+                                                            <input type="number" name="estimated_minutes" class="form-control text-center px-1" step="any" min="0" value="<?= (float)$op['estimated_minutes'] ?>" placeholder="Min">
+                                                            <span class="input-group-text px-1 small">m</span>
+                                                        </div>
 
-                                                    <div class="input-group input-group-sm" style="width: 105px;" title="Default Piece Rate">
-                                                        <span class="input-group-text px-1 small">Rs</span>
-                                                        <input type="number" name="default_rate" class="form-control text-end" step="any" min="0" value="<?= $op['default_rate'] ?>">
-                                                    </div>
+                                                        <div class="input-group input-group-sm" style="width: 92px;" title="Default Piece Rate">
+                                                            <span class="input-group-text px-1 small">Rs</span>
+                                                            <input type="number" name="default_rate" class="form-control text-end px-1" step="any" min="0" value="<?= $op['default_rate'] ?>">
+                                                        </div>
 
-                                                    <button type="submit" class="btn btn-sm btn-outline-primary py-1 px-2" title="Save Time & Rate">
-                                                        <i class="bi bi-check-lg"></i>
+                                                        <button type="submit" class="btn btn-sm btn-outline-success py-1 px-2" title="Save Time & Rate">
+                                                            <i class="bi bi-check-lg"></i>
+                                                        </button>
+                                                    </form>
+
+                                                    <?php $opPayload = htmlspecialchars(json_encode([
+                                                        'id' => (int)$op['id'],
+                                                        'parent_id' => $op['parent_id'] ? (int)$op['parent_id'] : '',
+                                                        'code' => $op['code'],
+                                                        'name' => $op['name'],
+                                                        'description' => $op['description'] ?? '',
+                                                        'department_id' => $op['department_id'] ? (int)$op['department_id'] : '',
+                                                        'sequence' => (int)$op['sequence'],
+                                                        'estimated_minutes' => (float)$op['estimated_minutes'],
+                                                        'default_rate' => (float)$op['default_rate'],
+                                                        'rate_unit' => $op['rate_unit'] ?? 'Per piece',
+                                                        'is_mandatory' => (int)$op['is_mandatory'],
+                                                    ]), ENT_QUOTES, 'UTF-8'); ?>
+
+                                                    <button type="button" class="btn btn-sm btn-outline-primary py-1 px-2 btn-edit-op" data-op='<?= $opPayload ?>' title="Edit Name, Department, Rate & Details">
+                                                        <i class="bi bi-pencil-square"></i>
                                                     </button>
-                                                </form>
+                                                    <button type="button" class="btn btn-sm btn-outline-secondary py-1 px-2 btn-dup-op" data-op='<?= $opPayload ?>' title="Duplicate Operation">
+                                                        <i class="bi bi-copy"></i>
+                                                    </button>
+                                                    <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete operation \'<?= clean($op['name']) ?>\'?');">
+                                                        <input type="hidden" name="action" value="delete_operation">
+                                                        <input type="hidden" name="operation_id" value="<?= $op['id'] ?>">
+                                                        <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                                                        <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2" title="Delete Operation">
+                                                            <i class="bi bi-trash"></i>
+                                                        </button>
+                                                    </form>
+                                                </div>
                                             </td>
                                         </tr>
                                     <?php endforeach; ?>
@@ -426,6 +524,89 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
     </div> <!-- end app-content -->
 
+<!-- EDIT OPERATION MODAL -->
+<div class="modal fade" id="editOperationModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content border-0 shadow-lg rounded-4">
+            <div class="modal-header bg-primary text-white py-2 px-3">
+                <h6 class="modal-title fw-bold mb-0"><i class="bi bi-pencil-square me-2"></i> Edit Operation &amp; Department</h6>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form method="POST" action="">
+                <input type="hidden" name="action" value="edit_operation">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="operation_id" id="edit_op_id" value="">
+                <div class="modal-body p-3">
+                    <div class="row g-3">
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Operation Code *</label>
+                            <input type="text" name="code" id="edit_op_code" class="form-control form-control-sm text-uppercase fw-bold" required>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Operation / Part Name *</label>
+                            <input type="text" name="name" id="edit_op_name" class="form-control form-control-sm fw-semibold" required>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Department</label>
+                            <select name="department_id" id="edit_op_dept" class="form-select form-select-sm">
+                                <option value="">-- General / Production --</option>
+                                <?php foreach ($departments as $dept): ?>
+                                    <option value="<?= $dept['id'] ?>"><?= clean($dept['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Parent Stage</label>
+                            <select name="parent_id" id="edit_op_parent" class="form-select form-select-sm">
+                                <option value="">-- Main Primary Operation --</option>
+                                <?php foreach ($parentOperations as $pop): ?>
+                                    <option value="<?= $pop['id'] ?>"><?= clean($pop['name']) ?> (<?= clean($pop['code']) ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-12 col-md-8">
+                            <label class="form-label small fw-semibold">Detail / Description</label>
+                            <input type="text" name="description" id="edit_op_desc" class="form-control form-control-sm">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">SAM (Minutes)</label>
+                            <input type="number" name="estimated_minutes" id="edit_op_mins" class="form-control form-control-sm fw-bold" step="any" min="0">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Default Rate (Rs.)</label>
+                            <input type="number" name="default_rate" id="edit_op_rate" class="form-control form-control-sm fw-bold text-success" step="any" min="0" required>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Sequence</label>
+                            <input type="number" name="sequence" id="edit_op_seq" class="form-control form-control-sm" min="1">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Rate Unit</label>
+                            <select name="rate_unit" id="edit_op_unit" class="form-select form-select-sm">
+                                <option value="Per piece">Per piece</option>
+                                <option value="Per minute">Per minute</option>
+                                <option value="Per pala">Per palla</option>
+                                <option value="Per operation">Per operation</option>
+                                <option value="Per dozen">Per dozen</option>
+                            </select>
+                        </div>
+                        <div class="col-12">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="is_mandatory" value="1" id="edit_op_mandatory">
+                                <label class="form-check-label small fw-semibold" for="edit_op_mandatory">Mandatory Step in Standard Workflow</label>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer bg-light py-2">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-bold px-3"><i class="bi bi-check2-circle me-1"></i> Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     const minInput = document.getElementById('estimated_minutes');
@@ -451,6 +632,51 @@ document.addEventListener('DOMContentLoaded', function() {
             rateInput.value = (mins * 2.50).toFixed(2);
         });
     }
+
+    // Edit Operation Modal
+    const editOpModalEl = document.getElementById('editOperationModal');
+    const editOpModal = editOpModalEl && window.bootstrap ? new bootstrap.Modal(editOpModalEl) : null;
+    document.querySelectorAll('.btn-edit-op').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const op = JSON.parse(this.dataset.op);
+            document.getElementById('edit_op_id').value = op.id;
+            document.getElementById('edit_op_code').value = op.code || '';
+            document.getElementById('edit_op_name').value = op.name || '';
+            document.getElementById('edit_op_dept').value = op.department_id || '';
+            document.getElementById('edit_op_parent').value = op.parent_id || '';
+            document.getElementById('edit_op_desc').value = op.description || '';
+            document.getElementById('edit_op_mins').value = op.estimated_minutes ?? 0;
+            document.getElementById('edit_op_rate').value = op.default_rate ?? 0;
+            document.getElementById('edit_op_seq').value = op.sequence ?? 10;
+            document.getElementById('edit_op_unit').value = op.rate_unit || 'Per piece';
+            document.getElementById('edit_op_mandatory').checked = !!op.is_mandatory;
+            if (editOpModal) editOpModal.show();
+        });
+    });
+
+    // Duplicate Operation into top Create Form
+    document.querySelectorAll('.btn-dup-op').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const op = JSON.parse(this.dataset.op);
+            const form = document.getElementById('opForm');
+            if (!form) return;
+            form.querySelector('[name="parent_id"]').value = op.parent_id || '';
+            form.querySelector('[name="code"]').value = (op.code || 'OP') + '-COPY';
+            form.querySelector('[name="name"]').value = (op.name || '') + ' (Copy)';
+            form.querySelector('[name="description"]').value = op.description || '';
+            form.querySelector('[name="department_id"]').value = op.department_id || '';
+            form.querySelector('[name="estimated_minutes"]').value = op.estimated_minutes ?? 0;
+            form.querySelector('[name="default_rate"]').value = op.default_rate ?? 0;
+            form.querySelector('[name="sequence"]').value = op.sequence ?? 25;
+            form.querySelector('[name="rate_unit"]').value = op.rate_unit || 'Per piece';
+            form.querySelector('[name="is_mandatory"]').checked = !!op.is_mandatory;
+            form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            const nameEl = form.querySelector('[name="name"]');
+            if (nameEl) {
+                setTimeout(() => { nameEl.focus(); nameEl.select(); }, 300);
+            }
+        });
+    });
 });
 </script>
 

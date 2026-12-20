@@ -111,7 +111,16 @@ $dispDoneStmt->execute([$lotId]);
 $dispDoneQty = (int)$dispDoneStmt->fetchColumn();
 $hasWorkStarted = ($prodDoneQty > 0 || $packDoneQty > 0 || $dispDoneQty > 0);
 
-$maxOpDoneStmt = $db->prepare("SELECT COALESCE(MAX(op_total), 0) FROM (SELECT SUM(good_qty) AS op_total FROM production_entries WHERE lot_id = ? GROUP BY operation_id) t");
+$maxOpDoneStmt = $db->prepare("SELECT COALESCE(MAX(op_total), 0)
+                              FROM (
+                                  SELECT SUM(pe.good_qty) AS op_total
+                                  FROM production_entries pe
+                                  JOIN operations o ON pe.operation_id = o.id
+                                  WHERE pe.lot_id = ?
+                                    AND o.code NOT IN ('OP-OPERATOR', 'OP-PPRESS')
+                                    AND (pe.press_details_json IS NULL OR pe.press_details_json = '')
+                                  GROUP BY pe.operation_id
+                              ) t");
 $maxOpDoneStmt->execute([$lotId]);
 $maxDoneQty = max((int)$maxOpDoneStmt->fetchColumn(), $packDoneQty, $dispDoneQty);
 

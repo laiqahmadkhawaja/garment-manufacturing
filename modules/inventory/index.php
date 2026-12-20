@@ -11,14 +11,64 @@ $pageTitle = 'Finished Goods Inventory';
 $activeNav = 'finished_goods';
 $db = get_db();
 
+// Handle Ready Stock / Lot Photo Update
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_stock_photo') {
+    check_csrf();
+    $lotId = (int)($_POST['lot_id'] ?? 0);
+    if ($lotId > 0) {
+        $curStmt = $db->prepare("SELECT sketch_image, lot_number FROM lots WHERE id = ?");
+        $curStmt->execute([$lotId]);
+        $curLot = $curStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($curLot) {
+            $sketchImagePath = $curLot['sketch_image'] ?? null;
+            $updated = false;
+
+            if (!empty($_POST['remove_sketch'])) {
+                if (!empty($sketchImagePath) && file_exists(__DIR__ . '/../../' . $sketchImagePath)) {
+                    @unlink(__DIR__ . '/../../' . $sketchImagePath);
+                }
+                $sketchImagePath = null;
+                $updated = true;
+            } elseif (isset($_FILES['sketch_image']) && $_FILES['sketch_image']['error'] === UPLOAD_ERR_OK) {
+                $file = $_FILES['sketch_image'];
+                $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
+                $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
+                if (in_array($ext, $allowedExts, true)) {
+                    $uploadDir = __DIR__ . '/../../uploads/lots';
+                    if (!is_dir($uploadDir)) {
+                        mkdir($uploadDir, 0777, true);
+                    }
+                    $fileName = 'sketch_' . $lotId . '_' . time() . '.' . $ext;
+                    if (move_uploaded_file($file['tmp_name'], $uploadDir . '/' . $fileName)) {
+                        if (!empty($sketchImagePath) && file_exists(__DIR__ . '/../../' . $sketchImagePath)) {
+                            @unlink(__DIR__ . '/../../' . $sketchImagePath);
+                        }
+                        $sketchImagePath = 'uploads/lots/' . $fileName;
+                        $updated = true;
+                    }
+                } else {
+                    set_flash('danger', 'Invalid image format. Allowed: JPG, PNG, WEBP, GIF.');
+                }
+            }
+
+            if ($updated) {
+                $db->prepare("UPDATE lots SET sketch_image = ? WHERE id = ?")->execute([$sketchImagePath, $lotId]);
+                log_audit('UPDATE_PHOTO', 'lots', $lotId, null, ['sketch_image' => $sketchImagePath]);
+                redirect('modules/inventory/index.php', "Ready stock photo updated for LOT #{$curLot['lot_number']}!");
+            }
+        }
+    }
+}
+
 // Filters
 $prodFilter = (int)($_GET['product_id'] ?? 0);
 $lotFilter = (int)($_GET['lot_id'] ?? 0);
 $whFilter = (int)($_GET['warehouse_id'] ?? 0);
 
-$sql = "SELECT fg.*, p.name AS product_name, p.code AS product_code, d.design_number, 
-               c.name AS color_name, c.hex_code, s.name AS size_name, s.code AS size_code,
-               l.lot_number, wh.name AS warehouse_name 
+$sql = "SELECT fg.*, p.name AS product_name, p.code AS product_code, p.picture AS product_picture,
+               d.design_number, c.name AS color_name, c.hex_code, s.name AS size_name, s.code AS size_code,
+               l.lot_number, l.sketch_image, wh.name AS warehouse_name 
         FROM finished_goods_stock fg 
         JOIN products p ON fg.product_id = p.id 
         LEFT JOIN designs d ON fg.design_id = d.id 
@@ -161,6 +211,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                     <table class="table table-modern align-middle mb-0">
                         <thead>
                             <tr>
+                                <th style="width: 64px;" class="text-center">Photo</th>
                                 <th>Product Name</th>
                                 <th>Design #</th>
                                 <th>Color</th>
@@ -174,10 +225,30 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </thead>
                         <tbody>
                             <?php if (empty($stocks)): ?>
-                                <tr><td colspan="9" class="text-center py-4 text-muted">No finished goods in stock. Once lots are packed, finished stock appears here automatically.</td></tr>
+                                <tr><td colspan="10" class="text-center py-4 text-muted">No finished goods in stock. Once lots are packed, finished stock appears here automatically.</td></tr>
                             <?php else: ?>
-                                <?php foreach ($stocks as $s): ?>
+                                <?php foreach ($stocks as $s):
+                                    $imgRel = !empty($s['sketch_image']) ? $s['sketch_image'] : ($s['product_picture'] ?? '');
+                                    $hasImg = !empty($imgRel) && file_exists(__DIR__ . '/../../' . $imgRel);
+                                ?>
                                     <tr>
+                                        <td class="text-center">
+                                            <button type="button" class="btn btn-link p-0 border-0 btn-update-stock-photo"
+                                                    data-lot-id="<?= (int)$s['lot_id'] ?>"
+                                                    data-lot-num="<?= clean($s['lot_number']) ?>"
+                                                    data-prod-name="<?= clean($s['product_name']) ?>"
+                                                    data-img="<?= $hasImg ? BASE_URL . clean($imgRel) : '' ?>"
+                                                    data-has-sketch="<?= !empty($s['sketch_image']) ? '1' : '0' ?>"
+                                                    title="Click to upload / update ready stock photo">
+                                                <?php if ($hasImg): ?>
+                                                    <img src="<?= BASE_URL . clean($imgRel) ?>" alt="Garment" class="rounded border shadow-xs" style="width: 44px; height: 44px; object-fit: cover;">
+                                                <?php else: ?>
+                                                    <span class="d-inline-flex align-items-center justify-content-center rounded border bg-light text-muted" style="width: 44px; height: 44px;">
+                                                        <i class="bi bi-camera fs-6"></i>
+                                                    </span>
+                                                <?php endif; ?>
+                                            </button>
+                                        </td>
                                         <td>
                                             <span class="fw-bold text-dark"><?= clean($s['product_name']) ?></span>
                                             <div class="text-muted small"><?= clean($s['product_code']) ?></div>
@@ -206,6 +277,15 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         </td>
                                         <td class="text-end">
                                             <div class="btn-group">
+                                                <button type="button" class="btn btn-sm btn-outline-info py-1 px-2 btn-update-stock-photo"
+                                                        data-lot-id="<?= (int)$s['lot_id'] ?>"
+                                                        data-lot-num="<?= clean($s['lot_number']) ?>"
+                                                        data-prod-name="<?= clean($s['product_name']) ?>"
+                                                        data-img="<?= $hasImg ? BASE_URL . clean($imgRel) : '' ?>"
+                                                        data-has-sketch="<?= !empty($s['sketch_image']) ? '1' : '0' ?>"
+                                                        title="Update Ready Stock Photo">
+                                                    <i class="bi bi-camera"></i>
+                                                </button>
                                                 <a href="<?= BASE_URL ?>modules/inventory/transfer.php?stock_id=<?= $s['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Transfer to Another Warehouse">
                                                     <i class="bi bi-arrow-left-right"></i>
                                                 </a>
@@ -224,5 +304,80 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         </div>
 
     </div>
+
+<!-- UPDATE READY STOCK PHOTO MODAL -->
+<div class="modal fade" id="updateStockPhotoModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-0 shadow-lg rounded-4">
+            <div class="modal-header bg-primary text-white py-2 px-3">
+                <h6 class="modal-title fw-bold mb-0"><i class="bi bi-camera-fill me-2"></i> Update Ready Stock Picture</h6>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form method="POST" action="" enctype="multipart/form-data">
+                <input type="hidden" name="action" value="update_stock_photo">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="lot_id" id="sp_lot_id" value="">
+                <div class="modal-body p-3">
+                    <div class="small text-muted mb-3" id="sp_context"></div>
+                    <div id="sp_preview_wrap" class="text-center mb-3 d-none">
+                        <img id="sp_preview_img" src="" alt="Preview" class="rounded border shadow-sm" style="max-height: 180px; max-width: 100%; object-fit: contain;">
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label small fw-semibold">Select New Finished Garment Photo *</label>
+                        <input type="file" name="sketch_image" id="sp_file_input" class="form-control form-control-sm" accept="image/*">
+                    </div>
+                    <div class="form-check mt-2 d-none" id="sp_remove_wrap">
+                        <input class="form-check-input" type="checkbox" name="remove_sketch" id="sp_remove_chk" value="1">
+                        <label class="form-check-label small text-danger fw-semibold" for="sp_remove_chk">Remove current photo</label>
+                    </div>
+                </div>
+                <div class="modal-footer bg-light py-2">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-bold px-3"><i class="bi bi-upload me-1"></i> Save Photo</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const modalEl = document.getElementById('updateStockPhotoModal');
+    const modal = modalEl && window.bootstrap ? new bootstrap.Modal(modalEl) : null;
+    const lotInp = document.getElementById('sp_lot_id');
+    const ctxEl = document.getElementById('sp_context');
+    const prevWrap = document.getElementById('sp_preview_wrap');
+    const prevImg = document.getElementById('sp_preview_img');
+    const fileInp = document.getElementById('sp_file_input');
+    const remWrap = document.getElementById('sp_remove_wrap');
+    const remChk = document.getElementById('sp_remove_chk');
+
+    document.querySelectorAll('.btn-update-stock-photo').forEach(btn => {
+        btn.addEventListener('click', function() {
+            lotInp.value = this.dataset.lotId || '';
+            ctxEl.innerHTML = `Updating photo for <strong class="text-primary">LOT #${this.dataset.lotNum}</strong> — ${this.dataset.prodName}`;
+            if (fileInp) fileInp.value = '';
+            if (remChk) remChk.checked = false;
+            if (this.dataset.img) {
+                prevImg.src = this.dataset.img;
+                prevWrap.classList.remove('d-none');
+            } else {
+                prevImg.src = '';
+                prevWrap.classList.add('d-none');
+            }
+            if (remWrap) remWrap.classList.toggle('d-none', this.dataset.hasSketch !== '1');
+            if (modal) modal.show();
+        });
+    });
+
+    fileInp?.addEventListener('change', function() {
+        const f = this.files && this.files[0];
+        if (f) {
+            prevImg.src = URL.createObjectURL(f);
+            prevWrap.classList.remove('d-none');
+        }
+    });
+});
+</script>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>

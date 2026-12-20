@@ -341,9 +341,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                         <?= clean($st) ?>
                                                     </span>
                                                 </td>
-                                                <td class="text-end">
+                                                <td class="text-end text-nowrap">
                                                     <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $lot['id'] ?>" class="btn btn-sm btn-outline-primary py-1 px-2" title="Lot Details">
                                                         <i class="bi bi-eye"></i>
+                                                    </a>
+                                                    <a href="<?= BASE_URL ?>modules/lots/edit.php?id=<?= $lot['id'] ?>" class="btn btn-sm btn-outline-secondary py-1 px-2" title="Edit Lot">
+                                                        <i class="bi bi-pencil"></i>
                                                     </a>
                                                     <a href="<?= BASE_URL ?>modules/production/index.php?lot_id=<?= $lot['id'] ?>" class="btn btn-sm btn-outline-warning py-1 px-2" title="Enter Work">
                                                         <i class="bi bi-pencil-square"></i>
