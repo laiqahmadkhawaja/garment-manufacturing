@@ -409,11 +409,6 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                     </svg>
                 <?php endif; ?>
             </div>
-
-            <div class="sketch-meta-bar">
-                <span class="badge bg-light text-dark border font-latin text-truncate sketch-meta-name"><?= clean($lot['product_name']) ?></span>
-                <span class="font-latin fw-bold sketch-meta-val" dir="ltr">D:<?= clean($designDisplay) ?> | <?= clean($rightValue) ?></span>
-            </div>
         </div>
     </div>
     <?php
