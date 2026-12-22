@@ -29,7 +29,7 @@ if ($action === 'get_product_details') {
     $eStmt->execute([$productId]);
     $elements = $eStmt->fetchAll();
     foreach ($elements as &$el) {
-        $qty = (int)($el['quantity'] ?? 1);
+        $qty = (float)($el['quantity'] ?? 1);
         $el['pieces_per_garment'] = $qty;
         $el['quantity'] = $qty;
     }

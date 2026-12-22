@@ -1786,6 +1786,10 @@ function ensure_garment_element_catalog(PDO $db): void {
             ['Waistband', 1, 1, 10, 1.0, 'Waistband trim', 17],
             ['Belt', 1, 1, 10, 1.0, 'Waist belt', 18],
             ['Inner Lining', 1, 1, 15, 2.0, 'Inner lining', 19],
+            ['Trouser', 1, 1, 20, 3.5, 'Cordset trouser / pajama panel', 20],
+            ['Upper Front', 1, 1, 20, 3.5, '3pc Cordset upper front panel', 21],
+            ['Upper Back', 1, 1, 20, 3.5, '3pc Cordset upper back panel', 22],
+            ['Upper Bazo', 2, 2, 20, 4.0, 'Optional upper sleeves for 3pc Cordset', 23],
         ];
         $ins = $db->prepare("INSERT IGNORE INTO garment_element_catalog
             (name, default_qty, default_pieces_per_palla, default_rate_per_palla, default_sam_minutes, default_notes, sort_order)

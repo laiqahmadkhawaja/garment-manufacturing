@@ -282,6 +282,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <button type="button" class="btn btn-sm btn-outline-info" id="btnPresetSweater" title="Full-sleeve Knit Sweater">
                             👕 Sweater
                         </button>
+                        <button type="button" class="btn btn-sm btn-outline-success" id="btnPresetCordset2" title="2pc Cordset (Front, Back, Bazo, Trouser)">
+                            👖 2pc Cordset
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-dark" id="btnPresetCordset3" title="3pc Cordset (Front, Back, Bazo, Trouser + Upper Front, Upper Back, Upper Bazo)">
+                            🧥👖 3pc Cordset
+                        </button>
                         <button type="button" class="btn btn-sm btn-outline-secondary" id="btnClearAllElements" title="Clear all rows">
                             <i class="bi bi-trash"></i> Clear All
                         </button>
@@ -332,6 +338,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             </button>
                             <button type="button" class="btn btn-sm btn-white border shadow-xs quick-add-chip" data-name="Moday" data-qty="2" data-ppp="2" data-ppg="1" data-sam="1.0" data-rpp="10" data-notes="Armhole tape (auto-applies to sleeveless/sando only)">
                                 + Moday / Armhole (2 pcs · 1 Palla)
+                            </button>
+                            <button type="button" class="btn btn-sm btn-white border border-success-subtle shadow-xs quick-add-chip" data-name="Trouser" data-qty="1" data-ppp="1" data-ppg="1" data-sam="3.5" data-rpp="20" data-notes="Cordset trouser / pajama panel">
+                                + Trouser (1 Palla)
+                            </button>
+                            <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs quick-add-chip" data-name="Upper Front" data-qty="1" data-ppp="1" data-ppg="1" data-sam="3.5" data-rpp="20" data-notes="3pc Upper front panel">
+                                + Upper Front
+                            </button>
+                            <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs quick-add-chip" data-name="Upper Back" data-qty="1" data-ppp="1" data-ppg="1" data-sam="3.5" data-rpp="20" data-notes="3pc Upper back panel">
+                                + Upper Back
+                            </button>
+                            <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs quick-add-chip" data-name="Upper Bazo" data-qty="2" data-ppp="2" data-ppg="1" data-sam="4.0" data-rpp="20" data-notes="Optional 3pc upper sleeves">
+                                + Upper Bazo
                             </button>
                         </div>
                     </div>
@@ -513,6 +531,8 @@ document.addEventListener('DOMContentLoaded', function() {
     const btnJacket = document.getElementById('btnPresetJacket');
     const btnVest = document.getElementById('btnPresetVest');
     const btnSweater = document.getElementById('btnPresetSweater');
+    const btnCordset2 = document.getElementById('btnPresetCordset2');
+    const btnCordset3 = document.getElementById('btnPresetCordset3');
 
     function createRow(name = '', qty = 1, notes = '', sam = 0.0, ppp = 1.0, ppg = null, rpp = 0.0, pressDiv = '') {
         if (ppg === null || ppg === undefined) {
@@ -809,6 +829,37 @@ document.addEventListener('DOMContentLoaded', function() {
         createRow('Gol Gala', 1, 'Round neck rib', 1.5, 1.0, 1.0, 10.0);
         createRow('Bottom Hem', 1, 'Elasticated waist rib', 1.0, 1.0, 1.0, 10.0);
     });
+
+    if (btnCordset2) {
+        btnCordset2.addEventListener('click', function() {
+            if (tbody.children.length > 0 && !confirm('Replace current components with 2pc Cordset preset?')) return;
+            tbody.innerHTML = '';
+            const ptSel = document.querySelector('select[name="product_type"]');
+            if (ptSel) ptSel.value = 'Cordset 2pc';
+            createRow('Front', 1, 'Main front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Back', 1, 'Main back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
+        });
+    }
+
+    if (btnCordset3) {
+        btnCordset3.addEventListener('click', function() {
+            if (tbody.children.length > 0 && !confirm('Replace current components with 3pc Cordset preset?')) return;
+            tbody.innerHTML = '';
+            const ptSel = document.querySelector('select[name="product_type"]');
+            if (ptSel) ptSel.value = 'Cordset 3pc';
+            createRow('Front', 1, 'Inner shirt front', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Back', 1, 'Inner shirt back', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Upper Front', 1, '3pc Upper front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Upper Back', 1, '3pc Upper back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createRow('Upper Bazo', 2, 'Optional 3pc upper sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
+        });
+    }
 });
 </script>
 

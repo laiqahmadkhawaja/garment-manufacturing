@@ -558,6 +558,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <button type="button" class="btn btn-xs btn-outline-primary py-1 px-2" id="btnProductPresetJacket">🧥 Jacket</button>
                                         <button type="button" class="btn btn-xs btn-outline-warning py-1 px-2" id="btnProductPresetVest">🦺 Vest (No Sleeves)</button>
                                         <button type="button" class="btn btn-xs btn-outline-info py-1 px-2" id="btnProductPresetSweater">👕 Sweater</button>
+                                        <button type="button" class="btn btn-xs btn-outline-success py-1 px-2" id="btnProductPresetCordset2">👖 2pc Cordset</button>
+                                        <button type="button" class="btn btn-xs btn-outline-dark py-1 px-2" id="btnProductPresetCordset3">🧥👖 3pc Cordset</button>
                                         <button type="button" class="btn btn-xs btn-outline-secondary py-1 px-2" id="btnProductClearElements">Clear</button>
                                     </div>
                                 </div>
@@ -582,6 +584,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <button type="button" class="btn btn-sm btn-white border shadow-xs py-1 px-2 prod-quick-chip" data-name="Gol Gala" data-qty="1" data-ppp="1" data-ppg="1" data-rpp="10" data-sam="1.5" data-notes="Ribbed collar / stand neck">+ Gol Gala (1 Palla)</button>
                                         <button type="button" class="btn btn-sm btn-white border shadow-xs py-1 px-2 prod-quick-chip" data-name="Bon" data-qty="2" data-ppp="2" data-ppg="1" data-rpp="15" data-sam="2.0" data-notes="Ribbed bon">+ Bon (2 pcs · 1 Palla)</button>
                                         <button type="button" class="btn btn-sm btn-white border shadow-xs py-1 px-2 prod-quick-chip" data-name="Moday Tape" data-qty="2" data-ppp="2" data-ppg="1" data-rpp="10" data-sam="1.0" data-notes="Armhole tape">+ Moday (1 Palla)</button>
+                                        <button type="button" class="btn btn-sm btn-white border border-success-subtle shadow-xs py-1 px-2 prod-quick-chip" data-name="Trouser" data-qty="1" data-ppp="1" data-ppg="1" data-rpp="20" data-sam="3.5" data-notes="Cordset trouser / pajama">+ Trouser (1 Palla)</button>
+                                        <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs py-1 px-2 prod-quick-chip" data-name="Upper Front" data-qty="1" data-ppp="1" data-ppg="1" data-rpp="20" data-sam="3.5" data-notes="3pc Upper front panel">+ Upper Front</button>
+                                        <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs py-1 px-2 prod-quick-chip" data-name="Upper Back" data-qty="1" data-ppp="1" data-ppg="1" data-rpp="20" data-sam="3.5" data-notes="3pc Upper back panel">+ Upper Back</button>
+                                        <button type="button" class="btn btn-sm btn-white border border-warning-subtle shadow-xs py-1 px-2 prod-quick-chip" data-name="Upper Bazo" data-qty="2" data-ppp="2" data-ppg="1" data-rpp="20" data-sam="4.0" data-notes="Optional 3pc upper sleeves">+ Upper Bazo</button>
                                     </div>
                                 </div>
 
@@ -1728,6 +1734,37 @@ document.addEventListener('DOMContentLoaded', function() {
             createProdRow('Bazo / Sleeves', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0);
             createProdRow('Gol Gala', 1, 'Round neck rib', 1.5, 1.0, 1.0, 10.0);
             createProdRow('Bottom Hem', 1, 'Elasticated waist rib', 1.0, 1.0, 1.0, 10.0);
+        });
+    }
+
+    const pCordset2 = document.getElementById('btnProductPresetCordset2');
+    if (pCordset2) {
+        pCordset2.addEventListener('click', function() {
+            pTbody.innerHTML = '';
+            const ptSel = document.querySelector('#createProductForm select[name="product_type"]');
+            if (ptSel) ptSel.value = 'Cordset 2pc';
+            createProdRow('Front', 1, 'Main front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Back', 1, 'Main back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createProdRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
+        });
+    }
+
+    const pCordset3 = document.getElementById('btnProductPresetCordset3');
+    if (pCordset3) {
+        pCordset3.addEventListener('click', function() {
+            pTbody.innerHTML = '';
+            const ptSel = document.querySelector('#createProductForm select[name="product_type"]');
+            if (ptSel) ptSel.value = 'Cordset 3pc';
+            createProdRow('Front', 1, 'Inner shirt front', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Back', 1, 'Inner shirt back', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createProdRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Upper Front', 1, '3pc Upper front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Upper Back', 1, '3pc Upper back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
+            createProdRow('Upper Bazo', 2, 'Optional 3pc upper sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
+            createProdRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
         });
     }
 
