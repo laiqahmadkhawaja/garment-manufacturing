@@ -92,6 +92,83 @@ $cleanEnName = function(string $raw): string {
     return $en !== '' ? $en : trim($raw);
 };
 
+// Helper to render crisp factory Urdu element names
+$toUrduElementLabel = function(string $raw, bool $short = false): string {
+    $norm = strtolower(trim((string)preg_replace('/\([^)]*\)/u', '', $raw)));
+    $norm = preg_replace('/\s+/', ' ', $norm);
+
+    $map = [
+        'front'             => $short ? 'فرنٹ' : 'فرنٹ پلہ',
+        'front panel'       => $short ? 'فرنٹ' : 'فرنٹ پلہ',
+        'back'              => $short ? 'بیک' : 'بیک پلہ',
+        'back panel'        => $short ? 'بیک' : 'بیک پلہ',
+        'bazo'              => 'بازو',
+        'sleeves'           => 'بازو',
+        'bazo / sleeves'    => 'بازو',
+        'bazu / sleeves'    => 'بازو',
+        'trouser'           => 'ٹراؤزر',
+        'pajama'            => 'پاجامہ',
+        'shalwar'           => 'شلوار',
+        'upper front'       => 'اپر فرنٹ',
+        'upper back'        => 'اپر بیک',
+        'upper bazo'        => 'اپر بازو',
+        'upper bazu'        => 'اپر بازو',
+        'upper sleeves'     => 'اپر بازو',
+        'shawl'             => 'شال پلہ',
+        'shawl panel'       => 'شال پلہ',
+        'v-neck trim'       => 'وی گلا',
+        'v neck trim'       => 'وی گلا',
+        'v-neck'            => 'وی گلا',
+        'gol gala'          => 'گول گلا',
+        'golgala'           => 'گول گلا',
+        'gala / neck'       => 'گلا',
+        'gala'              => 'گلا',
+        'neck rib / collar' => 'گلا / کالر',
+        'stand collar'      => 'سٹینڈ کالر',
+        'upper gala'        => 'اپر گلا',
+        'moday'             => 'موڈے',
+        'moday tape'        => 'موڈے',
+        'upper moday'       => 'اپر موڈے',
+        'belt'              => 'بیلٹ',
+        'pocket'            => 'پاکٹ',
+        'pockets'           => 'پاکٹ',
+        'single pocket'     => 'پاکٹ',
+        'bon'               => 'بون',
+        'hood'              => 'ہڈ',
+        'cuffs'             => 'کف',
+        'waistband'         => 'کمر بیلٹ',
+        'bottom hem'        => 'بارڈر',
+        'button placket'    => 'بٹن پٹی',
+        'zipper placket'    => 'زپ پٹی',
+        'inner lining'      => 'استر',
+        'quantity'          => 'تعداد',
+    ];
+    if (isset($map[$norm])) {
+        return $map[$norm];
+    }
+    if (preg_match('/upper.*front|اپر.*فرنٹ/iu', $raw)) return 'اپر فرنٹ';
+    if (preg_match('/upper.*back|اپر.*بیک/iu', $raw))  return 'اپر بیک';
+    if (preg_match('/upper.*(bazo|sleeve)|اپر.*بازو/iu', $raw)) return 'اپر بازو';
+    if (preg_match('/upper.*gala|اپر.*گلا/iu', $raw))  return 'اپر گلا';
+    if (preg_match('/upper.*moday|اپر.*موڈ/iu', $raw)) return 'اپر موڈے';
+    if (preg_match('/v[\s\-]?neck/iu', $raw))           return 'وی گلا';
+    if (preg_match('/gol\s*gala|گول\s*گلا/iu', $raw))   return 'گول گلا';
+    if (preg_match('/moday|armhole|موڈھ|موڈے/iu', $raw))return 'موڈے';
+    if (preg_match('/pocket|پاکٹ/iu', $raw))            return 'پاکٹ';
+    if (preg_match('/belt|بیلٹ/iu', $raw))              return 'بیلٹ';
+    if (preg_match('/gala|neck|collar|گلا/iu', $raw))   return 'گلا';
+    if (preg_match('/trouser|ٹراؤزر/iu', $raw))         return 'ٹراؤزر';
+    if (preg_match('/sleeve|bazo|bazu|بازو/iu', $raw))  return 'بازو';
+    if (preg_match('/front|سامنے|فرنٹ/iu', $raw))       return $short ? 'فرنٹ' : 'فرنٹ پلہ';
+    if (preg_match('/back|پچھلا|بیک/iu', $raw))         return $short ? 'بیک' : 'بیک پلہ';
+    if (preg_match('/shawl|شال/iu', $raw))              return 'شال پلہ';
+
+    if (preg_match('/\(([^\)]*\p{Arabic}[^\)]*)\)/u', $raw, $m)) {
+        return trim($m[1]);
+    }
+    return trim($raw);
+};
+
 // Dynamic Operator Copy (Copy #1: Front / Shawl / Upper Front / Upper Back) & Factory Copy (Copy #2: Back, Bazo, Trouser, Upper Bazo) columns
 $opCopyCols = [];
 $facCopyCols = [];
@@ -99,6 +176,8 @@ if (!empty($productElements)) {
     foreach ($productElements as $peRow) {
         $rawName = trim((string)($peRow['element_name'] ?? ''));
         $enName = $cleanEnName($rawName);
+        $urShort = $toUrduElementLabel($rawName, true);
+        $urFull  = $toUrduElementLabel($rawName, false);
         $qtyFactor = max(0.0, (float)($peRow['quantity'] ?? 1));
         if ($qtyFactor <= 0) continue;
 
@@ -112,23 +191,23 @@ if (!empty($productElements)) {
 
         if (($isFront || $isShawl || ($isUpper && !$isSleeves && !$isBack && !$isMinor)) && !$isSleeves && !$isMinor && !($isBack && !$isUpper)) {
             $opCopyCols[] = [
-                'raw_label' => $enName,
-                'label' => $enName . ' Qty',
+                'raw_label' => $urShort,
+                'label' => $urFull . ' تعداد',
                 'factor' => $qtyFactor,
                 'is_sleeves' => false,
             ];
         } elseif ($isUpper && $isBack && !$isSleeves && !$isMinor) {
             // Upper Back sits alongside Upper Front on Copy #1 (per 3pc Cordset layout)
             $opCopyCols[] = [
-                'raw_label' => $enName,
-                'label' => $enName . ' Qty',
+                'raw_label' => $urShort,
+                'label' => $urFull . ' تعداد',
                 'factor' => $qtyFactor,
                 'is_sleeves' => false,
             ];
         } elseif ($isBack || $isSleeves || $isBottom) {
             $facCopyCols[] = [
-                'raw_label' => $enName,
-                'label' => $enName . ' Qty',
+                'raw_label' => $urShort,
+                'label' => $urFull . ' تعداد',
                 'factor' => $qtyFactor,
                 'is_sleeves' => $isSleeves,
             ];
@@ -140,7 +219,7 @@ $setPieces = get_product_set_pieces((string)($lot['product_type'] ?? ''), (strin
 
 // Fallbacks if a product has no matching elements
 if (empty($opCopyCols)) {
-    $opCopyCols[] = ['raw_label' => 'Quantity', 'label' => 'Quantity (Pcs)', 'factor' => 1.0, 'is_sleeves' => false];
+    $opCopyCols[] = ['raw_label' => 'تعداد', 'label' => 'تعداد (پیس)', 'factor' => 1.0, 'is_sleeves' => false];
 }
 $hasFactoryCopyCols = !empty($facCopyCols);
 
@@ -331,8 +410,8 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         </div>
 
         <div class="sketch-meta-bar">
-            <span class="badge bg-light text-dark border font-latin text-truncate" style="font-size: 8.5px; max-width: 58%;"><?= clean($lot['product_name']) ?></span>
-            <span class="font-latin fw-bold" style="font-size: 8.5px;" dir="ltr">D:<?= clean($designDisplay) ?> | <?= clean($rightValue) ?></span>
+            <span class="badge bg-light text-dark border font-latin text-truncate sketch-meta-name"><?= clean($lot['product_name']) ?></span>
+            <span class="font-latin fw-bold sketch-meta-val" dir="ltr">D:<?= clean($designDisplay) ?> | <?= clean($rightValue) ?></span>
         </div>
     </div>
     <?php
@@ -368,7 +447,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             background: #f8fafc;
             color: #000;
             font-family: 'Jameel Noori Nastaleeq', 'Noto Nastaliq Urdu', 'Urdu Typesetting', Tahoma, 'Segoe UI', sans-serif;
-            font-size: 13px;
+            font-size: 14.5px;
             line-height: 1.45;
             direction: rtl;
             text-align: right;
@@ -401,7 +480,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             margin-bottom: 5px;
             position: relative;
             background: #fff;
-            min-height: 250px;
+            min-height: 195px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
@@ -429,14 +508,14 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         .header-grid-tbl td {
             padding: 2.5px 3.5px;
             vertical-align: middle;
-            font-size: 13px;
-            line-height: 1.4;
+            font-size: 14.5px;
+            line-height: 1.35;
         }
         .lbl {
             font-weight: 700;
             color: #000;
             margin-left: 2px;
-            font-size: 13.5px;
+            font-size: 15px;
         }
         .val {
             color: #000;
@@ -447,7 +526,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             background: #f8fafc;
             border-radius: 2px;
             font-weight: 700;
-            font-size: 11.5px;
+            font-size: 13px;
             display: inline-block;
         }
         .badge-lot-dark {
@@ -456,7 +535,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             padding: 2px 7px;
             border-radius: 2px;
             font-weight: 800;
-            font-size: 11.5px;
+            font-size: 13px;
             display: inline-block;
             letter-spacing: 0.5px;
             vertical-align: middle;
@@ -489,7 +568,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         .tbl-grid {
             width: 100%;
             border-collapse: collapse;
-            font-size: 12.5px;
+            font-size: 14px;
             text-align: center;
             margin-bottom: 0;
         }
@@ -497,16 +576,21 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             border: 1px solid #000;
             padding: 3px 3px;
             vertical-align: middle;
-            line-height: 1.35;
+            line-height: 1.32;
         }
         .tbl-grid th {
             background-color: #f1f3f5 !important;
             font-weight: 700;
-            font-size: 13px;
+            font-size: 14.5px;
             color: #000;
         }
+        .tbl-grid th.th-urdu {
+            font-family: 'Jameel Noori Nastaleeq', 'Noto Nastaliq Urdu', 'Urdu Typesetting', Tahoma, sans-serif !important;
+            font-size: 16px;
+            line-height: 1.35;
+        }
 
-        /* Prototype Sweater Card (Fit to box across all 4 copies) */
+        /* Prototype Sweater Card (Locked compact height + Fit to box across all 4 copies) */
         .sweater-card {
             border: 1px solid #000;
             padding: 2px;
@@ -514,34 +598,34 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             background: #fafafa;
             border-radius: 2px;
             height: 100%;
-            min-height: 105px;
+            max-height: 145px;
+            min-height: 95px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
             overflow: hidden;
         }
         .sketch-img-wrap {
-            flex: 1 1 auto;
-            min-height: 0;
+            position: relative;
+            flex: 1 1 0;
+            min-height: 68px;
+            max-height: 112px;
             width: 100%;
-            height: 100%;
             background: #fff;
             border-radius: 2px;
             overflow: hidden;
-            display: flex;
-            align-items: center;
-            justify-content: center;
+        }
+        .sketch-img,
+        .sketch-svg {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
         }
         .sketch-img {
-            width: 100%;
-            height: 100%;
-            object-fit: fill;
-            display: block;
-        }
-        .sketch-svg {
-            width: 100%;
-            height: 100%;
-            display: block;
+            object-fit: contain;
         }
         .sketch-meta-bar {
             flex: 0 0 auto;
@@ -554,6 +638,13 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             gap: 4px;
             line-height: 1.15;
         }
+        .sketch-meta-name {
+            font-size: 10px;
+            max-width: 58%;
+        }
+        .sketch-meta-val {
+            font-size: 10px;
+        }
         /* Top Colors Detail Strip (Cutting Master) */
         .colors-detail-bar {
             border: 1px solid #000;
@@ -564,7 +655,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             flex-wrap: wrap;
             align-items: center;
             gap: 4px 10px;
-            font-size: 11px;
+            font-size: 12.5px;
             line-height: 1.25;
             border-radius: 2px;
         }
@@ -576,17 +667,17 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             border: 1px solid #cbd5e1;
             border-radius: 2px;
             padding: 0 5px;
-            font-size: 10.5px;
+            font-size: 11.5px;
         }
         .tbl-cutting-compact th,
         .tbl-cutting-compact td {
             padding: 1.5px 3px;
-            font-size: 11px;
+            font-size: 12.5px;
             line-height: 1.2;
         }
 
         .copy-footer-note {
-            font-size: 10px;
+            font-size: 11px;
             color: #444;
             margin-top: 3px;
             font-weight: 700;
@@ -612,7 +703,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             }
             html, body { 
                 background: #fff !important; 
-                font-size: 11.5px !important;
+                font-size: 13px !important;
                 padding: 0 !important;
                 margin: 0 !important;
                 width: 100% !important;
@@ -684,11 +775,16 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             }
             .header-grid-tbl td {
                 padding: 1px 2px !important;
-                font-size: 11px !important;
-                line-height: 1.25 !important;
+                font-size: 12.5px !important;
+                line-height: 1.2 !important;
             }
             .lbl {
-                font-size: 11.5px !important;
+                font-size: 13px !important;
+            }
+            .badge-boxed,
+            .badge-lot-dark {
+                font-size: 12px !important;
+                padding: 1px 5px !important;
             }
             .tbl-grid {
                 height: 100% !important;
@@ -696,29 +792,41 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 flex: 1 1 auto !important;
             }
             .tbl-grid th, .tbl-grid td {
-                padding: 1.5px 2px !important;
-                font-size: 10.5px !important;
-                line-height: 1.25 !important;
+                padding: 1.2px 2.5px !important;
+                font-size: 12px !important;
+                line-height: 1.2 !important;
             }
             .tbl-grid th {
-                font-size: 11px !important;
+                font-size: 12.5px !important;
+            }
+            .tbl-grid th.th-urdu {
+                font-size: 14.5px !important;
+                line-height: 1.25 !important;
             }
             .sweater-card {
                 height: 100% !important;
+                max-height: 100% !important;
                 min-height: 0 !important;
                 display: flex !important;
                 flex-direction: column !important;
                 justify-content: space-between !important;
                 padding: 1.5px 2px !important;
+                overflow: hidden !important;
             }
             .sketch-img-wrap {
-                flex: 1 1 auto !important;
+                position: relative !important;
+                flex: 1 1 0 !important;
                 min-height: 0 !important;
+                max-height: 100% !important;
                 width: 100% !important;
-                height: 100% !important;
+                height: auto !important;
+                overflow: hidden !important;
             }
             .sketch-img,
             .sketch-svg {
+                position: absolute !important;
+                top: 0 !important;
+                left: 0 !important;
                 width: 100% !important;
                 height: 100% !important;
                 max-height: none !important;
@@ -726,38 +834,46 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 display: block !important;
             }
             .sketch-img {
-                object-fit: fill !important;
+                object-fit: contain !important;
             }
             .sketch-meta-bar {
                 padding: 1px 2px 0 2px !important;
                 margin-top: 1px !important;
-                font-size: 8px !important;
+                font-size: 9.5px !important;
+            }
+            .sketch-meta-name,
+            .sketch-meta-val {
+                font-size: 9.5px !important;
             }
             .colors-detail-bar {
                 padding: 1px 4px !important;
                 margin-bottom: 1mm !important;
-                font-size: 9px !important;
+                font-size: 10.5px !important;
                 line-height: 1.15 !important;
                 gap: 2px 6px !important;
             }
             .color-chip-item {
                 padding: 0 3px !important;
-                font-size: 8.5px !important;
+                font-size: 10px !important;
             }
             .tbl-cutting-compact th,
             .tbl-cutting-compact td {
                 padding: 0.8px 2px !important;
-                font-size: 9.2px !important;
-                line-height: 1.12 !important;
+                font-size: 10.8px !important;
+                line-height: 1.14 !important;
+            }
+            .tbl-cutting-compact th.th-urdu {
+                font-size: 13px !important;
+                line-height: 1.2 !important;
             }
             .sketch-meta {
-                font-size: 8.5px !important;
+                font-size: 9.5px !important;
                 line-height: 1.15 !important;
                 padding-top: 1px !important;
                 margin-top: 1px !important;
             }
             .copy-footer-note {
-                font-size: 8.5px !important;
+                font-size: 9.5px !important;
                 margin-top: 1mm !important;
                 line-height: 1.2 !important;
             }
@@ -836,7 +952,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                             <th style="width: <?= $opColCnt >= 3 ? '18%' : '22%' ?>;">Code</th>
                             <th style="width: <?= $opColCnt >= 3 ? '25%' : ($opColCnt > 1 ? '34%' : '48%') ?>;">Color Name</th>
                             <?php foreach ($opCopyCols as $oc): ?>
-                                <th><?= clean($opColCnt > 1 ? $oc['raw_label'] : $oc['label']) ?></th>
+                                <th class="th-urdu"><?= clean($opColCnt > 1 ? $oc['raw_label'] : $oc['label']) ?></th>
                             <?php endforeach; ?>
                         </tr>
                     </thead>
@@ -990,7 +1106,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                             <th style="width: <?= $facColCnt >= 3 ? '16%' : '20%' ?>;">Code</th>
                             <th style="width: <?= $facColCnt >= 4 ? '20%' : ($facColCnt === 3 ? '24%' : ($facColCnt === 2 ? '40%' : '52%')) ?>;">Color Name</th>
                             <?php foreach ($facCopyCols as $fc): ?>
-                                <th><?= clean($facColCnt > 2 ? $fc['raw_label'] : $fc['label']) ?></th>
+                                <th class="th-urdu"><?= clean($facColCnt > 2 ? $fc['raw_label'] : $fc['label']) ?></th>
                             <?php endforeach; ?>
                         </tr>
                     </thead>
@@ -1157,10 +1273,10 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 <table class="tbl-grid tbl-cutting <?= $cuttingCompact ? 'tbl-cutting-compact' : '' ?>" style="table-layout: fixed; width: 100%;">
                     <thead>
                         <tr>
-                            <th style="width: 31%;">Color</th>
-                            <th style="width: 27%;">Product / Design Type</th>
-                            <th style="width: 14%;">With Sleeves</th>
-                            <th style="width: 14%;">Sleeveless</th>
+                            <th class="th-urdu" style="width: 31%;">رنگ</th>
+                            <th class="th-urdu" style="width: 27%;">پراڈکٹ / ڈیزائن</th>
+                            <th class="th-urdu" style="width: 14%;">بازو</th>
+                            <th class="th-urdu" style="width: 14%;">بغیر بازو</th>
                             <th style="width: 14%;">Total Cut</th>
                         </tr>
                     </thead>
@@ -1288,17 +1404,18 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 <table class="tbl-grid <?= $bpCompact ? 'tbl-cutting-compact' : '' ?>" style="table-layout: fixed; width: 100%;">
                     <thead>
                         <tr>
-                            <th style="width: 28%;">Color (Color)</th>
+                            <th class="th-urdu" style="width: 28%;">رنگ</th>
                             <?php 
                             $elemColWidth = count($bandPlateElements) > 0 ? (72 / count($bandPlateElements)) : 72;
                             foreach ($bandPlateElements as $elem):
                                 $fVal = (float)$elem['qty'];
                                 $fDisp = rtrim(rtrim(number_format($fVal, 2, '.', ''), '0'), '.');
+                                $elemUrdu = $toUrduElementLabel((string)$elem['name'], false);
                             ?>
-                                <th style="width: <?= number_format($elemColWidth, 1) ?>%;">
-                                    <?= clean($elem['name']) ?>
+                                <th class="th-urdu" style="width: <?= number_format($elemColWidth, 1) ?>%;">
+                                    <?= clean($elemUrdu) ?>
                                     <?php if ($fVal > 0 && abs($fVal - 1.0) > 0.001): ?>
-                                        <span class="badge bg-light text-dark border px-1" dir="ltr"><?= $fVal == 0.5 ? '÷2' : '×' . $fDisp ?></span>
+                                        <span class="badge bg-light text-dark border px-1 ms-1 font-latin" style="font-size: 10.5px;" dir="ltr"><?= $fVal == 0.5 ? '÷2' : '×' . $fDisp ?></span>
                                     <?php endif; ?>
                                 </th>
                             <?php endforeach; ?>

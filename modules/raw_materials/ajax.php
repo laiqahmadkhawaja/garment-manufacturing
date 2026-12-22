@@ -120,6 +120,13 @@ if ($action === 'save_supplier' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_response(['status' => 'error', 'message' => 'Supplier not found.'], 404);
             }
 
+            $oldOpening = round((float)$oldRow['opening_balance'], 2);
+            $openingLocked = has_party_ledger_started($db, 'supplier', $supplierId);
+            if ($openingLocked && abs($openingBalance - $oldOpening) > 0.009) {
+                json_response(['status' => 'error', 'message' => 'Opening Balance is locked because this supplier already has ledger transactions.'], 400);
+            }
+            $finalOpening = $openingLocked ? $oldOpening : $openingBalance;
+
             $db->prepare("UPDATE suppliers SET code = ?, name = ?, contact_person = ?, phone = ?, email = ?, address = ?, opening_balance = ?, notes = ? WHERE id = ?")
                ->execute([
                    $code,
@@ -128,11 +135,15 @@ if ($action === 'save_supplier' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                    $phone ?: null,
                    $email ?: null,
                    $address ?: null,
-                   $openingBalance,
+                   $finalOpening,
                    $notes ?: null,
                    $supplierId
                ]);
-            log_audit('UPDATE_SUPPLIER', 'suppliers', $supplierId, $oldRow, ['code' => $code, 'name' => $name]);
+            if (!$openingLocked) {
+                sync_party_opening_balance($db, 'supplier', $supplierId, $finalOpening);
+            }
+            $openingBalance = $finalOpening;
+            log_audit('UPDATE_SUPPLIER', 'suppliers', $supplierId, $oldRow, ['code' => $code, 'name' => $name, 'opening_balance' => $finalOpening]);
             $msg = "Supplier '{$name}' ({$code}) updated successfully!";
         } else {
             $db->prepare("INSERT INTO suppliers (code, name, contact_person, phone, email, address, opening_balance, notes, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)")

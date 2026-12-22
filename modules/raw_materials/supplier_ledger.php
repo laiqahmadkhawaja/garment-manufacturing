@@ -99,6 +99,7 @@ if ($selectedSupplierId > 0) {
     $selectedSupplier = $sQuery->fetch();
 
     if ($selectedSupplier) {
+        $selectedSupplier['ledger_locked'] = has_party_ledger_started($db, 'supplier', $selectedSupplierId);
         $filterSql = "WHERE supplier_id = ?";
         $filterParams = [$selectedSupplierId];
 
@@ -140,6 +141,10 @@ if (!$selectedSupplier) {
         FROM suppliers s 
         WHERE s.is_active = 1 
         ORDER BY s.name ASC")->fetchAll();
+    foreach ($allSuppliersSummary as &$sRow) {
+        $sRow['ledger_locked'] = has_party_ledger_started($db, 'supplier', (int)$sRow['id']);
+    }
+    unset($sRow);
 }
 
 require_once __DIR__ . '/../../includes/header.php';
@@ -528,8 +533,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                     <input type="email" name="email" id="sup_email" class="form-control" placeholder="Optional email">
                                 </div>
                                 <div class="col-12 col-sm-6">
-                                    <label class="form-label fw-semibold">Opening Balance (Rs.)</label>
+                                    <label class="form-label fw-semibold">
+                                        Opening Balance (Rs.)
+                                        <span class="badge bg-secondary-subtle text-secondary border ms-1 d-none" id="supOpeningLockBadge"><i class="bi bi-lock-fill"></i> Locked</span>
+                                    </label>
                                     <input type="number" step="0.01" name="opening_balance" id="sup_opening" class="form-control text-end fw-semibold" value="0.00">
+                                    <div class="form-text small d-none text-danger" id="supOpeningLockHint">Ledger started — opening balance cannot be edited.</div>
                                 </div>
                                 <div class="col-12">
                                     <label class="form-label fw-semibold">Address / Market</label>
@@ -572,6 +581,17 @@ document.addEventListener('DOMContentLoaded', function() {
         document.getElementById('sup_phone').value = data ? (data.phone || '') : '';
         document.getElementById('sup_email').value = data ? (data.email || '') : '';
         document.getElementById('sup_opening').value = data ? parseFloat(data.opening_balance || 0).toFixed(2) : '0.00';
+        const supOpenInp = document.getElementById('sup_opening');
+        const supLockBadge = document.getElementById('supOpeningLockBadge');
+        const supLockHint = document.getElementById('supOpeningLockHint');
+        const isLocked = !!(data && data.ledger_locked);
+        if (supOpenInp) {
+            supOpenInp.readOnly = isLocked;
+            supOpenInp.classList.toggle('bg-light', isLocked);
+            supOpenInp.classList.toggle('text-muted', isLocked);
+        }
+        if (supLockBadge) supLockBadge.classList.toggle('d-none', !isLocked);
+        if (supLockHint) supLockHint.classList.toggle('d-none', !isLocked);
         document.getElementById('sup_address').value = data ? (data.address || '') : '';
         document.getElementById('sup_notes').value = data ? (data.notes || '') : '';
         if (supTitle) {

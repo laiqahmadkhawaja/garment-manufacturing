@@ -49,6 +49,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     }
 }
 
+// Handle Edit Customer (with Opening Balance lock once ledger starts)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'update_customer') {
+    check_csrf();
+    $custId      = (int)($_POST['customer_id'] ?? 0);
+    $code        = strtoupper(trim($_POST['code'] ?? ''));
+    $name        = trim($_POST['name'] ?? '');
+    $contact     = trim($_POST['contact_person'] ?? '');
+    $phone       = trim($_POST['phone'] ?? '');
+    $address     = trim($_POST['address'] ?? '');
+    $city        = trim($_POST['city'] ?? '');
+    $newOpenBal  = round((float)($_POST['opening_balance'] ?? 0.00), 2);
+    $redirectTo  = trim($_POST['redirect_to'] ?? 'index');
+    $backTarget  = ($redirectTo === 'view' && $custId > 0) ? "modules/customers/view.php?id=$custId" : 'modules/customers/index.php';
+
+    if ($custId <= 0 || $code === '' || $name === '') {
+        redirect($backTarget, 'Customer code and name are required.', 'danger');
+    }
+
+    $oldStmt = $db->prepare("SELECT * FROM customers WHERE id = ?");
+    $oldStmt->execute([$custId]);
+    $oldCust = $oldStmt->fetch();
+    if (!$oldCust) {
+        redirect('modules/customers/index.php', 'Customer not found.', 'danger');
+    }
+
+    $dupChk = $db->prepare("SELECT id FROM customers WHERE UPPER(TRIM(code)) = UPPER(?) AND id != ? LIMIT 1");
+    $dupChk->execute([$code, $custId]);
+    if ($dupChk->fetch()) {
+        redirect($backTarget, "Customer code '$code' is already in use.", 'danger');
+    }
+
+    $isLocked = has_party_ledger_started($db, 'customer', $custId);
+    $oldOpenBal = round((float)$oldCust['opening_balance'], 2);
+    if ($isLocked && abs($newOpenBal - $oldOpenBal) > 0.009) {
+        redirect($backTarget, 'Opening Balance cannot be edited after ledger entries exist.', 'danger');
+    }
+
+    $db->beginTransaction();
+    try {
+        $db->prepare("UPDATE customers SET code = ?, name = ?, contact_person = ?, phone = ?, address = ?, city = ? WHERE id = ?")
+           ->execute([$code, $name, $contact, $phone, $address, $city, $custId]);
+
+        if (!$isLocked && isset($_POST['opening_balance'])) {
+            sync_party_opening_balance($db, 'customer', $custId, $newOpenBal);
+        }
+
+        log_audit('UPDATE_CUSTOMER', 'customers', $custId, $oldCust, [
+            'code' => $code,
+            'name' => $name,
+            'opening_balance' => $isLocked ? $oldOpenBal : $newOpenBal,
+        ]);
+        $db->commit();
+        redirect($backTarget, "Customer '$name' updated successfully!");
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        redirect($backTarget, 'Error updating customer: ' . $e->getMessage(), 'danger');
+    }
+}
+
 // Fetch customers with ledger totals
 $sql = "SELECT c.*, 
                COALESCE((SELECT SUM(debit) FROM customer_ledger WHERE customer_id = c.id), 0) AS total_invoiced,
@@ -58,6 +117,10 @@ $sql = "SELECT c.*,
         WHERE c.is_active = 1 
         ORDER BY c.name ASC";
 $customers = $db->query($sql)->fetchAll();
+foreach ($customers as &$cRow) {
+    $cRow['ledger_locked'] = has_party_ledger_started($db, 'customer', (int)$cRow['id']);
+}
+unset($cRow);
 
 // Overall Directory Totals
 $grandInvoiced = 0;
@@ -219,6 +282,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             <?= format_currency($net) ?>
                                         </td>
                                         <td class="text-end text-nowrap">
+                                            <button type="button" class="btn btn-sm btn-outline-secondary py-1 px-2 btn-edit-customer"
+                                                    data-customer='<?= htmlspecialchars(json_encode($c, JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>'
+                                                    title="Edit Customer Details">
+                                                <i class="bi bi-pencil"></i>
+                                            </button>
                                             <a href="<?= BASE_URL ?>modules/customers/view.php?id=<?= $c['id'] ?>" class="btn btn-sm btn-primary py-1 px-2 fw-semibold" title="View Detailed Account Ledger">
                                                 <i class="bi bi-journal-text me-1"></i> Ledger
                                             </a>
@@ -237,4 +305,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
 
     </div>
 
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+<?php
+$custEditRedirect = 'index';
+require_once __DIR__ . '/_edit_modal.php';
+require_once __DIR__ . '/../../includes/footer.php';
+?>

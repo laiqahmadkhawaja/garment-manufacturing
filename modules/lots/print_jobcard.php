@@ -354,7 +354,7 @@ foreach ($wRows as $wr) {
             letter-spacing: 0.5px;
         }
 
-        /* Prototype Sweater / Garment Diagram Card (Fit to box) */
+        /* Prototype Sweater / Garment Diagram Card (Locked compact height + Fit to box) */
         .sweater-card {
             border: 1px solid #000;
             padding: 2px;
@@ -362,6 +362,7 @@ foreach ($wRows as $wr) {
             background: #fafafa;
             border-radius: 2px;
             height: 100%;
+            max-height: 140px;
             min-height: 95px;
             display: flex;
             flex-direction: column;
@@ -369,27 +370,26 @@ foreach ($wRows as $wr) {
             overflow: hidden;
         }
         .sketch-img-wrap {
-            flex: 1 1 auto;
-            min-height: 0;
+            position: relative;
+            flex: 1 1 0;
+            min-height: 75px;
+            max-height: 112px;
             width: 100%;
-            height: 100%;
             background: #fff;
             border-radius: 2px;
             overflow: hidden;
-            display: flex;
-            align-items: center;
-            justify-content: center;
+        }
+        .sketch-img,
+        .sketch-svg {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
         }
         .sketch-img {
-            width: 100%;
-            height: 100%;
-            object-fit: fill;
-            display: block;
-        }
-        .sketch-svg {
-            width: 100%;
-            height: 100%;
-            display: block;
+            object-fit: contain;
         }
         .sketch-meta {
             border-top: 1px dashed #777;

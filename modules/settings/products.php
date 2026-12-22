@@ -1743,11 +1743,12 @@ document.addEventListener('DOMContentLoaded', function() {
             pTbody.innerHTML = '';
             const ptSel = document.querySelector('#createProductForm select[name="product_type"]');
             if (ptSel) ptSel.value = 'Cordset 2pc';
-            createProdRow('Front', 1, 'Main front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Back', 1, 'Main back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
-            createProdRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
+            createProdRow('Front', 1, 'Operator Copy: Front x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Back', 1, 'Factory Copy: Back x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Bazo', 2, 'Factory Copy: Bazo x 2', 0.0, 2.0, 1.0, 0.0, 2.5);
+            createProdRow('Trouser', 2, 'Factory Copy: Trouser x 2', 0.0, 2.0, 1.0, 0.0, 2.5);
+            createProdRow('Belt', 1, 'Band Plate Expenses: Belt x 1', 0.0, 1.0, 1.0, 0.0, 0);
+            createProdRow('Golgala', 1, 'Band Plate Expenses: Golgala x 1', 0.0, 1.0, 1.0, 0.0, 0);
         });
     }
 
@@ -1757,14 +1758,16 @@ document.addEventListener('DOMContentLoaded', function() {
             pTbody.innerHTML = '';
             const ptSel = document.querySelector('#createProductForm select[name="product_type"]');
             if (ptSel) ptSel.value = 'Cordset 3pc';
-            createProdRow('Front', 1, 'Inner shirt front', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Back', 1, 'Inner shirt back', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Bazo', 2, '1 panel yields 2 sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
-            createProdRow('Trouser', 1, 'Cordset trouser / pajama', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Upper Front', 1, '3pc Upper front panel', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Upper Back', 1, '3pc Upper back panel', 3.5, 1.0, 1.0, 20.0, 2.5);
-            createProdRow('Upper Bazo', 2, 'Optional 3pc upper sleeves', 4.0, 2.0, 1.0, 20.0, 2.5);
-            createProdRow('Gol Gala', 1, 'Neck rib / collar', 1.5, 1.0, 1.0, 10.0, 1.0);
+            createProdRow('Front', 1, 'Operator Copy: Front x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Back', 1, 'Factory Copy: Back x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Bazo', 2, 'Factory Copy: Bazo x 2', 0.0, 2.0, 1.0, 0.0, 2.5);
+            createProdRow('Trouser', 2, 'Factory Copy: Trouser x 2', 0.0, 2.0, 1.0, 0.0, 2.5);
+            createProdRow('Belt', 1, 'Band Plate Expenses: Belt x 1', 0.0, 1.0, 1.0, 0.0, 0);
+            createProdRow('Golgala', 1, 'Band Plate Expenses: Golgala x 1', 0.0, 1.0, 1.0, 0.0, 0);
+            createProdRow('Upper Front', 1, 'Operator Copy: Upper Front x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Upper Back', 1, 'Operator Copy: Upper Back x 1', 0.0, 1.0, 1.0, 0.0, 2.5);
+            createProdRow('Upper Gala', 1, 'Band Plate Expenses: Upper Gala x 1', 0.0, 1.0, 1.0, 0.0, 0);
+            createProdRow('Upper Moday', 1, 'Band Plate Expenses: Upper Moday x 1', 0.0, 1.0, 1.0, 0.0, 0);
         });
     }
 

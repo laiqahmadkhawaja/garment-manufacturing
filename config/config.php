@@ -1350,6 +1350,91 @@ function get_worker_ledger_last_balance(PDO $db, int $workerId): float {
 }
 
 /**
+ * Determine whether a Worker, Customer, or Supplier already has actual ledger activity
+ * (anything other than an initial Opening Balance row, or linked production/payment/dispatch/purchase rows).
+ * Opening balance can only be edited while ledger activity has NOT started yet.
+ */
+function has_party_ledger_started(PDO $db, string $partyType, int $partyId): bool {
+    if ($partyId <= 0) {
+        return false;
+    }
+    if ($partyType === 'worker') {
+        $st = $db->prepare("SELECT
+            (SELECT COUNT(*) FROM worker_ledger WHERE worker_id = ? AND transaction_type != 'Opening Balance') +
+            (SELECT COUNT(*) FROM production_entries WHERE worker_id = ?) +
+            (SELECT COUNT(*) FROM worker_payments WHERE worker_id = ?)");
+        $st->execute([$partyId, $partyId, $partyId]);
+        return ((int)$st->fetchColumn()) > 0;
+    }
+    if ($partyType === 'customer') {
+        $st = $db->prepare("SELECT
+            (SELECT COUNT(*) FROM customer_ledger WHERE customer_id = ? AND transaction_type != 'Opening Balance') +
+            (SELECT COUNT(*) FROM dispatches WHERE customer_id = ?)");
+        $st->execute([$partyId, $partyId]);
+        return ((int)$st->fetchColumn()) > 0;
+    }
+    if ($partyType === 'supplier') {
+        $st = $db->prepare("SELECT
+            (SELECT COUNT(*) FROM supplier_ledger WHERE supplier_id = ? AND transaction_type != 'Opening Balance') +
+            (SELECT COUNT(*) FROM material_purchases WHERE supplier_id = ?)");
+        $st->execute([$partyId, $partyId]);
+        return ((int)$st->fetchColumn()) > 0;
+    }
+    return true;
+}
+
+/**
+ * Update a Worker, Customer, or Supplier opening_balance before any ledger activity exists,
+ * keeping any initial Opening Balance ledger row synchronized.
+ */
+function sync_party_opening_balance(PDO $db, string $partyType, int $partyId, float $newOpeningBalance, ?string $txDate = null): void {
+    if ($partyId <= 0) {
+        return;
+    }
+    if (has_party_ledger_started($db, $partyType, $partyId)) {
+        throw new RuntimeException('Opening Balance cannot be changed because ledger entries already exist.');
+    }
+
+    $bal = round($newOpeningBalance, 2);
+    $dateVal = ($txDate && preg_match('/^\d{4}-\d{2}-\d{2}$/', $txDate)) ? $txDate : date('Y-m-d');
+    $userId = $_SESSION['user_id'] ?? null;
+
+    if ($partyType === 'worker') {
+        $db->prepare("UPDATE workers SET opening_balance = ? WHERE id = ?")->execute([$bal, $partyId]);
+        $db->prepare("DELETE FROM worker_ledger WHERE worker_id = ? AND transaction_type = 'Opening Balance'")->execute([$partyId]);
+        if (abs($bal) > 0.001) {
+            $credit = $bal > 0 ? $bal : 0.00;
+            $debit  = $bal < 0 ? abs($bal) : 0.00;
+            $db->prepare("INSERT INTO worker_ledger
+                (worker_id, transaction_date, transaction_type, reference_type, debit, credit, running_balance, description, created_by)
+                VALUES (?, ?, 'Opening Balance', 'OPENING', ?, ?, ?, 'Initial opening balance', ?)")
+               ->execute([$partyId, $dateVal, $debit, $credit, $bal, $userId]);
+        }
+        return;
+    }
+
+    if ($partyType === 'customer') {
+        $db->prepare("UPDATE customers SET opening_balance = ? WHERE id = ?")->execute([$bal, $partyId]);
+        $db->prepare("DELETE FROM customer_ledger WHERE customer_id = ? AND transaction_type = 'Opening Balance'")->execute([$partyId]);
+        if (abs($bal) > 0.001) {
+            $debit  = $bal > 0 ? $bal : 0.00;
+            $credit = $bal < 0 ? abs($bal) : 0.00;
+            $db->prepare("INSERT INTO customer_ledger
+                (customer_id, transaction_date, transaction_type, reference_type, debit, credit, running_balance, description, created_by)
+                VALUES (?, ?, 'Opening Balance', 'OPENING', ?, ?, ?, 'Initial opening balance', ?)")
+               ->execute([$partyId, $dateVal, $debit, $credit, $bal, $userId]);
+        }
+        return;
+    }
+
+    if ($partyType === 'supplier') {
+        $db->prepare("UPDATE suppliers SET opening_balance = ? WHERE id = ?")->execute([$bal, $partyId]);
+        // Supplier balance = suppliers.opening_balance + billed - paid, so remove any stray Opening Balance rows
+        $db->prepare("DELETE FROM supplier_ledger WHERE supplier_id = ? AND transaction_type = 'Opening Balance'")->execute([$partyId]);
+    }
+}
+
+/**
  * Fetch a customer's latest ledger running balance, materializing their opening_balance
  * row in customer_ledger if no ledger rows exist yet so SUM(debit)-SUM(credit) stays in sync.
  */

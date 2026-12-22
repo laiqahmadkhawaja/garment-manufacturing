@@ -37,6 +37,8 @@ $curOpsStmt = $db->prepare("SELECT operation_id FROM worker_operations WHERE wor
 $curOpsStmt->execute([$workerId]);
 $currentOpIds = $curOpsStmt->fetchAll(PDO::FETCH_COLUMN);
 
+$openingLocked = has_party_ledger_started($db, 'worker', $workerId);
+
 $error = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -54,12 +56,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $ratePerMinute = (float)($_POST['rate_per_minute'] ?? 2.50);
     if ($ratePerMinute <= 0) $ratePerMinute = 2.50;
     $joiningDate = !empty($_POST['joining_date']) ? trim($_POST['joining_date']) : null;
+    $newOpeningBalance = isset($_POST['opening_balance']) ? round((float)$_POST['opening_balance'], 2) : (float)$worker['opening_balance'];
     $notes = trim($_POST['notes'] ?? '');
     $isActive = isset($_POST['is_active']) ? 1 : 0;
     $assignedOps = $_POST['operations'] ?? [];
 
     if (empty($code) || empty($name)) {
         $error = 'Worker code and name are required.';
+    } elseif ($openingLocked && isset($_POST['opening_balance']) && abs($newOpeningBalance - round((float)$worker['opening_balance'], 2)) > 0.009) {
+        $error = 'Opening Balance cannot be edited because this worker already has ledger entries.';
     } else {
         // Check uniqueness of code excluding self
         $chk = $db->prepare("SELECT id FROM workers WHERE code = ? AND id != ?");
@@ -100,6 +105,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $isActive,
                     $workerId
                 ]);
+
+                // Sync Opening Balance only if ledger activity has not started yet
+                if (!$openingLocked && isset($_POST['opening_balance'])) {
+                    sync_party_opening_balance($db, 'worker', $workerId, $newOpeningBalance, $joiningDate ?: date('Y-m-d'));
+                }
 
                 // Sync worker_operations
                 $db->prepare("DELETE FROM worker_operations WHERE worker_id = ?")->execute([$workerId]);
@@ -259,17 +269,40 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <input type="text" name="cnic" class="form-control form-control-sm" value="<?= clean($_POST['cnic'] ?? $worker['cnic']) ?>" placeholder="35201-xxxxxxx-x">
                         </div>
                         <div class="col-12 col-md-3">
+                            <label class="form-label fw-semibold small text-muted">
+                                Opening Balance (Rs.)
+                                <?php if ($openingLocked): ?>
+                                    <span class="badge bg-secondary-subtle text-secondary border ms-1"><i class="bi bi-lock-fill"></i> Locked</span>
+                                <?php endif; ?>
+                            </label>
+                            <div class="input-group input-group-sm">
+                                <span class="input-group-text">Rs</span>
+                                <input type="number" step="0.01" name="opening_balance" class="form-control form-control-sm fw-bold <?= $openingLocked ? 'bg-light text-muted' : '' ?>"
+                                       value="<?= clean($_POST['opening_balance'] ?? number_format((float)$worker['opening_balance'], 2, '.', '')) ?>"
+                                       <?= $openingLocked ? 'readonly title="Locked because ledger entries already exist"' : '' ?>>
+                            </div>
+                            <div class="form-text small" style="font-size: 10.5px;">
+                                <?php if ($openingLocked): ?>
+                                    <span class="text-danger"><i class="bi bi-lock me-1"></i>Ledger started — opening balance cannot be edited.</span>
+                                <?php else: ?>
+                                    + Payable | - Advance (Editable until first entry)
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="row g-3 mb-3 align-items-center">
+                        <div class="col-12 col-md-8">
+                            <label class="form-label fw-semibold small text-muted">Residential Address</label>
+                            <input type="text" name="address" class="form-control form-control-sm" value="<?= clean($_POST['address'] ?? $worker['address']) ?>" placeholder="Worker residential address or colony">
+                        </div>
+                        <div class="col-12 col-md-4">
                             <label class="form-label fw-semibold small text-muted">Account Status</label>
                             <div class="form-check form-switch mt-1">
                                 <input class="form-check-input" type="checkbox" name="is_active" id="is_active" value="1" <?= ($worker['is_active'] ? 'checked' : '') ?>>
                                 <label class="form-check-label fw-semibold text-dark small" for="is_active">Active Worker (Active)</label>
                             </div>
                         </div>
-                    </div>
-
-                    <div class="mb-3">
-                        <label class="form-label fw-semibold small text-muted">Residential Address</label>
-                        <input type="text" name="address" class="form-control form-control-sm" value="<?= clean($_POST['address'] ?? $worker['address']) ?>" placeholder="Worker residential address or colony">
                     </div>
 
                     <div class="mb-3">

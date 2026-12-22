@@ -18,6 +18,7 @@ $customer = $stmt->fetch();
 if (!$customer) {
     redirect('modules/customers/index.php', 'Customer party not found.', 'danger');
 }
+$customer['ledger_locked'] = has_party_ledger_started($db, 'customer', $customerId);
 
 $pageTitle = $customer['name'] . ' - Customer Ledger & Profile';
 $activeNav = 'customers';
@@ -206,6 +207,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                     </div>
 
                     <div class="d-flex flex-wrap align-items-center gap-2">
+                        <button type="button" class="btn btn-outline-secondary fw-semibold btn-edit-customer"
+                                data-customer='<?= htmlspecialchars(json_encode($customer, JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>'>
+                            <i class="bi bi-pencil me-1"></i> Edit Profile
+                        </button>
                         <button type="button" class="btn btn-success fw-bold shadow-sm" data-bs-toggle="modal" data-bs-target="#paymentModal">
                             <i class="bi bi-cash-stack me-1"></i> Receive Payment
                         </button>
@@ -575,4 +580,8 @@ require_once __DIR__ . '/../../includes/sidebar.php';
     </div>
 </div>
 
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+<?php
+$custEditRedirect = 'view';
+require_once __DIR__ . '/_edit_modal.php';
+require_once __DIR__ . '/../../includes/footer.php';
+?>
