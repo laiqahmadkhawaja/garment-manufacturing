@@ -10,6 +10,7 @@ require_login();
 $pageTitle = 'Finished Goods Inventory';
 $activeNav = 'finished_goods';
 $db = get_db();
+ensure_dispatch_variant_column($db);
 
 // Handle Ready Stock / Lot Photo Update
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_stock_photo') {
@@ -143,6 +144,20 @@ foreach ($stocks as $s) {
     }
     $lotStockGroups[$lid]['colors'][$cKey]['qty'] += $avail;
 }
+
+$dispatchedByLotVariant = [];
+try {
+    $dVarRows = $db->query("SELECT lot_id, COALESCE(variant_label, '') AS variant_label, SUM(quantity) AS qty FROM dispatch_items GROUP BY lot_id, COALESCE(variant_label, '')")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($dVarRows as $dvr) {
+        $b = classify_variant_bucket($dvr['variant_label']);
+        if ($b === '') continue;
+        $lid = (int)$dvr['lot_id'];
+        if (!isset($dispatchedByLotVariant[$lid])) {
+            $dispatchedByLotVariant[$lid] = ['sleeved' => 0, 'sleeveless' => 0];
+        }
+        $dispatchedByLotVariant[$lid][$b] += (int)$dvr['qty'];
+    }
+} catch (Throwable $e) {}
 
 $products = $db->query("SELECT id, name FROM products ORDER BY name ASC")->fetchAll();
 $warehouses = $db->query("SELECT id, name FROM warehouses ORDER BY name ASC")->fetchAll();
@@ -287,9 +302,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             $avail = $lg['current_stock'];
                                             $slvReady = 0;
                                             $sandoReady = 0;
-                                            if ($lg['has_anatomy'] && $lg['lot_total'] > 0 && ($lg['with_sleeves'] > 0 || $lg['sleeveless'] > 0)) {
-                                                $slvReady = (int)round(($lg['with_sleeves'] / $lg['lot_total']) * $avail);
-                                                $sandoReady = max(0, $avail - $slvReady);
+                                            if ($lg['has_anatomy'] && ($lg['with_sleeves'] > 0 || $lg['sleeveless'] > 0)) {
+                                                $lid = (int)$lg['lot_id'];
+                                                $splitInv = split_remaining_anatomy_stock(
+                                                    $avail,
+                                                    $lg['with_sleeves'],
+                                                    $lg['sleeveless'],
+                                                    $lg['lot_total'],
+                                                    $dispatchedByLotVariant[$lid]['sleeved'] ?? 0,
+                                                    $dispatchedByLotVariant[$lid]['sleeveless'] ?? 0
+                                                );
+                                                $slvReady = $splitInv['with_sleeves'];
+                                                $sandoReady = $splitInv['sleeveless'];
                                             }
                                         ?>
                                             <tr>

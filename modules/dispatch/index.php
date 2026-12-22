@@ -10,6 +10,7 @@ require_login();
 $pageTitle = 'Customer Dispatches';
 $activeNav = 'dispatch';
 $db = get_db();
+ensure_dispatch_variant_column($db);
 
 // Filters
 $custId = (int)($_GET['customer_id'] ?? 0);
@@ -31,6 +32,25 @@ $sql .= " ORDER BY d.id DESC";
 $stmt = $db->prepare($sql);
 $stmt->execute($params);
 $dispatches = $stmt->fetchAll();
+
+// Fetch itemized product + variant breakdown per dispatch
+$dispItemsMap = [];
+if (!empty($dispatches)) {
+    $dIds = array_map(static function ($r) { return (int)$r['id']; }, $dispatches);
+    $ph = implode(',', array_fill(0, count($dIds), '?'));
+    $diStmt = $db->prepare("SELECT di.dispatch_id, l.lot_number, p.name AS product_name,
+                                   COALESCE(di.variant_label, '') AS variant_label, SUM(di.quantity) AS qty
+                            FROM dispatch_items di
+                            JOIN lots l ON di.lot_id = l.id
+                            JOIN products p ON di.product_id = p.id
+                            WHERE di.dispatch_id IN ($ph)
+                            GROUP BY di.dispatch_id, di.lot_id, di.product_id, COALESCE(di.variant_label, '')
+                            ORDER BY MIN(di.id) ASC");
+    $diStmt->execute($dIds);
+    foreach ($diStmt->fetchAll(PDO::FETCH_ASSOC) as $diRow) {
+        $dispItemsMap[(int)$diRow['dispatch_id']][] = $diRow;
+    }
+}
 
 $customers = $db->query("SELECT id, name FROM customers WHERE is_active = 1 ORDER BY name ASC")->fetchAll();
 
@@ -73,6 +93,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <th>Challan #</th>
                                 <th>Date</th>
                                 <th>Customer / Party</th>
+                                <th>Items &amp; Variants</th>
                                 <th>Warehouse Source</th>
                                 <th>Transport / Vehicle</th>
                                 <th class="text-center">Total Pieces</th>
@@ -82,7 +103,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         </thead>
                         <tbody>
                             <?php if (empty($dispatches)): ?>
-                                <tr><td colspan="9" class="text-center py-4 text-muted">No customer dispatches recorded yet.</td></tr>
+                                <tr><td colspan="10" class="text-center py-4 text-muted">No customer dispatches recorded yet.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($dispatches as $d): ?>
                                     <tr>
@@ -94,6 +115,25 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <td>
                                             <span class="fw-semibold text-dark"><?= clean($d['customer_name']) ?></span>
                                             <div class="text-muted small"><?= clean($d['city'] ?: 'Store') ?></div>
+                                        </td>
+                                        <td>
+                                            <?php $dItems = $dispItemsMap[(int)$d['id']] ?? []; ?>
+                                            <?php if (!empty($dItems)): ?>
+                                                <div class="d-flex flex-column gap-1">
+                                                    <?php foreach ($dItems as $dit): ?>
+                                                        <div class="small">
+                                                            <span class="badge bg-primary-subtle text-primary border">LOT #<?= clean($dit['lot_number']) ?></span>
+                                                            <span class="fw-semibold text-dark"><?= clean($dit['product_name']) ?></span>
+                                                            <?php if (!empty($dit['variant_label'])): ?>
+                                                                <span class="badge bg-info-subtle text-info-emphasis border"><?= clean($dit['variant_label']) ?></span>
+                                                            <?php endif; ?>
+                                                            <span class="text-muted fw-bold">(<?= number_format((int)$dit['qty']) ?>)</span>
+                                                        </div>
+                                                    <?php endforeach; ?>
+                                                </div>
+                                            <?php else: ?>
+                                                <span class="text-muted small">-</span>
+                                            <?php endif; ?>
                                         </td>
                                         <td><?= clean($d['warehouse_name']) ?></td>
                                         <td><?= clean($d['vehicle_details'] ?: '-') ?></td>

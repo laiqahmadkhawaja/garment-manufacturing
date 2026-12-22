@@ -9,6 +9,7 @@ require_login();
 
 $dispatchId = (int)($_GET['id'] ?? 0);
 $db = get_db();
+ensure_dispatch_variant_column($db);
 
 $stmt = $db->prepare("SELECT d.*, c.name AS customer_name, c.code AS customer_code, c.contact_person, c.phone, c.address, c.city,
                              wh.name AS warehouse_name, u.full_name AS issuer_name 
@@ -36,13 +37,15 @@ $itemsStmt = $db->prepare("SELECT di.*, p.name AS product_name, p.code AS produc
 $itemsStmt->execute([$dispatchId]);
 $rawItems = $itemsStmt->fetchAll();
 
-// Group dispatch items by Lot + Product + Design + Size + Rate (no color-by-color splitting on Gate Pass / Delivery Note)
+// Group dispatch items by Lot + Product + Design + Size + Variant + Rate (no color-by-color splitting on Gate Pass / Delivery Note)
 $groupedItemsMap = [];
 foreach ($rawItems as $ri) {
-    $gk = (int)$ri['lot_id'] . '|' . (int)$ri['product_id'] . '|' . (int)($ri['design_id'] ?? 0) . '|' . (int)$ri['size_id'] . '|' . number_format((float)$ri['unit_rate'], 2, '.', '');
+    $vLabel = trim((string)($ri['variant_label'] ?? ''));
+    $gk = (int)$ri['lot_id'] . '|' . (int)$ri['product_id'] . '|' . (int)($ri['design_id'] ?? 0) . '|' . (int)$ri['size_id'] . '|' . $vLabel . '|' . number_format((float)$ri['unit_rate'], 2, '.', '');
     if (!isset($groupedItemsMap[$gk])) {
         $groupedItemsMap[$gk] = [
             'product_name'  => $ri['product_name'],
+            'variant_label' => $vLabel,
             'design_number' => $ri['design_number'],
             'lot_number'    => $ri['lot_number'],
             'size_name'     => $ri['size_name'],
@@ -153,7 +156,12 @@ $companyPhone = get_setting('company_phone', '+92 300 1234567');
                     <tr>
                         <td><?= $idx + 1 ?></td>
                         <td class="fw-bold fs-6 text-dark"><?= number_format($it['quantity']) ?> pcs</td>
-                        <td class="text-start fw-semibold text-dark"><?= clean($it['product_name']) ?></td>
+                        <td class="text-start fw-semibold text-dark">
+                            <?= clean($it['product_name']) ?>
+                            <?php if (!empty($it['variant_label'])): ?>
+                                <span class="badge bg-light text-dark border ms-1"><?= clean($it['variant_label']) ?></span>
+                            <?php endif; ?>
+                        </td>
                         <td><?= clean($it['size_name']) ?> (<?= clean($it['size_code']) ?>)</td>
                         <td class="fw-semibold"><?= $it['design_number'] ? clean($it['design_number']) : 'Std' ?></td>
                         <td class="fw-bold text-primary"><?= clean($it['lot_number']) ?></td>

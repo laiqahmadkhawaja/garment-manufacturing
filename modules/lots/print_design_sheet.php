@@ -377,41 +377,43 @@ $designDisplay = $lot['design_number'] ?: '39/26';
  */
 function render_sweater_diagram_card(?string $sketchImagePath, array $lot, string $designDisplay, string $rightLabel, string $rightValue, ?int $sleevedQty, bool $compactMode = false): void {
     ?>
-    <div class="sweater-card">
-        <div class="sketch-img-wrap">
-            <?php if ($sketchImagePath): ?>
-                <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Photo" class="sketch-img">
-            <?php else: ?>
-                <svg class="sketch-svg" viewBox="10 27 140 92" preserveAspectRatio="xMidYMid meet" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <!-- Body -->
-                    <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
-                    <!-- Ribbed Border -->
-                    <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
-                    <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
-                    <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
-                    <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
-                    <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
-                    <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
-                    <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
-                    <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
-                    <!-- Neck (V-Neck) -->
-                    <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                    <!-- Sleeves -->
-                    <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
-                        <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                        <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                    <?php else: ?>
-                        <!-- Sleeveless Cross lines -->
-                        <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                        <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                    <?php endif; ?>
-                </svg>
-            <?php endif; ?>
-        </div>
+    <div class="sweater-card-anchor">
+        <div class="sweater-card">
+            <div class="sketch-img-wrap">
+                <?php if ($sketchImagePath): ?>
+                    <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Photo" class="sketch-img">
+                <?php else: ?>
+                    <svg class="sketch-svg" viewBox="10 27 140 92" preserveAspectRatio="xMidYMid meet" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <!-- Body -->
+                        <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
+                        <!-- Ribbed Border -->
+                        <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
+                        <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
+                        <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
+                        <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
+                        <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
+                        <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
+                        <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
+                        <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
+                        <!-- Neck (V-Neck) -->
+                        <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                        <!-- Sleeves -->
+                        <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
+                            <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                            <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                        <?php else: ?>
+                            <!-- Sleeveless Cross lines -->
+                            <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                            <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                        <?php endif; ?>
+                    </svg>
+                <?php endif; ?>
+            </div>
 
-        <div class="sketch-meta-bar">
-            <span class="badge bg-light text-dark border font-latin text-truncate sketch-meta-name"><?= clean($lot['product_name']) ?></span>
-            <span class="font-latin fw-bold sketch-meta-val" dir="ltr">D:<?= clean($designDisplay) ?> | <?= clean($rightValue) ?></span>
+            <div class="sketch-meta-bar">
+                <span class="badge bg-light text-dark border font-latin text-truncate sketch-meta-name"><?= clean($lot['product_name']) ?></span>
+                <span class="font-latin fw-bold sketch-meta-val" dir="ltr">D:<?= clean($designDisplay) ?> | <?= clean($rightValue) ?></span>
+            </div>
         </div>
     </div>
     <?php
@@ -480,7 +482,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             margin-bottom: 5px;
             position: relative;
             background: #fff;
-            min-height: 195px;
+            min-height: 0;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
@@ -495,7 +497,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         .section-col-flex {
             display: flex;
             flex-direction: column;
-            height: 100%;
+            align-self: stretch;
         }
         /* Header Table */
         .header-grid-tbl {
@@ -567,6 +569,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         /* Grids and Tables */
         .tbl-grid {
             width: 100%;
+            flex: 1 1 auto;
             border-collapse: collapse;
             font-size: 14px;
             text-align: center;
@@ -590,16 +593,26 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             line-height: 1.35;
         }
 
-        /* Prototype Sweater Card (Locked compact height + Fit to box across all 4 copies) */
+        /* Prototype Sweater Card: matches exact sibling table height across every copy */
+        .sweater-card-anchor {
+            position: relative;
+            flex: 1 1 auto;
+            width: 100%;
+            min-height: 95px;
+        }
         .sweater-card {
+            position: absolute;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            left: 0;
             border: 1px solid #000;
             padding: 2px;
             text-align: center;
             background: #fafafa;
             border-radius: 2px;
+            width: 100%;
             height: 100%;
-            max-height: 145px;
-            min-height: 95px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
@@ -608,9 +621,9 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         .sketch-img-wrap {
             position: relative;
             flex: 1 1 0;
-            min-height: 68px;
-            max-height: 112px;
+            min-height: 0;
             width: 100%;
+            height: 100%;
             background: #fff;
             border-radius: 2px;
             overflow: hidden;
@@ -619,13 +632,15 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
         .sketch-svg {
             position: absolute;
             top: 0;
+            right: 0;
+            bottom: 0;
             left: 0;
             width: 100%;
             height: 100%;
             display: block;
         }
         .sketch-img {
-            object-fit: contain;
+            object-fit: fill;
         }
         .sketch-meta-bar {
             flex: 0 0 auto;
@@ -639,11 +654,15 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             line-height: 1.15;
         }
         .sketch-meta-name {
-            font-size: 10px;
-            max-width: 58%;
+            font-size: 9.5px;
+            max-width: 50%;
         }
         .sketch-meta-val {
-            font-size: 10px;
+            font-size: 9.5px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 50%;
         }
         /* Top Colors Detail Strip (Cutting Master) */
         .colors-detail-bar {
@@ -750,7 +769,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             .section-col-flex {
                 display: flex !important;
                 flex-direction: column !important;
-                height: 100% !important;
+                align-self: stretch !important;
                 min-height: 0 !important;
             }
             .perforated-cut-divider { 
@@ -803,7 +822,19 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 font-size: 14.5px !important;
                 line-height: 1.25 !important;
             }
+            .sweater-card-anchor {
+                position: relative !important;
+                flex: 1 1 auto !important;
+                width: 100% !important;
+                min-height: 0 !important;
+            }
             .sweater-card {
+                position: absolute !important;
+                top: 0 !important;
+                right: 0 !important;
+                bottom: 0 !important;
+                left: 0 !important;
+                width: 100% !important;
                 height: 100% !important;
                 max-height: 100% !important;
                 min-height: 0 !important;
@@ -826,6 +857,8 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
             .sketch-svg {
                 position: absolute !important;
                 top: 0 !important;
+                right: 0 !important;
+                bottom: 0 !important;
                 left: 0 !important;
                 width: 100% !important;
                 height: 100% !important;
@@ -834,7 +867,7 @@ function render_sweater_diagram_card(?string $sketchImagePath, array $lot, strin
                 display: block !important;
             }
             .sketch-img {
-                object-fit: contain !important;
+                object-fit: fill !important;
             }
             .sketch-meta-bar {
                 padding: 1px 2px 0 2px !important;

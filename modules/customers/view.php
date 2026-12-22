@@ -9,6 +9,7 @@ require_login();
 
 $customerId = (int)($_GET['id'] ?? 0);
 $db = get_db();
+ensure_dispatch_variant_column($db);
 
 // Fetch Customer
 $stmt = $db->prepare("SELECT * FROM customers WHERE id = ?");
@@ -149,6 +150,24 @@ WHERE d.customer_id = ?
 ORDER BY d.dispatch_date DESC, d.id DESC");
 $dispStmt->execute([$customerId]);
 $dispatches = $dispStmt->fetchAll();
+
+// Fetch detailed product + variant lines per dispatch
+$custDispVariants = [];
+if (!empty($dispatches)) {
+    $cdIds = array_map(static function ($r) { return (int)$r['id']; }, $dispatches);
+    $cdPh = implode(',', array_fill(0, count($cdIds), '?'));
+    $cdStmt = $db->prepare("SELECT di.dispatch_id, p.name AS product_name,
+                                   COALESCE(di.variant_label, '') AS variant_label, SUM(di.quantity) AS qty
+                            FROM dispatch_items di
+                            JOIN products p ON di.product_id = p.id
+                            WHERE di.dispatch_id IN ($cdPh)
+                            GROUP BY di.dispatch_id, di.product_id, COALESCE(di.variant_label, '')
+                            ORDER BY MIN(di.id) ASC");
+    $cdStmt->execute($cdIds);
+    foreach ($cdStmt->fetchAll(PDO::FETCH_ASSOC) as $cdr) {
+        $custDispVariants[(int)$cdr['dispatch_id']][] = $cdr;
+    }
+}
 
 // Returns history
 $retStmt = $db->prepare("SELECT dr.*, d.dispatch_number,
@@ -416,7 +435,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 <td><?= format_date($dsp['dispatch_date']) ?></td>
                                                 <td>
                                                     <span class="fw-semibold">Lot #<?= clean($dsp['lot_numbers'] ?: 'N/A') ?></span>
-                                                    <div class="text-muted small"><?= clean($dsp['product_names'] ?: 'Garments') ?></div>
+                                                    <?php $cdVars = $custDispVariants[(int)$dsp['id']] ?? []; ?>
+                                                    <?php if (!empty($cdVars)): ?>
+                                                        <div class="d-flex flex-wrap gap-1 mt-1">
+                                                            <?php foreach ($cdVars as $cv): ?>
+                                                                <span class="badge bg-light text-dark border small">
+                                                                    <?= clean($cv['product_name']) ?><?= !empty($cv['variant_label']) ? ' — ' . clean($cv['variant_label']) : '' ?> (<?= (int)$cv['qty'] ?>)
+                                                                </span>
+                                                            <?php endforeach; ?>
+                                                        </div>
+                                                    <?php else: ?>
+                                                        <div class="text-muted small"><?= clean($dsp['product_names'] ?: 'Garments') ?></div>
+                                                    <?php endif; ?>
                                                 </td>
                                                 <td><span class="badge bg-light text-secondary border"><?= clean($dsp['warehouse_name']) ?></span></td>
                                                 <td class="text-center fw-bold"><?= number_format($dsp['total_pieces']) ?> pcs</td>

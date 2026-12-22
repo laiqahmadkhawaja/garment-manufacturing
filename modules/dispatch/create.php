@@ -10,6 +10,7 @@ require_login();
 $pageTitle = 'Create Customer Dispatch';
 $activeNav = 'dispatch';
 $db = get_db();
+ensure_dispatch_variant_column($db);
 
 $preselectedLotId = (int)($_GET['lot_id'] ?? 0);
 $error = '';
@@ -45,6 +46,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             $grandTotalPieces = 0;
             $grandTotalValue = 0.00;
             $affectedLots = [];
+            $virtualStockAvail = [];
 
             // 1. Verify stock availability with lock for each item (supports grouped Lot+Size+Variant OR single stock_id)
             foreach ($rawItems as $row) {
@@ -78,19 +80,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     $groupRows = $gStmt->fetchAll(PDO::FETCH_ASSOC);
 
                     $totalGroupAvail = 0;
-                    foreach ($groupRows as $gr) $totalGroupAvail += (int)$gr['current_stock'];
+                    foreach ($groupRows as &$grRef) {
+                        $fgId = (int)$grRef['id'];
+                        if (!isset($virtualStockAvail[$fgId])) {
+                            $virtualStockAvail[$fgId] = (int)$grRef['current_stock'];
+                        }
+                        $grRef['_virt_avail'] = $virtualStockAvail[$fgId];
+                        $totalGroupAvail += $grRef['_virt_avail'];
+                    }
+                    unset($grRef);
+
                     if (empty($groupRows) || $totalGroupAvail < $qty) {
                         $pN = $groupRows[0]['product_name'] ?? 'Item';
                         $lN = $groupRows[0]['lot_number'] ?? $lotIdPost;
                         throw new Exception("Insufficient stock for {$pN} (LOT #{$lN})! Available: {$totalGroupAvail} pcs, requested: {$qty} pcs.");
                     }
 
-                    // Distribute qty across color rows proportionally
+                    // Distribute qty across color rows proportionally from remaining virtual stock
                     $remainingToAlloc = $qty;
-                    $rowCount = count($groupRows);
-                    foreach ($groupRows as $idxG => $gr) {
+                    $activeGroupRows = array_values(array_filter($groupRows, static function ($r) {
+                        return (int)$r['_virt_avail'] > 0;
+                    }));
+                    $rowCount = count($activeGroupRows);
+                    foreach ($activeGroupRows as $idxG => $gr) {
                         if ($remainingToAlloc <= 0) break;
-                        $availG = (int)$gr['current_stock'];
+                        $availG = (int)$gr['_virt_avail'];
                         if ($idxG === $rowCount - 1) {
                             $take = min($availG, $remainingToAlloc);
                         } else {
@@ -98,6 +112,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                             $take = max(1, min($availG, $prop, $remainingToAlloc));
                         }
                         if ($take > 0) {
+                            $virtualStockAvail[(int)$gr['id']] -= $take;
                             $allocRows[] = ['item' => $gr, 'take' => $take];
                             $remainingToAlloc -= $take;
                         }
@@ -106,10 +121,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     if ($remainingToAlloc > 0) {
                         foreach ($allocRows as &$ar) {
                             if ($remainingToAlloc <= 0) break;
-                            $extraRoom = (int)$ar['item']['current_stock'] - $ar['take'];
+                            $fgId = (int)$ar['item']['id'];
+                            $extraRoom = $virtualStockAvail[$fgId] ?? 0;
                             if ($extraRoom > 0) {
                                 $add = min($extraRoom, $remainingToAlloc);
                                 $ar['take'] += $add;
+                                $virtualStockAvail[$fgId] -= $add;
                                 $remainingToAlloc -= $add;
                             }
                         }
@@ -126,9 +143,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     if (!$item) {
                         throw new Exception("Finished stock item #$stockId not found.");
                     }
-                    if ((int)$item['current_stock'] < $qty) {
-                        throw new Exception("Insufficient stock for {$item['product_name']} (LOT #{$item['lot_number']})! Available: {$item['current_stock']} pcs, requested: $qty pcs.");
+                    if (!isset($virtualStockAvail[$stockId])) {
+                        $virtualStockAvail[$stockId] = (int)$item['current_stock'];
                     }
+                    if ($virtualStockAvail[$stockId] < $qty) {
+                        throw new Exception("Insufficient stock for {$item['product_name']} (LOT #{$item['lot_number']})! Available: {$virtualStockAvail[$stockId]} pcs, requested: $qty pcs.");
+                    }
+                    $virtualStockAvail[$stockId] -= $qty;
                     $allocRows[] = ['item' => $item, 'take' => $qty];
                 }
 
@@ -219,8 +240,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
             // 3. Insert Dispatch Items, deduct stock and record inventory transaction
             $itemStmt = $db->prepare("INSERT INTO dispatch_items 
-                (dispatch_id, lot_id, product_id, design_id, color_id, size_id, quantity, unit_rate, total_amount) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                (dispatch_id, lot_id, product_id, design_id, color_id, size_id, variant_label, quantity, unit_rate, total_amount) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             $upStock = $db->prepare("UPDATE finished_goods_stock 
                                     SET current_stock = current_stock - ?, dispatched_stock = dispatched_stock + ? 
                                     WHERE id = ?");
@@ -230,6 +251,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
             foreach ($validatedItems as $v) {
                 $it = $v['item'];
+                $vLblDb = $v['variant_label'] !== '' ? $v['variant_label'] : null;
                 $itemStmt->execute([
                     $dispatchId,
                     $it['lot_id'],
@@ -237,6 +259,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     $it['design_id'],
                     $it['color_id'],
                     $it['size_id'],
+                    $vLblDb,
                     $v['qty'],
                     $v['unit_rate'],
                     $v['total_amount']
@@ -244,6 +267,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
                 $upStock->execute([$v['qty'], $v['qty'], $v['stock_id']]);
 
+                $vTag = $vLblDb ? " [{$vLblDb}]" : '';
                 $tx->execute([
                     $dispatchDate,
                     $it['product_id'],
@@ -255,7 +279,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     $v['qty'],
                     $v['unit_rate'],
                     $dispatchId,
-                    "Dispatched {$v['qty']} pcs to Customer via Challan #$challanNo (LOT #{$it['lot_number']})",
+                    "Dispatched {$v['qty']} pcs{$vTag} to Customer via Challan #$challanNo (LOT #{$it['lot_number']})",
                     $_SESSION['user_id'] ?? null
                 ]);
             }
@@ -400,12 +424,32 @@ foreach ($rawStocks as $rs) {
     $groupedPickMap[$gk]['current_stock'] += (int)$rs['current_stock'];
 }
 
+$dispatchedByKeyVariant = [];
+try {
+    $dispVarRows = $db->query("SELECT di.lot_id, di.size_id, d.warehouse_id, COALESCE(di.variant_label, '') AS variant_label, SUM(di.quantity) AS qty
+                               FROM dispatch_items di
+                               JOIN dispatches d ON di.dispatch_id = d.id
+                               GROUP BY di.lot_id, di.size_id, d.warehouse_id, COALESCE(di.variant_label, '')")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($dispVarRows as $dvr) {
+        $b = classify_variant_bucket($dvr['variant_label']);
+        if ($b === '') continue;
+        $dk = (int)$dvr['lot_id'] . '|' . (int)$dvr['size_id'] . '|' . (int)$dvr['warehouse_id'];
+        if (!isset($dispatchedByKeyVariant[$dk])) {
+            $dispatchedByKeyVariant[$dk] = ['sleeved' => 0, 'sleeveless' => 0];
+        }
+        $dispatchedByKeyVariant[$dk][$b] += (int)$dvr['qty'];
+    }
+} catch (Throwable $e) {}
+
 $availableStocks = [];
 foreach ($groupedPickMap as $gk => $g) {
     $avail = $g['current_stock'];
-    if ($g['has_anatomy'] && $g['lot_total'] > 0 && $g['with_sleeves'] > 0 && $g['sleeveless'] > 0) {
-        $slvQty = (int)round(($g['with_sleeves'] / $g['lot_total']) * $avail);
-        $sandoQty = max(0, $avail - $slvQty);
+    $dSlv = $dispatchedByKeyVariant[$gk]['sleeved'] ?? 0;
+    $dSando = $dispatchedByKeyVariant[$gk]['sleeveless'] ?? 0;
+    if ($g['has_anatomy'] && ($g['with_sleeves'] > 0 || $g['sleeveless'] > 0)) {
+        $split = split_remaining_anatomy_stock($avail, $g['with_sleeves'], $g['sleeveless'], $g['lot_total'], $dSlv, $dSando);
+        $slvQty = $split['with_sleeves'];
+        $sandoQty = $split['sleeveless'];
         if ($slvQty > 0) {
             $row1 = $g;
             $row1['pick_key'] = $gk . '|sleeved';
@@ -423,9 +467,7 @@ foreach ($groupedPickMap as $gk => $g) {
     } else {
         $row = $g;
         $row['pick_key'] = $gk . '|all';
-        $row['variant_label'] = ($g['has_anatomy'] && $g['sleeveless'] > 0 && $g['with_sleeves'] <= 0)
-            ? 'Sleeveless (Sendo)'
-            : (($g['has_anatomy'] && $g['with_sleeves'] > 0 && $g['sleeveless'] <= 0) ? 'With Sleeves (Bazo)' : '');
+        $row['variant_label'] = '';
         $availableStocks[] = $row;
     }
 }

@@ -1955,4 +1955,72 @@ function sync_garment_element_catalog_items(PDO $db, array $items): void {
     }
 }
 
+/**
+ * Ensure `variant_label` exists on `dispatch_items` and `dispatch_return_items`
+ * so With Sleeves (Bazo/Gersi) vs Sleeveless (Sendo) lines stay separate even after DB imports.
+ */
+function ensure_dispatch_variant_column(PDO $db): void {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    foreach (['dispatch_items', 'dispatch_return_items'] as $tbl) {
+        try {
+            if (!$db->query("SHOW COLUMNS FROM `$tbl` LIKE 'variant_label'")->fetch()) {
+                $db->exec("ALTER TABLE `$tbl` ADD COLUMN `variant_label` VARCHAR(60) NULL DEFAULT NULL AFTER `size_id`");
+            }
+        } catch (Throwable $e) {
+            // Non-fatal if table does not exist yet
+        }
+    }
+}
+
+/**
+ * Normalize a variant label string into 'sleeveless', 'sleeved', or ''.
+ */
+function classify_variant_bucket(?string $variantLabel): string {
+    $v = strtolower(trim((string)$variantLabel));
+    if ($v === '') return '';
+    if (strpos($v, 'sleeveless') !== false || strpos($v, 'sendo') !== false) {
+        return 'sleeveless';
+    }
+    if (strpos($v, 'with sleeves') !== false || strpos($v, 'bazo') !== false || strpos($v, 'sleeved') !== false || strpos($v, 'gersi') !== false) {
+        return 'sleeved';
+    }
+    return '';
+}
+
+/**
+ * Compute remaining With Sleeves vs Sleeveless ready stock pieces from planned anatomy breakdown,
+ * subtracting already-dispatched variant quantities when tracked.
+ *
+ * @return array{with_sleeves:int, sleeveless:int}
+ */
+function split_remaining_anatomy_stock(int $avail, int $withSleeves, int $sleeveless, int $lotTotal, int $dispatchedSlv = 0, int $dispatchedSando = 0): array {
+    if ($avail <= 0) {
+        return ['with_sleeves' => 0, 'sleeveless' => 0];
+    }
+    $remSlv = max(0, $withSleeves - max(0, $dispatchedSlv));
+    $remSando = max(0, $sleeveless - max(0, $dispatchedSando));
+
+    if ($remSlv > 0 && $remSando > 0) {
+        $denom = $remSlv + $remSando;
+        $slv = (int)round(($remSlv / $denom) * $avail);
+        $sando = max(0, $avail - $slv);
+        return ['with_sleeves' => $slv, 'sleeveless' => $sando];
+    }
+    if ($remSlv > 0 && $remSando <= 0) {
+        return ['with_sleeves' => $avail, 'sleeveless' => 0];
+    }
+    if ($remSando > 0 && $remSlv <= 0) {
+        return ['with_sleeves' => 0, 'sleeveless' => $avail];
+    }
+    $plannedTotal = $withSleeves + $sleeveless;
+    if ($plannedTotal > 0) {
+        $slv = (int)round(($withSleeves / $plannedTotal) * $avail);
+        $sando = max(0, $avail - $slv);
+        return ['with_sleeves' => $slv, 'sleeveless' => $sando];
+    }
+    return ['with_sleeves' => 0, 'sleeveless' => 0];
+}
+
 

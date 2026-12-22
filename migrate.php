@@ -260,6 +260,8 @@ $dispColumns = [
 foreach ($dispColumns as $col => [$def, $after]) {
     add_column_safe($db, 'dispatches', $col, $def, $after);
 }
+add_column_safe($db, 'dispatch_items', 'variant_label', 'VARCHAR(60) NULL DEFAULT NULL', 'size_id');
+add_column_safe($db, 'dispatch_return_items', 'variant_label', 'VARCHAR(60) NULL DEFAULT NULL', 'size_id');
 
 try {
     $db->exec("CREATE TABLE IF NOT EXISTS garment_types (

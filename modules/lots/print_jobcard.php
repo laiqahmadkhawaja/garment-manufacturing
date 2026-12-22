@@ -354,16 +354,26 @@ foreach ($wRows as $wr) {
             letter-spacing: 0.5px;
         }
 
-        /* Prototype Sweater / Garment Diagram Card (Locked compact height + Fit to box) */
+        /* Prototype Sweater / Garment Diagram Card (Matches adjacent table height) */
+        .sweater-card-anchor {
+            position: relative;
+            flex: 1 1 auto;
+            width: 100%;
+            min-height: 95px;
+        }
         .sweater-card {
+            position: absolute;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            left: 0;
             border: 1px solid #000;
             padding: 2px;
             text-align: center;
             background: #fafafa;
             border-radius: 2px;
+            width: 100%;
             height: 100%;
-            max-height: 140px;
-            min-height: 95px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
@@ -372,8 +382,7 @@ foreach ($wRows as $wr) {
         .sketch-img-wrap {
             position: relative;
             flex: 1 1 0;
-            min-height: 75px;
-            max-height: 112px;
+            min-height: 0;
             width: 100%;
             background: #fff;
             border-radius: 2px;
@@ -383,13 +392,15 @@ foreach ($wRows as $wr) {
         .sketch-svg {
             position: absolute;
             top: 0;
+            right: 0;
+            bottom: 0;
             left: 0;
             width: 100%;
             height: 100%;
             display: block;
         }
         .sketch-img {
-            object-fit: contain;
+            object-fit: fill;
         }
         .sketch-meta {
             border-top: 1px dashed #777;
@@ -638,37 +649,39 @@ foreach ($wRows as $wr) {
                             </tr>
                         </table>
                     </div>
-                    <div class="col-5">
-                        <div class="sweater-card">
-                            <div class="sketch-img-wrap">
-                                <?php if ($sketchImagePath): ?>
-                                    <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Diagram" class="sketch-img">
-                                <?php else: ?>
-                                    <svg class="sketch-svg" viewBox="10 27 140 92" preserveAspectRatio="xMidYMid meet" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                        <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
-                                        <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
-                                        <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
-                                        <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
-                                        <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
-                                        <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
-                                        <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
-                                        <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
-                                        <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
-                                        <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                                        <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
-                                            <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                                            <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
-                                        <?php else: ?>
-                                            <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                                            <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
-                                        <?php endif; ?>
-                                    </svg>
-                                <?php endif; ?>
-                            </div>
-                            <div class="sketch-meta">
-                                <div><span>DESIGN:</span> <strong dir="ltr"><?= clean($lot['design_number'] ?: '901') ?></strong></div>
-                                <div><span>CODE:</span> <span dir="ltr"><?= clean($lot['product_code'] ?: '—') ?></span></div>
-                                <div><span>YARN:</span> <span><?= clean($lot['yarn_type'] ?? 'Wool') ?></span></div>
+                    <div class="col-5 d-flex flex-column">
+                        <div class="sweater-card-anchor">
+                            <div class="sweater-card">
+                                <div class="sketch-img-wrap">
+                                    <?php if ($sketchImagePath): ?>
+                                        <img src="<?= BASE_URL . clean($sketchImagePath) ?>" alt="Garment Diagram" class="sketch-img">
+                                    <?php else: ?>
+                                        <svg class="sketch-svg" viewBox="10 27 140 92" preserveAspectRatio="xMidYMid meet" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                            <path d="M45 32 L115 32 L120 115 L40 115 Z" stroke="#000" stroke-width="2" fill="#ffffff"/>
+                                            <rect x="40" y="107" width="80" height="8" stroke="#000" stroke-width="1.5" fill="#f1f5f9"/>
+                                            <line x1="50" y1="107" x2="50" y2="115" stroke="#000"/>
+                                            <line x1="60" y1="107" x2="60" y2="115" stroke="#000"/>
+                                            <line x1="70" y1="107" x2="70" y2="115" stroke="#000"/>
+                                            <line x1="80" y1="107" x2="80" y2="115" stroke="#000"/>
+                                            <line x1="90" y1="107" x2="90" y2="115" stroke="#000"/>
+                                            <line x1="100" y1="107" x2="100" y2="115" stroke="#000"/>
+                                            <line x1="110" y1="107" x2="110" y2="115" stroke="#000"/>
+                                            <path d="M65 32 L80 56 L95 32 Z" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                            <?php if (empty($lot['has_anatomy_variants']) || !empty($sleevedQty)): ?>
+                                                <path d="M45 32 L15 75 L28 80 L50 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                                <path d="M115 32 L145 75 L132 80 L110 50" stroke="#000" stroke-width="1.5" fill="#ffffff"/>
+                                            <?php else: ?>
+                                                <line x1="20" y1="36" x2="45" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                                                <line x1="140" y1="36" x2="115" y2="65" stroke="#dc2626" stroke-width="2" stroke-dasharray="3,3"/>
+                                            <?php endif; ?>
+                                        </svg>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="sketch-meta">
+                                    <div><span>DESIGN:</span> <strong dir="ltr"><?= clean($lot['design_number'] ?: '901') ?></strong></div>
+                                    <div><span>CODE:</span> <span dir="ltr"><?= clean($lot['product_code'] ?: '—') ?></span></div>
+                                    <div><span>YARN:</span> <span><?= clean($lot['yarn_type'] ?? 'Wool') ?></span></div>
+                                </div>
                             </div>
                         </div>
                     </div>
