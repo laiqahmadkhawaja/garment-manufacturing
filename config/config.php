@@ -644,7 +644,8 @@ function calculate_lot_element_requirements(array $productElements, int $totalPi
         $name = trim($pe['element_name'] ?? $pe['name'] ?? '');
         $qtyPerUnit = (float)($pe['quantity'] ?? 1.0);
         $isSleeve = (bool)preg_match('/(sleeve|بازو|bazo|bazu|aasteen|آستین)/iu', $name);
-        $isModay = (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
+        $isUpperEl = (bool)preg_match('/(upper|اپر)/iu', $name);
+        $isModay = !$isUpperEl && (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
         $isNeck = (bool)preg_match('/(neck|gala|collar|گلا|گلہ|\bv\b)/iu', $name);
         $isCombinedNeckModay = ($isModay && $isNeck);
 

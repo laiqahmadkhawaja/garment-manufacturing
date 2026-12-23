@@ -1299,7 +1299,8 @@ document.addEventListener('DOMContentLoaded', function() {
             const elId = parseInt(el.id || '0', 10);
             const isIncluded = !excludedElementIdsSet.has(elId);
             const isSleeve = /(sleeve|بازو|bazo|bazu|aasteen|آستین)/i.test(el.name);
-            const isModay = /(moday|armhole|موڈھ|موڈے)/i.test(el.name);
+            const isUpperEl = /(upper|اپر)/i.test(el.name);
+            const isModay = !isUpperEl && /(moday|armhole|موڈھ|موڈے)/i.test(el.name);
             const isNeck = /(neck|gala|collar|گلا|گلہ|\bv\b)/i.test(el.name);
             const isCombinedNeckModay = isModay && isNeck;
             let target = total;

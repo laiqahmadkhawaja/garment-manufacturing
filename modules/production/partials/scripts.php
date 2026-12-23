@@ -135,12 +135,14 @@ document.addEventListener('DOMContentLoaded', function() {
         const sh1Inp = tr.querySelector('.k-sh1-qty');
         const sh2Inp = tr.querySelector('.k-sh2-qty');
         const fillBtn = tr.querySelector('.k-fill-pend');
+        const fillBtn2 = tr.querySelector('.k-fill-sh2-pend');
         sh1Inp.dataset.pending = pend;
 
         const locked = (!allowExtra && target > 0 && pend <= 0);
         sh1Inp.disabled = locked;
         sh2Inp.disabled = locked;
         if (fillBtn) fillBtn.disabled = locked;
+        if (fillBtn2) fillBtn2.disabled = locked;
         if (locked) {
             sh1Inp.value = 0;
             sh2Inp.value = 0;
@@ -182,11 +184,15 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const totalAmt = sh1Amt + sh2Amt + rateDiffAmt;
         const cell = tr.querySelector('.k-labour-cell');
+        const remAfter = Math.max(0, pend - (sh1Qty + sh2Qty));
 
         if (overLimit) {
-            cell.innerHTML = `<span class="badge bg-danger">Exceeds pending (${pend})!</span>`;
+            const overBy = (sh1Qty + sh2Qty) - pend;
+            cell.innerHTML = `<span class="badge bg-danger">Exceeds pending (${pend}) by ${overBy}!</span>`;
         } else if (sh1Qty === 0 && sh2Qty === 0) {
-            cell.innerHTML = `<span class="text-muted small">—</span>`;
+            cell.innerHTML = pend > 0
+                ? `<span class="text-muted small">${pend} pending</span>`
+                : `<span class="text-muted small">—</span>`;
         } else {
             let lines = [];
             if (sh1Qty > 0) {
@@ -202,6 +208,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 lines.push(`<div class="text-success fw-bold" style="font-size:0.7rem;">Double Shift (${dRate.toFixed(2)}/m)</div>`);
             }
             lines.push(`<div class="fw-bold text-success border-top mt-1 pt-1">Total: Rs. ${totalAmt.toFixed(2)}</div>`);
+            if (target > 0) {
+                lines.push(remAfter === 0
+                    ? `<div class="badge bg-success-subtle text-success border mt-1" style="font-size:0.68rem;">0 pending (Complete)</div>`
+                    : `<div class="badge bg-warning-subtle text-warning-emphasis border mt-1" style="font-size:0.68rem;">${remAfter} pcs pending</div>`);
+            }
             cell.innerHTML = lines.join('');
         }
 
@@ -315,7 +326,7 @@ document.addEventListener('DOMContentLoaded', function() {
                                             <th style="min-width: 155px;" class="bg-warning bg-opacity-10">☀️ Sh1 Operator</th>
                                             <th style="min-width: 115px; width: 115px;" class="bg-warning bg-opacity-10">☀️ Sh1 Qty</th>
                                             <th style="min-width: 155px;" class="bg-primary bg-opacity-10">🌙 Sh2 Operator</th>
-                                            <th style="min-width: 100px; width: 100px;" class="bg-primary bg-opacity-10">🌙 Sh2 Qty</th>
+                                            <th style="min-width: 115px; width: 115px;" class="bg-primary bg-opacity-10">🌙 Sh2 Qty</th>
                                             <th class="text-end" style="min-width: 145px;">Rate &amp; Labour</th>
                                         </tr>
                                     </thead>
@@ -355,7 +366,12 @@ document.addEventListener('DOMContentLoaded', function() {
                                                     </div>
                                                 </td>
                                                 <td class="bg-primary bg-opacity-10"><select class="form-select form-select-sm k-sh2-worker">${buildOperatorOptions(el.sh2_worker_id, '-- Optional --')}</select></td>
-                                                <td class="bg-primary bg-opacity-10"><input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh2-qty" min="0" value="0" onfocus="this.select()"></td>
+                                                <td class="bg-primary bg-opacity-10">
+                                                    <div class="input-group input-group-sm">
+                                                        <input type="number" class="form-control form-control-sm text-center fw-bold text-primary k-sh2-qty" min="0" value="0" onfocus="this.select()">
+                                                        <button type="button" class="btn btn-outline-secondary px-1 k-fill-sh2-pend" title="Fill remaining (${pend} - Sh1)"><i class="bi bi-arrow-down-short"></i></button>
+                                                    </div>
+                                                </td>
                                                 <td class="text-end k-labour-cell"><span class="text-muted small">—</span></td>
                                             </tr>`;
                                         }).join('')}
@@ -393,8 +409,21 @@ document.addEventListener('DOMContentLoaded', function() {
                     tr.querySelector('.k-fill-pend')?.addEventListener('click', () => {
                         if (cardLotId > 0) lastTouchedKnitLotId = cardLotId;
                         const qtyInp = tr.querySelector('.k-sh1-qty');
+                        const sh2Val = Math.max(0, parseInt(tr.querySelector('.k-sh2-qty')?.value, 10) || 0);
+                        const pendTotal = Math.max(0, parseInt(qtyInp.dataset.pending || '0', 10) || 0);
                         if (!qtyInp.disabled) {
-                            qtyInp.value = qtyInp.dataset.pending || 0;
+                            qtyInp.value = Math.max(0, pendTotal - sh2Val);
+                            calcRowPreview(tr);
+                        }
+                    });
+                    tr.querySelector('.k-fill-sh2-pend')?.addEventListener('click', () => {
+                        if (cardLotId > 0) lastTouchedKnitLotId = cardLotId;
+                        const sh1Inp = tr.querySelector('.k-sh1-qty');
+                        const sh2Inp = tr.querySelector('.k-sh2-qty');
+                        const sh1Val = Math.max(0, parseInt(sh1Inp?.value, 10) || 0);
+                        const pendTotal = Math.max(0, parseInt(sh1Inp.dataset.pending || '0', 10) || 0);
+                        if (sh2Inp && !sh2Inp.disabled) {
+                            sh2Inp.value = Math.max(0, pendTotal - sh1Val);
                             calcRowPreview(tr);
                         }
                     });

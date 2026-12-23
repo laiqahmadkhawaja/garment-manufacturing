@@ -605,7 +605,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const trimmed = (name || '').trim();
         if (!trimmed) return '';
         const isSleeve = /(sleeve|بازو|bazu|aasteen|آستین)/i.test(trimmed);
-        const isModay = /(moday|armhole|موڈھ|موڈے)/i.test(trimmed);
+        const isUpperEl = /(upper|اپر)/i.test(trimmed);
+        const isModay = !isUpperEl && /(moday|armhole|موڈھ|موڈے)/i.test(trimmed);
         const isNeck = /(neck|gala|collar|گلا|گلہ|\bv\b)/i.test(trimmed);
 
         if (isSleeve) {

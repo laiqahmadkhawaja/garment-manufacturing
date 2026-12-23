@@ -249,7 +249,8 @@ if (!empty($productElements)) {
         $rawQty = (float)($pe['quantity'] ?? 1);
         $ppg = isset($pe['pallas_per_garment']) ? (float)$pe['pallas_per_garment'] : 0.0;
         $isPocket = (stripos($name, 'pocket') !== false || strpos($name, 'پاکٹ') !== false);
-        $isModay = (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
+        $isUpperEl = (bool)preg_match('/(upper|اپر)/iu', $name);
+        $isModay = !$isUpperEl && (bool)preg_match('/(moday|armhole|موڈھ|موڈے)/iu', $name);
         $isGala = (bool)preg_match('/(gala|neck|collar|گلا|گلہ|\bv\b)/iu', $name);
         $isCombinedNeckModay = ($isModay && $isGala);
 
