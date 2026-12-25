@@ -288,13 +288,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <th>Colors Breakdown</th>
                                         <th>Warehouse</th>
                                         <th class="text-end">Available Stock</th>
+                                        <th class="text-end">Est. Cost / Pc</th>
                                         <th class="text-end">Dispatched</th>
                                         <th class="text-end">Quick Action</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     <?php if (empty($lotStockGroups)): ?>
-                                        <tr><td colspan="8" class="text-center py-4 text-muted">No finished goods in stock. Once lots are packed, ready stock appears here automatically.</td></tr>
+                                        <tr><td colspan="9" class="text-center py-4 text-muted">No finished goods in stock. Once lots are packed, ready stock appears here automatically.</td></tr>
                                     <?php else: ?>
                                         <?php foreach ($lotStockGroups as $lg):
                                             $imgRel = !empty($lg['sketch_image']) ? $lg['sketch_image'] : ($lg['product_picture'] ?? '');
@@ -302,6 +303,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             $avail = $lg['current_stock'];
                                             $slvReady = 0;
                                             $sandoReady = 0;
+                                            $vCosts = calculate_lot_variant_unit_costs($db, (int)$lg['lot_id']);
                                             if ($lg['has_anatomy'] && ($lg['with_sleeves'] > 0 || $lg['sleeveless'] > 0)) {
                                                 $lid = (int)$lg['lot_id'];
                                                 $splitInv = split_remaining_anatomy_stock(
@@ -347,14 +349,18 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                     <?php if ($lg['has_anatomy'] && ($slvReady > 0 || $sandoReady > 0)): ?>
                                                         <div class="d-flex flex-wrap gap-1 mt-1">
                                                             <?php if ($slvReady > 0): ?>
-                                                                <span class="badge bg-primary-subtle text-primary border border-primary-subtle">
-                                                                    With Sleeves (Bazo): <strong><?= number_format($slvReady) ?> pcs</strong>
-                                                                </span>
+                                                                <a href="<?= BASE_URL ?>modules/dispatch/create.php?lot_id=<?= $lg['lot_id'] ?>&variant=sleeved"
+                                                                   class="badge bg-primary-subtle text-primary border border-primary-subtle text-decoration-none"
+                                                                   title="Click to dispatch With Sleeves (Bazo)">
+                                                                    <i class="bi bi-truck me-1"></i>With Sleeves (Bazo): <strong><?= number_format($slvReady) ?> pcs</strong>
+                                                                </a>
                                                             <?php endif; ?>
                                                             <?php if ($sandoReady > 0): ?>
-                                                                <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">
-                                                                    Sleeveless (Sendo): <strong><?= number_format($sandoReady) ?> pcs</strong>
-                                                                </span>
+                                                                <a href="<?= BASE_URL ?>modules/dispatch/create.php?lot_id=<?= $lg['lot_id'] ?>&variant=sleeveless"
+                                                                   class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle text-decoration-none"
+                                                                   title="Click to dispatch Sleeveless (Sendo)">
+                                                                    <i class="bi bi-truck me-1"></i>Sleeveless (Sendo): <strong><?= number_format($sandoReady) ?> pcs</strong>
+                                                                </a>
                                                             <?php endif; ?>
                                                         </div>
                                                     <?php else: ?>
@@ -373,6 +379,14 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                 </td>
                                                 <td class="small text-muted"><?= clean(implode(', ', array_keys($lg['warehouses'])) ?: 'Main') ?></td>
                                                 <td class="text-end fw-bold fs-6 text-success"><?= number_format($avail) ?> pcs</td>
+                                                <td class="text-end">
+                                                    <?php if (!empty($vCosts['has_anatomy'])): ?>
+                                                        <div class="small fw-bold text-primary">Bazo: <?= format_currency($vCosts['bazo_cost_per_pc']) ?></div>
+                                                        <div class="small fw-bold text-warning-emphasis">Sendo: <?= format_currency($vCosts['sando_cost_per_pc']) ?></div>
+                                                    <?php else: ?>
+                                                        <span class="fw-bold text-dark"><?= format_currency($vCosts['avg_cost_per_pc']) ?></span>
+                                                    <?php endif; ?>
+                                                </td>
                                                 <td class="text-end text-muted fw-semibold"><?= number_format($lg['dispatched_stock']) ?> pcs</td>
                                                 <td class="text-end">
                                                     <div class="btn-group">

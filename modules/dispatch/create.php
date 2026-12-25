@@ -13,6 +13,10 @@ $db = get_db();
 ensure_dispatch_variant_column($db);
 
 $preselectedLotId = (int)($_GET['lot_id'] ?? 0);
+$preselectedVariant = strtolower(trim((string)($_GET['variant'] ?? '')));
+if (!in_array($preselectedVariant, ['sleeved', 'sleeveless', 'all'], true)) {
+    $preselectedVariant = '';
+}
 $error = '';
 
 // Handle Multi-Lot Dispatch Submission
@@ -840,14 +844,112 @@ document.addEventListener('DOMContentLoaded', function() {
                 pickerMaxStockHint.innerHTML = `<span class="badge bg-success-subtle text-success border px-2 py-1"><i class="bi bi-box-seam me-1"></i> Available Stock: <strong>${max} pieces</strong> (Warehouse: ${opt.dataset.warehouse})</span>`;
                 if (inpAddQty) {
                     inpAddQty.max = max;
-                    if (!inpAddQty.value || parseInt(inpAddQty.value) <= 0) {
-                        inpAddQty.value = max > 0 ? max : 1;
-                    }
+                    inpAddQty.value = max > 0 ? max : 1;
                 }
             } else {
                 pickerMaxStockHint.textContent = '';
+                if (inpAddQty) {
+                    inpAddQty.value = '';
+                }
             }
         });
+    }
+
+    function appendStockOptionRow(opt, qty, rate) {
+        const stockId = opt.value;
+        const maxStock = parseInt(opt.dataset.maxStock) || 0;
+        const existingRow = document.querySelector(`.dispatch-item-row[data-stock-id="${stockId}"]`);
+        if (existingRow) {
+            return existingRow;
+        }
+
+        if (emptyItemsRow) emptyItemsRow.classList.add('d-none');
+
+        const idx = rowIndexCounter++;
+        const lotNumber = opt.dataset.lotNumber || '';
+        const productName = opt.dataset.productName || '';
+        const variantLabel = opt.dataset.variantLabel || '';
+        const design = opt.dataset.design || 'Standard';
+        const sizeName = opt.dataset.sizeName || '';
+        const sizeCode = opt.dataset.sizeCode || '';
+        const safeRate = Number.isFinite(rate) ? rate : 0.00;
+        const lineTotal = Math.round(qty * safeRate * 100) / 100;
+
+        const tr = document.createElement('tr');
+        tr.className = 'dispatch-item-row';
+        tr.dataset.stockId = stockId;
+        tr.dataset.rowIndex = idx;
+
+        tr.innerHTML = `
+            <td class="text-center fw-bold text-muted row-number"></td>
+            <td>
+                <span class="badge bg-primary-subtle text-primary border border-primary-subtle fw-bold fs-6">
+                    LOT #${lotNumber}
+                </span>
+                <input type="hidden" name="items[${idx}][lot_id]" value="${opt.dataset.lotId}">
+                <input type="hidden" name="items[${idx}][size_id]" value="${opt.dataset.sizeId}">
+                <input type="hidden" name="items[${idx}][warehouse_id]" value="${opt.dataset.warehouseId}">
+                <input type="hidden" name="items[${idx}][variant_label]" value="${variantLabel}">
+            </td>
+            <td>
+                <div class="fw-bold text-dark">${productName}${variantLabel ? ` <span class="badge bg-info-subtle text-info-emphasis border">${variantLabel}</span>` : ''}</div>
+                <div class="small text-muted" style="font-size: 11px;">Design: ${design}</div>
+            </td>
+            <td>
+                <span class="fw-semibold text-secondary">${sizeName}</span>
+                <span class="badge bg-light text-muted border ms-1">${sizeCode}</span>
+            </td>
+            <td class="text-center text-muted fw-bold">
+                ${maxStock}
+            </td>
+            <td class="text-center">
+                <input type="number" name="items[${idx}][qty]" class="form-control form-control-sm text-center fw-bold text-success item-qty-input" min="1" max="${maxStock}" value="${qty}" required>
+            </td>
+            <td class="text-end">
+                <div class="input-group input-group-sm">
+                    <span class="input-group-text px-1 small">Rs</span>
+                    <input type="number" name="items[${idx}][unit_rate]" class="form-control form-control-sm text-end fw-bold item-rate-input" step="1" min="0" value="${safeRate.toFixed(2)}">
+                </div>
+            </td>
+            <td class="text-end fw-bold text-primary item-line-total">
+                ${formatRs(lineTotal)}
+            </td>
+            <td class="text-center">
+                <button type="button" class="btn btn-sm btn-outline-danger p-1 btn-remove-row" title="Remove item">
+                    <i class="bi bi-trash"></i>
+                </button>
+            </td>
+        `;
+
+        dispatchItemsTbody.appendChild(tr);
+
+        const rowQtyInp = tr.querySelector('.item-qty-input');
+        const rowRateInp = tr.querySelector('.item-rate-input');
+        const btnRemove = tr.querySelector('.btn-remove-row');
+
+        rowQtyInp.addEventListener('input', function() {
+            const q = parseInt(this.value) || 0;
+            if (q > maxStock) {
+                this.value = maxStock;
+            }
+            updateRowLineTotal(tr);
+            calcFinancials(false);
+        });
+
+        rowRateInp.addEventListener('input', function() {
+            updateRowLineTotal(tr);
+            calcFinancials(false);
+        });
+
+        btnRemove.addEventListener('click', function() {
+            tr.remove();
+            renumberRows();
+            calcFinancials(false);
+        });
+
+        renumberRows();
+        calcFinancials(false);
+        return tr;
     }
 
     // Add item to table
@@ -887,93 +989,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 return;
             }
 
-            // Hide empty row
-            if (emptyItemsRow) emptyItemsRow.classList.add('d-none');
-
-            const idx = rowIndexCounter++;
-            const lotNumber = opt.dataset.lotNumber || '';
-            const productName = opt.dataset.productName || '';
-            const variantLabel = opt.dataset.variantLabel || '';
-            const design = opt.dataset.design || 'Standard';
-            const sizeName = opt.dataset.sizeName || '';
-            const sizeCode = opt.dataset.sizeCode || '';
-            const lineTotal = Math.round(qty * rate * 100) / 100;
-
-            const tr = document.createElement('tr');
-            tr.className = 'dispatch-item-row';
-            tr.dataset.stockId = stockId;
-            tr.dataset.rowIndex = idx;
-
-            tr.innerHTML = `
-                <td class="text-center fw-bold text-muted row-number"></td>
-                <td>
-                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle fw-bold fs-6">
-                        LOT #${lotNumber}
-                    </span>
-                    <input type="hidden" name="items[${idx}][lot_id]" value="${opt.dataset.lotId}">
-                    <input type="hidden" name="items[${idx}][size_id]" value="${opt.dataset.sizeId}">
-                    <input type="hidden" name="items[${idx}][warehouse_id]" value="${opt.dataset.warehouseId}">
-                    <input type="hidden" name="items[${idx}][variant_label]" value="${variantLabel}">
-                </td>
-                <td>
-                    <div class="fw-bold text-dark">${productName}${variantLabel ? ` <span class="badge bg-info-subtle text-info-emphasis border">${variantLabel}</span>` : ''}</div>
-                    <div class="small text-muted" style="font-size: 11px;">Design: ${design}</div>
-                </td>
-                <td>
-                    <span class="fw-semibold text-secondary">${sizeName}</span>
-                    <span class="badge bg-light text-muted border ms-1">${sizeCode}</span>
-                </td>
-                <td class="text-center text-muted fw-bold">
-                    ${maxStock}
-                </td>
-                <td class="text-center">
-                    <input type="number" name="items[${idx}][qty]" class="form-control form-control-sm text-center fw-bold text-success item-qty-input" min="1" max="${maxStock}" value="${qty}" required>
-                </td>
-                <td class="text-end">
-                    <div class="input-group input-group-sm">
-                        <span class="input-group-text px-1 small">Rs</span>
-                        <input type="number" name="items[${idx}][unit_rate]" class="form-control form-control-sm text-end fw-bold item-rate-input" step="1" min="0" value="${rate.toFixed(2)}">
-                    </div>
-                </td>
-                <td class="text-end fw-bold text-primary item-line-total">
-                    ${formatRs(lineTotal)}
-                </td>
-                <td class="text-center">
-                    <button type="button" class="btn btn-sm btn-outline-danger p-1 btn-remove-row" title="Remove item">
-                        <i class="bi bi-trash"></i>
-                    </button>
-                </td>
-            `;
-
-            dispatchItemsTbody.appendChild(tr);
-
-            // Re-bind row inputs
-            const rowQtyInp = tr.querySelector('.item-qty-input');
-            const rowRateInp = tr.querySelector('.item-rate-input');
-            const btnRemove = tr.querySelector('.btn-remove-row');
-
-            rowQtyInp.addEventListener('input', function() {
-                const q = parseInt(this.value) || 0;
-                if (q > maxStock) {
-                    this.value = maxStock;
-                }
-                updateRowLineTotal(tr);
-                calcFinancials(false);
-            });
-
-            rowRateInp.addEventListener('input', function() {
-                updateRowLineTotal(tr);
-                calcFinancials(false);
-            });
-
-            btnRemove.addEventListener('click', function() {
-                tr.remove();
-                renumberRows();
-                calcFinancials(false);
-            });
-
-            renumberRows();
-            calcFinancials(false);
+            appendStockOptionRow(opt, qty, rate);
 
             // Reset picker inputs
             inpAddQty.value = '';
@@ -1158,6 +1174,30 @@ document.addEventListener('DOMContentLoaded', function() {
 
     renumberRows();
     calcFinancials(false);
+
+    const preselectedLotId = <?= (int)$preselectedLotId ?>;
+    const preselectedVariant = <?= json_encode($preselectedVariant) ?>;
+
+    if (preselectedLotId > 0 && selStockPicker) {
+        const matchingOpts = Array.from(selStockPicker.options).filter(opt => {
+            if (!opt.value || parseInt(opt.dataset.lotId || '0', 10) !== preselectedLotId) {
+                return false;
+            }
+            if (!preselectedVariant) {
+                return true;
+            }
+            const parts = (opt.dataset.pickKey || '').split('|');
+            const bucket = parts[parts.length - 1] || '';
+            return bucket === preselectedVariant;
+        });
+
+        matchingOpts.forEach(opt => {
+            const maxStock = parseInt(opt.dataset.maxStock || '0', 10);
+            if (maxStock > 0) {
+                appendStockOptionRow(opt, maxStock, 0.00);
+            }
+        });
+    }
 });
 </script>
 

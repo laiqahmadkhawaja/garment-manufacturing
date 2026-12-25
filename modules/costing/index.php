@@ -67,12 +67,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                 <tr><td colspan="10" class="text-center py-4 text-muted">No production lots found.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($costings as $c): 
-                                    $netMat = max(0, (float)$c['mat_issued_cost'] - (float)$c['mat_returned_cost']);
-                                    $prodLabour = (float)$c['prod_labour_cost'];
-                                    $packLabour = (float)$c['pack_labour_cost'];
-                                    $totCost = $netMat + $prodLabour + $packLabour;
+                                    $vc = calculate_lot_variant_unit_costs($db, (int)$c['id']);
+                                    $netMat = (float)$vc['effective_material_cost'];
+                                    $prodLabour = (float)$vc['prod_labour_cost'];
+                                    $packLabour = (float)$vc['pack_labour_cost'];
+                                    $totCost = (float)$vc['total_cost'];
                                     $pcs = (int)$c['total_pieces'];
-                                    $unitCost = $pcs > 0 ? ($totCost / $pcs) : 0;
+                                    $unitCost = (float)$vc['avg_cost_per_pc'];
                                     $revenue = (float)$c['dispatch_revenue'];
                                 ?>
                                     <tr>
@@ -87,11 +88,22 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             <div class="text-muted small"><?= $c['design_number'] ? 'Design #' . clean($c['design_number']) : 'No Design' ?></div>
                                         </td>
                                         <td class="text-center fw-bold"><?= number_format($pcs) ?></td>
-                                        <td class="text-end fw-semibold text-dark"><?= format_currency($netMat) ?></td>
+                                        <td class="text-end fw-semibold text-dark">
+                                            <?= format_currency($netMat) ?>
+                                            <?php if ($vc['net_material_cost'] <= 0 && $netMat > 0): ?>
+                                                <div class="text-muted" style="font-size: 10px;">(BOM Est.)</div>
+                                            <?php endif; ?>
+                                        </td>
                                         <td class="text-end fw-semibold text-dark"><?= format_currency($prodLabour) ?></td>
                                         <td class="text-end fw-semibold text-dark"><?= format_currency($packLabour) ?></td>
                                         <td class="text-end fw-bold fs-6 text-primary"><?= format_currency($totCost) ?></td>
-                                        <td class="text-end fw-bold fs-6 text-dark bg-light"><?= format_currency($unitCost) ?></td>
+                                        <td class="text-end fw-bold fs-6 text-dark bg-light">
+                                            <?= format_currency($unitCost) ?>
+                                            <?php if (!empty($vc['has_anatomy'])): ?>
+                                                <div class="text-primary" style="font-size: 10px;">Bazo: <?= format_currency($vc['bazo_cost_per_pc']) ?></div>
+                                                <div class="text-warning-emphasis" style="font-size: 10px;">Sendo: <?= format_currency($vc['sando_cost_per_pc']) ?></div>
+                                            <?php endif; ?>
+                                        </td>
                                         <td class="text-end fw-bold text-success"><?= format_currency($revenue) ?></td>
                                         <td class="text-end">
                                             <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $c['id'] ?>#tab-costing" class="btn btn-sm btn-outline-secondary py-1 px-2">

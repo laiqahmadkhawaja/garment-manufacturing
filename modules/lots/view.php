@@ -38,22 +38,11 @@ $peStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDE
 $peStmt->execute([$lot['product_id']]);
 $productElements = $peStmt->fetchAll();
 
-// Product BOM Recipe
-$bomStmt = $db->prepare("SELECT * FROM bom_headers WHERE product_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1");
-$bomStmt->execute([$lot['product_id']]);
-$productBom = $bomStmt->fetch();
-
-$bomItems = [];
-if ($productBom) {
-    $biStmt = $db->prepare("SELECT bi.*, m.name AS material_name, m.code AS material_code, m.current_stock, u.code AS unit_code, m.cost_price AS cost_per_unit, m.cost_price
-                           FROM bom_items bi
-                           JOIN materials m ON bi.material_id = m.id
-                           JOIN units u ON m.unit_id = u.id
-                           WHERE bi.bom_id = ?
-                           ORDER BY bi.id ASC");
-    $biStmt->execute([$productBom['id']]);
-    $bomItems = $biStmt->fetchAll();
-}
+// Product BOM Recipe (variant-aware)
+$bomReq = calculate_lot_bom_requirements($db, $lotId);
+$productBom = $bomReq['recipe'];
+$bomItems = $bomReq['bom_summary'];
+$bomExpandedItems = $bomReq['items'];
 
 $pageTitle = "Lot #" . $lot['lot_number'] . " Details";
 $activeNav = 'lots';
@@ -379,12 +368,11 @@ $fgStmt->execute([$lotId]);
 $fgStocks = $fgStmt->fetchAll();
 
 // 7. Costing & Total Labour
-$totalProductionLabour = 0;
-foreach ($workflowSteps as $ws) {
-    $totalProductionLabour += (float)$ws['labour_total'];
-}
-$grandTotalCost = $netMaterialCost + $totalProductionLabour + $totalPackingLabour;
-$costPerPiece = $lot['total_pieces'] > 0 ? ($grandTotalCost / $lot['total_pieces']) : 0;
+$variantCosts = calculate_lot_variant_unit_costs($db, $lotId);
+$totalProductionLabour = $variantCosts['prod_labour_cost'];
+$totalPackingLabour = $variantCosts['pack_labour_cost'];
+$grandTotalCost = $variantCosts['total_cost'];
+$costPerPiece = $variantCosts['avg_cost_per_pc'];
 
 // 8. History & Auto-Reconciliation Adjustments
 $histStmt = $db->prepare("SELECT lsh.*, u.full_name AS changer_name 
@@ -1300,21 +1288,22 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        <?php 
-                                        foreach ($bomItems as $bi): 
-                                            $baseRequired = $bi['quantity_per_piece'] * $lot['total_pieces'];
-                                            $wastageMult = 1 + (($productBom['wastage_percent'] ?? 0) / 100);
-                                            $batchRequired = round($baseRequired * $wastageMult, 2);
-                                            $estCost = $batchRequired * (float)$bi['cost_per_unit'];
+                                        <?php
+                                        // Build issued qty lookup per material_id
+                                        $issuedByMat = [];
+                                        foreach ($materialIssues as $mi) {
+                                            $mIdK = (int)$mi['material_id'];
+                                            $issuedByMat[$mIdK] = ($issuedByMat[$mIdK] ?? 0.0) + (float)$mi['quantity'];
+                                        }
+                                        $displayRows = !empty($bomExpandedItems) ? $bomExpandedItems : $bomItems;
+                                        $firstSummary = $bomItems[0] ?? null;
+                                        foreach ($displayRows as $bi):
+                                            $batchRequired = round((float)($bi['batch_required'] ?? 0), 2);
+                                            $unitCost = (float)($bi['cost_price'] ?? ($bi['cost_per_unit'] ?? 0));
+                                            $estCost = round($batchRequired * $unitCost, 2);
                                             $estTotalRecipeCost += $estCost;
 
-                                            // Calculate actual issued so far for this material
-                                            $issuedQty = 0;
-                                            foreach ($materialIssues as $mi) {
-                                                if ($mi['material_id'] == $bi['material_id']) {
-                                                    $issuedQty += (float)$mi['quantity'];
-                                                }
-                                            }
+                                            $issuedQty = round((float)($issuedByMat[(int)$bi['material_id']] ?? 0), 2);
                                             $pendingQty = round(max(0, $batchRequired - $issuedQty), 2);
                                             $currentStock = (float)($bi['current_stock'] ?? 0);
                                             $itemShortage = round(max(0, $pendingQty - $currentStock), 2);
@@ -1325,7 +1314,13 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                     <span class="badge bg-light text-secondary border ms-1"><?= clean($bi['material_code']) ?></span>
                                                 </td>
                                                 <td class="text-center fw-semibold text-muted">
-                                                    <?= (float)$bi['quantity_per_piece'] ?> <?= clean($bi['unit_code']) ?>
+                                                    <?php if ($firstSummary && ($firstSummary['q_bazo'] != $firstSummary['q_sando']) && !empty($bomReq['sando_pcs'])): ?>
+                                                        <span class="badge bg-primary-subtle text-primary border">Bazo: <?= (float)$firstSummary['q_bazo'] ?></span>
+                                                        <span class="badge bg-warning-subtle text-warning-emphasis border">Sendo: <?= (float)$firstSummary['q_sando'] ?></span>
+                                                        <?= clean($bi['unit_code']) ?>
+                                                    <?php else: ?>
+                                                        <?= (float)($firstSummary['q_default'] ?? ($bi['quantity_per_piece'] ?? 0)) ?> <?= clean($bi['unit_code']) ?>
+                                                    <?php endif; ?>
                                                 </td>
                                                 <td class="text-center fw-bold text-primary">
                                                     <?= number_format($batchRequired, 2) ?> <?= clean($bi['unit_code']) ?>
@@ -1558,6 +1553,29 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <div class="text-muted small text-uppercase fw-bold mb-2">Unit Cost Calculation</div>
                             <div class="display-5 fw-bold text-dark mb-2"><?= format_currency($costPerPiece) ?></div>
                             <p class="text-muted small mb-0">Total Cost (<?= format_currency($grandTotalCost) ?>) ÷ <?= number_format($lot['total_pieces']) ?> Accepted Pieces</p>
+                            <?php if (!empty($variantCosts['has_anatomy'])): ?>
+                                <hr class="my-3">
+                                <div class="row g-2 text-start">
+                                    <div class="col-6">
+                                        <div class="p-2 rounded border bg-primary-subtle border-primary-subtle">
+                                            <div class="small fw-bold text-primary">With Sleeves (Bazo) · <?= (int)$variantCosts['slv_pcs'] ?> pcs</div>
+                                            <div class="fs-5 fw-bold text-dark"><?= format_currency($variantCosts['bazo_cost_per_pc']) ?> / pc</div>
+                                            <div class="text-muted" style="font-size: 11px;">
+                                                Mat: <?= format_currency($variantCosts['bazo_mat_per_pc']) ?> + Lab: <?= format_currency($variantCosts['bazo_labour_per_pc']) ?>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="col-6">
+                                        <div class="p-2 rounded border bg-warning-subtle border-warning-subtle">
+                                            <div class="small fw-bold text-warning-emphasis">Sleeveless (Sendo) · <?= (int)$variantCosts['sando_pcs'] ?> pcs</div>
+                                            <div class="fs-5 fw-bold text-dark"><?= format_currency($variantCosts['sando_cost_per_pc']) ?> / pc</div>
+                                            <div class="text-muted" style="font-size: 11px;">
+                                                Mat: <?= format_currency($variantCosts['sando_mat_per_pc']) ?> + Lab: <?= format_currency($variantCosts['sando_labour_per_pc']) ?>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            <?php endif; ?>
                         </div>
                     </div>
                 </div>

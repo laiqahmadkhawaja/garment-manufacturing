@@ -461,87 +461,327 @@ function record_account_transaction(
  * Automatically deducts available warehouse stock, creates material issue records,
  * and detects stock shortages with exact deficiency numbers.
  */
-function auto_issue_lot_materials(int $lotId): array {
-    $db = get_db();
-    
-    // 1. Fetch Lot info
+function ensure_bom_variant_columns(PDO $db): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    try {
+        $chk = $db->query("SHOW COLUMNS FROM bom_items LIKE 'qty_with_sleeves'")->fetch();
+        if (!$chk) {
+            $db->exec("ALTER TABLE bom_items
+                ADD COLUMN qty_with_sleeves DECIMAL(12,4) NULL DEFAULT NULL AFTER quantity_per_piece,
+                ADD COLUMN qty_sleeveless DECIMAL(12,4) NULL DEFAULT NULL AFTER qty_with_sleeves,
+                ADD COLUMN match_lot_colors TINYINT(1) NOT NULL DEFAULT 0 AFTER qty_sleeveless");
+        }
+    } catch (Exception $e) {
+        // Ignore if table not ready
+    }
+}
+
+/**
+ * Calculate BOM material requirements for a lot, supporting Bazo (With Sleeves) vs Sendo (Sleeveless)
+ * weights and automatic lot color yarn matching.
+ */
+function calculate_lot_bom_requirements(PDO $db, int $lotId): array {
+    ensure_bom_variant_columns($db);
+
     $lStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
     $lStmt->execute([$lotId]);
     $lot = $lStmt->fetch();
     if (!$lot) {
+        return ['lot' => null, 'recipe' => null, 'items' => [], 'bom_summary' => [], 'bazo_mat_cost_per_pc' => 0.0, 'sendo_mat_cost_per_pc' => 0.0, 'est_total_mat_cost' => 0.0, 'slv_pcs' => 0, 'sando_pcs' => 0];
+    }
+
+    $totalPieces = (int)$lot['total_pieces'];
+    $ab = (!empty($lot['has_anatomy_variants']) && !empty($lot['anatomy_breakdown']))
+        ? json_decode($lot['anatomy_breakdown'], true)
+        : null;
+    $hasAnatomy = !empty($lot['has_anatomy_variants']) && is_array($ab) && (((int)($ab['with_sleeves'] ?? 0) > 0) || ((int)($ab['sleeveless'] ?? 0) > 0));
+    $slvPcs = $hasAnatomy ? (int)($ab['with_sleeves'] ?? 0) : $totalPieces;
+    $sandoPcs = $hasAnatomy ? (int)($ab['sleeveless'] ?? 0) : 0;
+
+    $bStmt = $db->prepare("SELECT * FROM bom_headers WHERE product_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1");
+    $bStmt->execute([$lot['product_id']]);
+    $recipe = $bStmt->fetch();
+    if (!$recipe || $totalPieces <= 0) {
+        return ['lot' => $lot, 'recipe' => $recipe ?: null, 'items' => [], 'bom_summary' => [], 'bazo_mat_cost_per_pc' => 0.0, 'sendo_mat_cost_per_pc' => 0.0, 'est_total_mat_cost' => 0.0, 'slv_pcs' => $slvPcs, 'sando_pcs' => $sandoPcs];
+    }
+
+    $biStmt = $db->prepare("SELECT bi.*, m.name AS material_name, m.code AS material_code, m.category, m.color_id, m.cost_price, m.current_stock, u.code AS unit_code
+                            FROM bom_items bi
+                            JOIN materials m ON bi.material_id = m.id
+                            JOIN units u ON m.unit_id = u.id
+                            WHERE bi.bom_id = ?
+                            ORDER BY bi.id ASC");
+    $biStmt->execute([$recipe['id']]);
+    $bomRows = $biStmt->fetchAll();
+
+    // Lot color breakdown
+    $lvStmt = $db->prepare("SELECT lv.color_id, c.color_code, c.name AS color_name, SUM(lv.quantity) AS qty
+                            FROM lot_variants lv
+                            JOIN colors c ON lv.color_id = c.id
+                            WHERE lv.lot_id = ?
+                            GROUP BY lv.color_id, c.color_code, c.name
+                            ORDER BY lv.color_id ASC");
+    $lvStmt->execute([$lotId]);
+    $lotColors = $lvStmt->fetchAll();
+
+    // Map color_id => material row (active)
+    $colorMatRows = $db->query("SELECT m.*, u.code AS unit_code FROM materials m JOIN units u ON m.unit_id = u.id WHERE m.is_active = 1 AND m.color_id IS NOT NULL ORDER BY m.id ASC")->fetchAll();
+    $matByColorAndCat = [];
+    $matByColor = [];
+    foreach ($colorMatRows as $cm) {
+        $cid = (int)$cm['color_id'];
+        $cat = strtolower(trim((string)$cm['category']));
+        if (!isset($matByColorAndCat[$cid][$cat])) $matByColorAndCat[$cid][$cat] = $cm;
+        if (!isset($matByColor[$cid])) $matByColor[$cid] = $cm;
+    }
+
+    $wastageMult = 1 + ((float)($recipe['wastage_percent'] ?? 0) / 100);
+    $expandedItems = [];
+    $bomSummary = [];
+    $bazoMatCostPerPc = 0.0;
+    $sendoMatCostPerPc = 0.0;
+    $estTotalMatCost = 0.0;
+
+    foreach ($bomRows as $bi) {
+        $qDefault = (float)$bi['quantity_per_piece'];
+        $qBazo = ($bi['qty_with_sleeves'] !== null && (float)$bi['qty_with_sleeves'] > 0) ? (float)$bi['qty_with_sleeves'] : $qDefault;
+        $qSando = ($bi['qty_sleeveless'] !== null && (float)$bi['qty_sleeveless'] > 0) ? (float)$bi['qty_sleeveless'] : $qDefault;
+        $matchColors = !empty($bi['match_lot_colors']);
+        $catKey = strtolower(trim((string)$bi['category']));
+
+        $batchRequired = round((($slvPcs * $qBazo) + ($sandoPcs * $qSando)) * $wastageMult, 3);
+        $baseUnitCost = (float)$bi['cost_price'];
+        $lineEstCost = 0.0;
+
+        if ($matchColors && !empty($lotColors)) {
+            $allocatedSum = 0.0;
+            $lastIdx = count($lotColors) - 1;
+            foreach ($lotColors as $idx => $lc) {
+                $cid = (int)$lc['color_id'];
+                $cPcs = (int)$lc['qty'];
+                if ($cPcs <= 0) continue;
+
+                $cQty = ($idx === $lastIdx)
+                    ? round(max(0, $batchRequired - $allocatedSum), 3)
+                    : round($batchRequired * ($cPcs / $totalPieces), 3);
+                $allocatedSum += $cQty;
+
+                $cMat = $matByColorAndCat[$cid][$catKey] ?? ($matByColor[$cid] ?? null);
+                $targetMatId = $cMat ? (int)$cMat['id'] : (int)$bi['material_id'];
+                $targetMatName = $cMat ? $cMat['name'] : ($bi['material_name'] . ' (' . ($lc['color_code'] ?: $lc['color_name']) . ')');
+                $targetMatCode = $cMat ? $cMat['code'] : $bi['material_code'];
+                $targetUnitCode = $cMat ? $cMat['unit_code'] : $bi['unit_code'];
+                $targetUnitCost = $cMat ? (float)$cMat['cost_price'] : $baseUnitCost;
+                $targetStock = $cMat ? (float)$cMat['current_stock'] : (float)$bi['current_stock'];
+
+                if (!isset($expandedItems[$targetMatId])) {
+                    $expandedItems[$targetMatId] = [
+                        'material_id' => $targetMatId,
+                        'material_name' => $targetMatName,
+                        'material_code' => $targetMatCode,
+                        'unit_code' => $targetUnitCode,
+                        'color_id' => $cMat ? (int)$cMat['color_id'] : null,
+                        'cost_price' => $targetUnitCost,
+                        'current_stock' => $targetStock,
+                        'batch_required' => 0.0
+                    ];
+                }
+                $expandedItems[$targetMatId]['batch_required'] = round($expandedItems[$targetMatId]['batch_required'] + $cQty, 3);
+                $lineEstCost += round($cQty * $targetUnitCost, 2);
+            }
+            $effUnitCost = $batchRequired > 0 ? ($lineEstCost / $batchRequired) : $baseUnitCost;
+        } else {
+            $targetMatId = (int)$bi['material_id'];
+            if (!isset($expandedItems[$targetMatId])) {
+                $expandedItems[$targetMatId] = [
+                    'material_id' => $targetMatId,
+                    'material_name' => $bi['material_name'],
+                    'material_code' => $bi['material_code'],
+                    'unit_code' => $bi['unit_code'],
+                    'color_id' => !empty($bi['color_id']) ? (int)$bi['color_id'] : null,
+                    'cost_price' => $baseUnitCost,
+                    'current_stock' => (float)$bi['current_stock'],
+                    'batch_required' => 0.0
+                ];
+            }
+            $expandedItems[$targetMatId]['batch_required'] = round($expandedItems[$targetMatId]['batch_required'] + $batchRequired, 3);
+            $lineEstCost = round($batchRequired * $baseUnitCost, 2);
+            $effUnitCost = $baseUnitCost;
+        }
+
+        $bazoMatCostPerPc += $qBazo * $wastageMult * $effUnitCost;
+        $sendoMatCostPerPc += $qSando * $wastageMult * $effUnitCost;
+        $estTotalMatCost += $lineEstCost;
+
+        $bomSummary[] = [
+            'material_id' => (int)$bi['material_id'],
+            'material_name' => $bi['material_name'],
+            'material_code' => $bi['material_code'],
+            'unit_code' => $bi['unit_code'],
+            'q_default' => $qDefault,
+            'q_bazo' => $qBazo,
+            'q_sando' => $qSando,
+            'match_lot_colors' => $matchColors,
+            'batch_required' => $batchRequired,
+            'est_cost' => $lineEstCost,
+            'current_stock' => (float)$bi['current_stock']
+        ];
+    }
+
+    return [
+        'lot' => $lot,
+        'recipe' => $recipe,
+        'items' => array_values($expandedItems),
+        'bom_summary' => $bomSummary,
+        'bazo_mat_cost_per_pc' => round($bazoMatCostPerPc, 2),
+        'sendo_mat_cost_per_pc' => round($sendoMatCostPerPc, 2),
+        'est_total_mat_cost' => round($estTotalMatCost, 2),
+        'slv_pcs' => $slvPcs,
+        'sando_pcs' => $sandoPcs
+    ];
+}
+
+/**
+ * Calculate accurate per-piece estimated costs for a lot, split by With Sleeves (Bazo) vs Sleeveless (Sendo).
+ */
+function calculate_lot_variant_unit_costs(PDO $db, int $lotId): array {
+    $bomReq = calculate_lot_bom_requirements($db, $lotId);
+    $lot = $bomReq['lot'];
+    if (!$lot) {
+        return ['total_pieces' => 0, 'net_material_cost' => 0, 'prod_labour_cost' => 0, 'pack_labour_cost' => 0, 'total_cost' => 0, 'avg_cost_per_pc' => 0, 'has_anatomy' => false, 'slv_pcs' => 0, 'sando_pcs' => 0, 'bazo_mat_per_pc' => 0, 'sando_mat_per_pc' => 0, 'bazo_labour_per_pc' => 0, 'sando_labour_per_pc' => 0, 'bazo_cost_per_pc' => 0, 'sando_cost_per_pc' => 0];
+    }
+
+    $totalPieces = max(0, (int)$lot['total_pieces']);
+    $slvPcs = (int)$bomReq['slv_pcs'];
+    $sandoPcs = (int)$bomReq['sando_pcs'];
+    $hasAnatomy = ($slvPcs > 0 && $sandoPcs > 0);
+
+    $issuedCost = (float)$db->query("SELECT COALESCE(SUM(total_cost), 0) FROM material_issues WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $returnedCost = (float)$db->query("SELECT COALESCE(SUM(total_cost), 0) FROM material_returns WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $netMatCost = max(0.0, $issuedCost - $returnedCost);
+
+    // If no materials issued yet, use BOM estimate for estimated costing
+    $effectiveMatCost = $netMatCost > 0 ? $netMatCost : (float)$bomReq['est_total_mat_cost'];
+
+    $prodLabour = (float)$db->query("SELECT COALESCE(SUM(labour_amount), 0) FROM production_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $packLabour = (float)$db->query("SELECT COALESCE(SUM(labour_amount), 0) FROM packing_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
+    $totalLabour = $prodLabour + $packLabour;
+
+    $totalCost = $effectiveMatCost + $totalLabour;
+    $avgCostPerPc = $totalPieces > 0 ? round($totalCost / $totalPieces, 2) : 0.0;
+
+    // Per-variant material cost
+    $estTotalMat = (float)$bomReq['est_total_mat_cost'];
+    if ($estTotalMat > 0 && ($bomReq['bazo_mat_cost_per_pc'] > 0 || $bomReq['sendo_mat_cost_per_pc'] > 0)) {
+        $scale = $effectiveMatCost / $estTotalMat;
+        $bazoMatPerPc = round($bomReq['bazo_mat_cost_per_pc'] * $scale, 2);
+        $sandoMatPerPc = round($bomReq['sendo_mat_cost_per_pc'] * $scale, 2);
+    } else {
+        $flatMat = $totalPieces > 0 ? round($effectiveMatCost / $totalPieces, 2) : 0.0;
+        $bazoMatPerPc = $flatMat;
+        $sandoMatPerPc = $flatMat;
+    }
+
+    // Per-variant labour cost (Moday / Sleeves-specific operations go to Bazo only)
+    $bazoOnlyLabour = (float)$db->query("SELECT COALESCE(SUM(pe.labour_amount), 0)
+        FROM production_entries pe
+        JOIN operations o ON pe.operation_id = o.id
+        WHERE pe.lot_id = " . (int)$lotId . " AND (LOWER(o.name) LIKE '%moday%' OR LOWER(o.name) LIKE '%sleeve%' OR LOWER(o.name) LIKE '%bazo%')")->fetchColumn();
+    $sharedLabour = max(0.0, $totalLabour - $bazoOnlyLabour);
+
+    $sharedLabourPerPc = $totalPieces > 0 ? ($sharedLabour / $totalPieces) : 0.0;
+    $bazoLabourPerPc = round($sharedLabourPerPc + ($slvPcs > 0 ? ($bazoOnlyLabour / $slvPcs) : 0.0), 2);
+    $sandoLabourPerPc = round($sharedLabourPerPc, 2);
+
+    return [
+        'total_pieces' => $totalPieces,
+        'net_material_cost' => round($netMatCost, 2),
+        'effective_material_cost' => round($effectiveMatCost, 2),
+        'prod_labour_cost' => round($prodLabour, 2),
+        'pack_labour_cost' => round($packLabour, 2),
+        'total_cost' => round($totalCost, 2),
+        'avg_cost_per_pc' => $avgCostPerPc,
+        'has_anatomy' => $hasAnatomy,
+        'slv_pcs' => $slvPcs,
+        'sando_pcs' => $sandoPcs,
+        'bazo_mat_per_pc' => $bazoMatPerPc,
+        'sando_mat_per_pc' => $sandoMatPerPc,
+        'bazo_labour_per_pc' => $bazoLabourPerPc,
+        'sando_labour_per_pc' => $sandoLabourPerPc,
+        'bazo_cost_per_pc' => round($bazoMatPerPc + $bazoLabourPerPc, 2),
+        'sando_cost_per_pc' => round($sandoMatPerPc + $sandoLabourPerPc, 2),
+    ];
+}
+
+/**
+ * Auto-issue raw materials to a production lot based on product BOM / Recipe
+ * Automatically deducts available warehouse stock, creates material issue records,
+ * and detects stock shortages with exact deficiency numbers.
+ */
+function auto_issue_lot_materials(int $lotId): array {
+    $db = get_db();
+    $req = calculate_lot_bom_requirements($db, $lotId);
+    $lot = $req['lot'];
+    if (!$lot) {
         return ['success' => false, 'message' => 'Lot not found', 'issued_items' => [], 'shortages' => [], 'all_fulfilled' => false];
     }
-    
+
     $totalPieces = (int)$lot['total_pieces'];
     if ($totalPieces <= 0) {
         return ['success' => false, 'message' => 'Lot has 0 pieces', 'issued_items' => [], 'shortages' => [], 'all_fulfilled' => false];
     }
-    
-    // 2. Fetch active BOM / Recipe for this product
-    $bStmt = $db->prepare("SELECT * FROM bom_headers WHERE product_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1");
-    $bStmt->execute([$lot['product_id']]);
-    $recipe = $bStmt->fetch();
-    if (!$recipe) {
+
+    if (!$req['recipe']) {
         return ['success' => true, 'message' => 'No active recipe configured for product', 'issued_items' => [], 'shortages' => [], 'all_fulfilled' => true];
     }
-    
-    // 3. Fetch Recipe Items
-    $biStmt = $db->prepare("SELECT bi.*, m.name AS material_name, m.code AS material_code, m.cost_price, m.current_stock, u.code AS unit_code 
-                            FROM bom_items bi 
-                            JOIN materials m ON bi.material_id = m.id 
-                            JOIN units u ON m.unit_id = u.id 
-                            WHERE bi.bom_id = ?");
-    $biStmt->execute([$recipe['id']]);
-    $items = $biStmt->fetchAll();
+
+    $items = $req['items'];
     if (empty($items)) {
         return ['success' => true, 'message' => 'Recipe has no items', 'issued_items' => [], 'shortages' => [], 'all_fulfilled' => true];
     }
-    
-    $wastageMult = 1 + (($recipe['wastage_percent'] ?? 0) / 100);
+
     $issuedItems = [];
     $shortages = [];
     $totalIssueCost = 0.00;
     $itemsToIssue = [];
-    
-    // 4. Calculate required vs already issued vs available stock
+
     foreach ($items as $it) {
         $matId = (int)$it['material_id'];
-        $baseReq = $it['quantity_per_piece'] * $totalPieces;
-        $batchRequired = round($baseReq * $wastageMult, 2);
-        
-        // Check already issued
-        $issStmt = $db->prepare("SELECT COALESCE(SUM(mii.quantity), 0) 
-                                 FROM material_issue_items mii 
-                                 JOIN material_issues mi ON mii.issue_id = mi.id 
+        $batchRequired = round((float)$it['batch_required'], 2);
+
+        $issStmt = $db->prepare("SELECT COALESCE(SUM(mii.quantity), 0)
+                                 FROM material_issue_items mii
+                                 JOIN material_issues mi ON mii.issue_id = mi.id
                                  WHERE mi.lot_id = ? AND mii.material_id = ?");
         $issStmt->execute([$lotId, $matId]);
         $alreadyIssued = (float)$issStmt->fetchColumn();
-        
+
         $pendingToIssue = round(max(0, $batchRequired - $alreadyIssued), 2);
-        
-        // Fresh stock check from materials table
-        $stkStmt = $db->prepare("SELECT current_stock, cost_price, name FROM materials WHERE id = ?");
+
+        $stkStmt = $db->prepare("SELECT current_stock, cost_price, name, color_id FROM materials WHERE id = ?");
         $stkStmt->execute([$matId]);
         $currMat = $stkStmt->fetch();
         $currStock = (float)($currMat['current_stock'] ?? 0);
         $unitCost = (float)($currMat['cost_price'] ?? 0);
-        
+        $colorId = !empty($currMat['color_id']) ? (int)$currMat['color_id'] : null;
+
         if ($pendingToIssue > 0) {
             if ($currStock >= $pendingToIssue) {
-                // Full allocation available
                 $qtyToIssue = $pendingToIssue;
                 $itemsToIssue[] = [
                     'material_id' => $matId,
                     'material_name' => $it['material_name'],
                     'material_code' => $it['material_code'],
                     'unit_code' => $it['unit_code'],
+                    'color_id' => $colorId,
                     'quantity' => $qtyToIssue,
                     'unit_price' => $unitCost,
                     'total_cost' => round($qtyToIssue * $unitCost, 2)
                 ];
                 $totalIssueCost += round($qtyToIssue * $unitCost, 2);
             } else {
-                // Shortage exists
                 $shortageAmount = round($pendingToIssue - max(0, $currStock), 2);
                 $shortages[] = [
                     'material_id' => $matId,
@@ -554,8 +794,7 @@ function auto_issue_lot_materials(int $lotId): array {
                     'current_stock' => $currStock,
                     'shortage' => $shortageAmount
                 ];
-                
-                // If there is any partial stock (> 0), issue available
+
                 if ($currStock > 0) {
                     $qtyToIssue = $currStock;
                     $itemsToIssue[] = [
@@ -563,6 +802,7 @@ function auto_issue_lot_materials(int $lotId): array {
                         'material_name' => $it['material_name'],
                         'material_code' => $it['material_code'],
                         'unit_code' => $it['unit_code'],
+                        'color_id' => $colorId,
                         'quantity' => $qtyToIssue,
                         'unit_price' => $unitCost,
                         'total_cost' => round($qtyToIssue * $unitCost, 2)
@@ -572,38 +812,41 @@ function auto_issue_lot_materials(int $lotId): array {
             }
         }
     }
-    
-    // 5. If items need issuing, create material_issues batch
+
     if (!empty($itemsToIssue)) {
         $db->beginTransaction();
         try {
             $issueNum = generate_doc_number('ISS-', 'material_issues', 'issue_number');
             $issueDate = date('Y-m-d');
             $notes = "Auto-issued from Recipe for Lot #{$lot['lot_number']} ($totalPieces pcs)";
-            
+
             $iStmt = $db->prepare("INSERT INTO material_issues (issue_number, issue_date, lot_id, total_cost, notes, created_by) VALUES (?, ?, ?, ?, ?, ?)");
             $iStmt->execute([$issueNum, $issueDate, $lotId, $totalIssueCost, $notes, $_SESSION['user_id'] ?? null]);
             $issueId = (int)$db->lastInsertId();
-            
+
             $itemStmt = $db->prepare("INSERT INTO material_issue_items (issue_id, material_id, quantity, unit_price, total_cost) VALUES (?, ?, ?, ?, ?)");
             $upMat = $db->prepare("UPDATE materials SET current_stock = current_stock - ? WHERE id = ?");
+            $upCol = $db->prepare("UPDATE colors SET yarn_stock_kg = GREATEST(0, yarn_stock_kg - ?) WHERE id = ?");
             $whId = get_default_warehouse_id('raw');
             $txStmt = $db->prepare("INSERT INTO inventory_transactions 
-                (transaction_date, item_type, material_id, lot_id, warehouse_id, transaction_type, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by) 
-                VALUES (?, 'Material', ?, ?, ?, 'Material Issue', ?, ?, 'MATERIAL_ISSUE', ?, ?, ?)");
-            
+                (transaction_date, item_type, material_id, color_id, lot_id, warehouse_id, transaction_type, quantity_out, unit_cost, reference_type, reference_id, remarks, created_by) 
+                VALUES (?, 'Material', ?, ?, ?, ?, 'Material Issue', ?, ?, 'MATERIAL_ISSUE', ?, ?, ?)");
+
             foreach ($itemsToIssue as $iss) {
                 $itemStmt->execute([$issueId, $iss['material_id'], $iss['quantity'], $iss['unit_price'], $iss['total_cost']]);
                 $upMat->execute([$iss['quantity'], $iss['material_id']]);
-                $txStmt->execute([$issueDate, $iss['material_id'], $lotId, $whId, $iss['quantity'], $iss['unit_price'], $issueId, "Auto recipe allocation for Lot #{$lot['lot_number']}", $_SESSION['user_id'] ?? null]);
+                if (!empty($iss['color_id'])) {
+                    $upCol->execute([$iss['quantity'], $iss['color_id']]);
+                }
+                $txStmt->execute([$issueDate, $iss['material_id'], $iss['color_id'], $lotId, $whId, $iss['quantity'], $iss['unit_price'], $issueId, "Auto recipe allocation for Lot #{$lot['lot_number']}", $_SESSION['user_id'] ?? null]);
             }
-            
+
             log_audit('AUTO_ISSUE_MATERIAL', 'material_issues', $issueId, null, [
                 'lot_id' => $lotId,
                 'items_count' => count($itemsToIssue),
                 'total_cost' => $totalIssueCost
             ]);
-            
+
             $db->commit();
             $issuedItems = $itemsToIssue;
         } catch (Exception $e) {
@@ -611,7 +854,7 @@ function auto_issue_lot_materials(int $lotId): array {
             error_log("Failed to auto issue materials: " . $e->getMessage());
         }
     }
-    
+
     return [
         'success' => true,
         'issued_items' => $issuedItems,

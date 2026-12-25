@@ -100,6 +100,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $wastage = (float)($_POST['wastage_percent'] ?? 0.00);
         $materialIds = $_POST['material_id'] ?? [];
         $quantities = $_POST['quantity_per_piece'] ?? [];
+        $qtySleevesArr = $_POST['qty_with_sleeves'] ?? [];
+        $qtySandoArr = $_POST['qty_sleeveless'] ?? [];
+        $matchColorsArr = $_POST['match_lot_colors'] ?? [];
+
+        ensure_bom_variant_columns($db);
 
         if ($productId <= 0) {
             set_flash('danger', 'Please select a product for the recipe.');
@@ -123,14 +128,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $bomId = (int)$db->lastInsertId();
                 }
 
-                $insItem = $db->prepare("INSERT INTO bom_items (bom_id, material_id, quantity_per_piece) VALUES (?, ?, ?)");
+                $insItem = $db->prepare("INSERT INTO bom_items (bom_id, material_id, quantity_per_piece, qty_with_sleeves, qty_sleeveless, match_lot_colors) VALUES (?, ?, ?, ?, ?, ?)");
                 $savedItems = 0;
                 if (is_array($materialIds)) {
                     foreach ($materialIds as $idx => $mId) {
                         $mId = (int)$mId;
                         $q = (float)($quantities[$idx] ?? 0);
+                        $qBazo = isset($qtySleevesArr[$idx]) && $qtySleevesArr[$idx] !== '' ? (float)$qtySleevesArr[$idx] : null;
+                        $qSando = isset($qtySandoArr[$idx]) && $qtySandoArr[$idx] !== '' ? (float)$qtySandoArr[$idx] : null;
+                        $matchCol = !empty($matchColorsArr[$idx]) ? 1 : 0;
+                        if ($q <= 0 && ($qBazo > 0 || $qSando > 0)) {
+                            $q = $qBazo > 0 ? $qBazo : $qSando;
+                        }
                         if ($mId > 0 && $q > 0) {
-                            $insItem->execute([$bomId, $mId, $q]);
+                            $insItem->execute([$bomId, $mId, $q, $qBazo, $qSando, $matchCol]);
                             $savedItems++;
                         }
                     }
@@ -397,6 +408,7 @@ $materials = $db->query("SELECT m.*, u.code AS unit_of_measure, u.code AS unit_c
                          WHERE m.is_active = 1 
                          ORDER BY m.name ASC")->fetchAll();
 
+ensure_bom_variant_columns($db);
 // Product Recipes / BOMs
 $recipes = $db->query("SELECT b.*, p.name AS product_name, p.code AS product_code, p.product_type,
                        (SELECT COUNT(*) FROM bom_items WHERE bom_id = b.id) AS material_count
@@ -809,9 +821,12 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         <thead class="table-light small">
                                             <tr>
                                                 <th style="width: 45px;" class="text-center">#</th>
-                                                <th style="min-width: 250px;">Raw Material *</th>
-                                                <th style="width: 140px;" class="text-center">Unit of Measure</th>
-                                                <th style="width: 200px;" class="text-center">Qty / Piece *</th>
+                                                <th style="min-width: 220px;">Raw Material *</th>
+                                                <th style="width: 90px;" class="text-center">Unit</th>
+                                                <th style="width: 145px;" class="text-center">Default / Pc *</th>
+                                                <th style="width: 145px;" class="text-center">Bazo (Sleeves)</th>
+                                                <th style="width: 145px;" class="text-center">Sendo (Sleeveless)</th>
+                                                <th style="width: 145px;" class="text-center">Lot Color Match</th>
                                                 <th style="width: 60px;" class="text-center">Action</th>
                                             </tr>
                                         </thead>
@@ -876,7 +891,17 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                     <div class="d-flex flex-wrap gap-1 align-items-center">
                                                         <?php foreach ($items as $it): ?>
                                                             <span class="badge bg-light text-dark border" style="font-size: 0.75rem;">
-                                                                <?= clean($it['material_name']) ?>: <strong class="text-primary"><?= (float)$it['quantity_per_piece'] ?> <?= clean($it['unit_of_measure']) ?></strong>
+                                                                <?= clean($it['material_name']) ?>:
+                                                                <?php if (!empty($it['qty_with_sleeves']) || !empty($it['qty_sleeveless'])): ?>
+                                                                    <strong class="text-primary">Bazo: <?= (float)($it['qty_with_sleeves'] ?: $it['quantity_per_piece']) ?></strong> /
+                                                                    <strong class="text-warning-emphasis">Sendo: <?= (float)($it['qty_sleeveless'] ?: $it['quantity_per_piece']) ?></strong>
+                                                                    <?= clean($it['unit_of_measure']) ?>
+                                                                <?php else: ?>
+                                                                    <strong class="text-primary"><?= (float)$it['quantity_per_piece'] ?> <?= clean($it['unit_of_measure']) ?></strong>
+                                                                <?php endif; ?>
+                                                                <?php if (!empty($it['match_lot_colors'])): ?>
+                                                                    <span class="badge bg-info-subtle text-info-emphasis border ms-1">Color Match</span>
+                                                                <?php endif; ?>
                                                             </span>
                                                         <?php endforeach; ?>
                                                     </div>
@@ -1790,7 +1815,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const btnClearRecipe = document.getElementById('btnClearRecipeRows');
     const recipeProdSelect = document.getElementById('recipe_product_id');
 
-    function createRecipeRow(matId = '', qty = '', unit = '') {
+    function createRecipeRow(matId = '', qty = '', unit = '', qtyBazo = '', qtySando = '', matchColors = 0) {
         const tr = document.createElement('tr');
         tr.className = 'recipe-row';
 
@@ -1819,9 +1844,27 @@ document.addEventListener('DOMContentLoaded', function() {
             </td>
             <td>
                 <div class="input-group input-group-sm">
-                    <input type="number" name="quantity_per_piece[]" class="form-control text-center fw-bold inp-recipe-qty" value="${qty}" step="0.0001" min="0.0001" placeholder="e.g. 0.450 or 6" required>
+                    <input type="number" name="quantity_per_piece[]" class="form-control text-center fw-bold inp-recipe-qty" value="${qty}" step="0.0001" min="0.0001" placeholder="e.g. 0.600" required>
                     <span class="input-group-text small lbl-input-unit">${unit || 'Qty'}</span>
                 </div>
+            </td>
+            <td>
+                <div class="input-group input-group-sm">
+                    <input type="number" name="qty_with_sleeves[]" class="form-control text-center fw-semibold text-primary" value="${qtyBazo ?? ''}" step="0.0001" min="0" placeholder="e.g. 0.600">
+                    <span class="input-group-text small lbl-input-unit">${unit || 'Qty'}</span>
+                </div>
+            </td>
+            <td>
+                <div class="input-group input-group-sm">
+                    <input type="number" name="qty_sleeveless[]" class="form-control text-center fw-semibold text-warning-emphasis" value="${qtySando ?? ''}" step="0.0001" min="0" placeholder="e.g. 0.500">
+                    <span class="input-group-text small lbl-input-unit">${unit || 'Qty'}</span>
+                </div>
+            </td>
+            <td>
+                <select name="match_lot_colors[]" class="form-select form-select-sm">
+                    <option value="0" ${!Number(matchColors) ? 'selected' : ''}>Fixed Material</option>
+                    <option value="1" ${Number(matchColors) ? 'selected' : ''}>Match Lot Colors</option>
+                </select>
             </td>
             <td class="text-center">
                 <button type="button" class="btn btn-outline-danger btn-sm py-1 px-2 btn-remove-recipe" title="Remove material">
@@ -1912,7 +1955,14 @@ document.addEventListener('DOMContentLoaded', function() {
             rTbody.innerHTML = '';
             if (existing.items && existing.items.length > 0) {
                 existing.items.forEach(it => {
-                    createRecipeRow(it.material_id, it.quantity_per_piece, it.unit_of_measure);
+                    createRecipeRow(
+                        it.material_id,
+                        it.quantity_per_piece,
+                        it.unit_of_measure,
+                        it.qty_with_sleeves || '',
+                        it.qty_sleeveless || '',
+                        it.match_lot_colors || 0
+                    );
                 });
             } else {
                 createRecipeRow();
