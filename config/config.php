@@ -95,6 +95,16 @@ if (!defined('BASE_URL')) {
 define('APP_NAME', 'Garment ERP');
 define('APP_VERSION', '1.0.0');
 
+// =========================================================================
+// 3. HARDWARE-LOCKED SOFTWARE LICENSING (ECDSA-256 + ONE-TIME TOFU)
+// =========================================================================
+if (!defined('LICENSE_APP_NAME')) define('LICENSE_APP_NAME', 'SMARTFIT Garment ERP');
+if (!defined('LICENSE_PRODUCT_CODE')) define('LICENSE_PRODUCT_CODE', 'GARMENT-ERP-V1');
+if (!defined('LICENSE_SYSTEM_PREFIX')) define('LICENSE_SYSTEM_PREFIX', 'GAR');
+if (!defined('KEYGEN_MASTER_PIN')) define('KEYGEN_MASTER_PIN', '8899');
+require_once __DIR__ . '/../includes/license.php';
+LicenseEngine::enforce();
+
 /**
  * Safe redirect helper
  */

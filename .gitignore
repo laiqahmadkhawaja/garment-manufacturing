@@ -15,3 +15,8 @@ Thumbs.db
 .idea/
 scratch/
 graphify-out/
+
+# Licensing & Master Keygen (Developer Only — Never Ship to Client)
+keygen.php
+keygen/
+storage/license.key

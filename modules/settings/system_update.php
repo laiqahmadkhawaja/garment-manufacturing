@@ -69,13 +69,13 @@ function su_is_excluded(string $relPath): bool {
     $low = strtolower($relPath);
     $excludedPrefixes = [
         '.git/', '.planning/', '.vscode/', '.idea/', 'node_modules/',
-        'backups/', 'uploads/', 'vendor/', '__macosx/'
+        'backups/', 'uploads/', 'vendor/', '__macosx/', 'keygen/'
     ];
     foreach ($excludedPrefixes as $pref) {
         if (str_starts_with($low, $pref) || strpos($low, '/' . $pref) !== false) return true;
     }
     $base = strtolower(basename($relPath));
-    if (in_array($base, ['.ds_store', 'thumbs.db', 'error.log', 'garment.zip', '.gitattributes', '.meta.json'], true)) {
+    if (in_array($base, ['.ds_store', 'thumbs.db', 'error.log', 'garment.zip', '.gitattributes', '.meta.json', 'keygen.php', 'license.key'], true)) {
         return true;
     }
     return false;
