@@ -71,6 +71,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     }
 }
 
+// Handle Form Submissions: Update Material (including Unit, Color, Price, Stock)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'update_material') {
+    check_csrf();
+    $matId = (int)($_POST['material_id'] ?? 0);
+    $code = strtoupper(trim((string)($_POST['code'] ?? '')));
+    $name = trim((string)($_POST['name'] ?? ''));
+    $category = trim((string)($_POST['category'] ?? 'Yarn'));
+    $colorId = !empty($_POST['color_id']) ? (int)$_POST['color_id'] : null;
+    $unitId = (int)($_POST['unit_id'] ?? 1);
+    $minStock = max(0, (float)($_POST['min_stock'] ?? 10.00));
+    $currentStock = max(0, (float)($_POST['current_stock'] ?? 0.00));
+    $costPrice = max(0, (float)($_POST['cost_price'] ?? 0.00));
+    $supplierId = !empty($_POST['supplier_id']) ? (int)$_POST['supplier_id'] : null;
+    $location = trim((string)($_POST['storage_location'] ?? ''));
+
+    if ($matId <= 0 || $code === '' || $name === '') {
+        set_flash('danger', 'Material ID, code and name are required.');
+    } else {
+        $chkDup = $db->prepare("SELECT id FROM materials WHERE UPPER(TRIM(code)) = UPPER(?) AND id != ? LIMIT 1");
+        $chkDup->execute([$code, $matId]);
+        if ($chkDup->fetch()) {
+            set_flash('danger', "Material code '$code' already exists on another item.");
+        } else {
+            try {
+                $oldStmt = $db->prepare("SELECT * FROM materials WHERE id = ?");
+                $oldStmt->execute([$matId]);
+                $oldRow = $oldStmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$oldRow) {
+                    set_flash('danger', 'Material record not found.');
+                } else {
+                    $upStmt = $db->prepare("UPDATE materials
+                        SET code = ?, name = ?, category = ?, color_id = ?, unit_id = ?,
+                            min_stock = ?, current_stock = ?, cost_price = ?, supplier_id = ?, storage_location = ?
+                        WHERE id = ?");
+                    $upStmt->execute([
+                        $code, $name, $category, $colorId, $unitId,
+                        $minStock, $currentStock, $costPrice, $supplierId, $location, $matId
+                    ]);
+                    log_audit('UPDATE_MATERIAL', 'materials', $matId, $oldRow, [
+                        'code' => $code,
+                        'name' => $name,
+                        'category' => $category,
+                        'color_id' => $colorId,
+                        'unit_id' => $unitId,
+                        'current_stock' => $currentStock,
+                        'cost_price' => $costPrice,
+                    ]);
+                    redirect('modules/raw_materials/index.php', "Material '$name' updated successfully!");
+                }
+            } catch (Throwable $e) {
+                set_flash('danger', 'Error updating material: ' . $e->getMessage());
+            }
+        }
+    }
+}
+
 // Filters
 $categoryFilter = trim($_GET['category'] ?? '');
 $filterLow = ($_GET['filter'] ?? '') === 'low_stock';
@@ -276,6 +333,22 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                         </td>
                                         <td class="text-end">
                                             <div class="btn-group btn-group-sm">
+                                                <button type="button"
+                                                        class="btn btn-outline-secondary py-1 px-2 btn-edit-material"
+                                                        data-id="<?= $m['id'] ?>"
+                                                        data-code="<?= clean($m['code']) ?>"
+                                                        data-name="<?= clean($m['name']) ?>"
+                                                        data-category="<?= clean($m['category']) ?>"
+                                                        data-color-id="<?= (int)($m['color_id'] ?? 0) ?>"
+                                                        data-unit-id="<?= (int)$m['unit_id'] ?>"
+                                                        data-supplier-id="<?= (int)($m['supplier_id'] ?? 0) ?>"
+                                                        data-current-stock="<?= (float)$m['current_stock'] ?>"
+                                                        data-min-stock="<?= (float)$m['min_stock'] ?>"
+                                                        data-cost-price="<?= (float)$m['cost_price'] ?>"
+                                                        data-location="<?= clean($m['storage_location'] ?? '') ?>"
+                                                        title="Edit Material (Name, Unit, Color, Stock, Price)">
+                                                    <i class="bi bi-pencil"></i> Edit
+                                                </button>
                                                 <a href="<?= BASE_URL ?>modules/raw_materials/purchases.php?material_id=<?= $m['id'] ?><?= !empty($m['color_id']) ? '&color_id=' . $m['color_id'] : '' ?>" 
                                                    class="btn btn-outline-success py-1 px-2" title="Purchase Stock">
                                                     <i class="bi bi-cart-plus"></i> Buy
@@ -296,5 +369,119 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         </div>
 
     </div>
+
+<!-- Edit Raw Material Modal -->
+<div class="modal fade" id="editMaterialModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content">
+            <form method="POST" action="">
+                <input type="hidden" name="action" value="update_material">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="material_id" id="edit_mat_id">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold text-dark"><i class="bi bi-pencil-square text-primary me-2"></i>Edit Raw Material &amp; Unit</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="row g-3">
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Material Code *</label>
+                            <input type="text" name="code" id="edit_mat_code" class="form-control text-uppercase fw-bold" required>
+                        </div>
+                        <div class="col-12 col-md-5">
+                            <label class="form-label small fw-semibold">Material Name *</label>
+                            <input type="text" name="name" id="edit_mat_name" class="form-control fw-bold" required>
+                        </div>
+                        <div class="col-12 col-md-3">
+                            <label class="form-label small fw-semibold">Category</label>
+                            <select name="category" id="edit_mat_category" class="form-select">
+                                <?php foreach ($categories as $cat): ?>
+                                    <option value="<?= $cat ?>"><?= $cat ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Stock Unit *</label>
+                            <select name="unit_id" id="edit_mat_unit_id" class="form-select fw-semibold" required>
+                                <?php foreach ($units as $u): ?>
+                                    <option value="<?= $u['id'] ?>"><?= clean($u['name']) ?> (<?= clean($u['code']) ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Linked Color (Yarn Color)</label>
+                            <select name="color_id" id="edit_mat_color_id" class="form-select">
+                                <option value="">-- Generic / No Color Linked --</option>
+                                <?php foreach ($allColors as $c): ?>
+                                    <option value="<?= $c['id'] ?>">
+                                        [<?= clean($c['color_code'] ?: '-') ?>] <?= clean($c['name']) ?> (<?= (float)$c['yarn_stock_kg'] ?> KG)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label small fw-semibold">Supplier</label>
+                            <select name="supplier_id" id="edit_mat_supplier_id" class="form-select">
+                                <option value="">-- Direct Market / None --</option>
+                                <?php foreach ($suppliers as $s): ?>
+                                    <option value="<?= $s['id'] ?>"><?= clean($s['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Current Stock</label>
+                            <input type="number" name="current_stock" id="edit_mat_current_stock" class="form-control fw-bold" step="0.01" min="0" required>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Min Stock Alert</label>
+                            <input type="number" name="min_stock" id="edit_mat_min_stock" class="form-control" step="0.01" min="0">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Cost Price (Rs.)</label>
+                            <input type="number" name="cost_price" id="edit_mat_cost_price" class="form-control" step="0.01" min="0">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label small fw-semibold">Storage Location / Rack</label>
+                            <input type="text" name="storage_location" id="edit_mat_location" class="form-control" placeholder="e.g. Rack Y-3">
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary fw-bold">
+                        <i class="bi bi-check2-circle me-1"></i> Update Material
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script>
+document.addEventListener('click', function(e) {
+    const btn = e.target.closest('.btn-edit-material');
+    if (!btn) return;
+    document.getElementById('edit_mat_id').value = btn.getAttribute('data-id') || '';
+    document.getElementById('edit_mat_code').value = btn.getAttribute('data-code') || '';
+    document.getElementById('edit_mat_name').value = btn.getAttribute('data-name') || '';
+    document.getElementById('edit_mat_category').value = btn.getAttribute('data-category') || 'Yarn';
+    document.getElementById('edit_mat_unit_id').value = btn.getAttribute('data-unit-id') || '1';
+    const colId = btn.getAttribute('data-color-id') || '';
+    document.getElementById('edit_mat_color_id').value = (colId && colId !== '0') ? colId : '';
+    const supId = btn.getAttribute('data-supplier-id') || '';
+    document.getElementById('edit_mat_supplier_id').value = (supId && supId !== '0') ? supId : '';
+    document.getElementById('edit_mat_current_stock').value = btn.getAttribute('data-current-stock') || '0';
+    document.getElementById('edit_mat_min_stock').value = btn.getAttribute('data-min-stock') || '0';
+    document.getElementById('edit_mat_cost_price').value = btn.getAttribute('data-cost-price') || '0';
+    document.getElementById('edit_mat_location').value = btn.getAttribute('data-location') || '';
+
+    const modalEl = document.getElementById('editMaterialModal');
+    if (modalEl && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    }
+});
+</script>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>
