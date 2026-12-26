@@ -20,7 +20,7 @@ $db = get_db();
 $lotId = (int)($_GET['id'] ?? 0);
 
 // Fetch all active lots for switcher dropdown
-$activeLots = $db->query("SELECT id, lot_number, total_pieces, status FROM lots WHERE status NOT IN ('Closed', 'Cancelled') ORDER BY id DESC")->fetchAll();
+$activeLots = $db->query("SELECT id, lot_number, total_pieces, status FROM lots WHERE COALESCE(is_deleted, 0) = 0 AND status NOT IN ('Closed', 'Cancelled') ORDER BY id DESC")->fetchAll();
 
 if ($lotId <= 0 && !empty($activeLots)) {
     $lotId = (int)$activeLots[0]['id'];
@@ -37,7 +37,7 @@ $stmt = $db->prepare("SELECT l.*, p.name AS product_name, p.code AS product_code
                       LEFT JOIN workers op ON l.operator_id = op.id
                       LEFT JOIN workers nop ON l.night_operator_id = nop.id
                       LEFT JOIN sizes s ON l.single_size_id = s.id
-                      WHERE l.id = ?");
+                      WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
 $stmt->execute([$lotId]);
 $lot = $stmt->fetch();
 

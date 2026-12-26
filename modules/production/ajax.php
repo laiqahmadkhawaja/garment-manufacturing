@@ -308,7 +308,7 @@ if ($action === 'get_lot_operations_and_variants') {
                           LEFT JOIN workers w_day ON l.operator_id = w_day.id
                           LEFT JOIN workers w_night ON l.night_operator_id = w_night.id
                           LEFT JOIN sizes sz ON l.single_size_id = sz.id
-                          WHERE l.id = ?");
+                          WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
     $stmt->execute([$lotId]);
     $lot = $stmt->fetch();
 
@@ -840,7 +840,7 @@ if ($action === 'get_fast_sheet_data') {
                JOIN products p ON l.product_id = p.id
                LEFT JOIN designs d ON l.design_id = d.id
                LEFT JOIN sizes sz ON l.single_size_id = sz.id
-               WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')";
+               WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Delivered')";
 
     if ($lotFilter > 0) {
         $lotSql .= " AND l.id = " . (int)$lotFilter;
@@ -1259,7 +1259,7 @@ if ($action === 'save_fast_row_entry') {
                              FROM lots l 
                              JOIN products p ON l.product_id = p.id 
                              LEFT JOIN designs d ON l.design_id = d.id 
-                             WHERE l.id = ?");
+                             WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
     $lotStmt->execute([$lotId]);
     $lot = $lotStmt->fetch();
     if (!$lot) {

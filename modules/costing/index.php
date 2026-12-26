@@ -22,6 +22,7 @@ $sql = "SELECT l.*, p.name AS product_name, d.design_number,
         FROM lots l
         JOIN products p ON l.product_id = p.id
         LEFT JOIN designs d ON l.design_id = d.id
+        WHERE COALESCE(l.is_deleted, 0) = 0
         ORDER BY l.id DESC";
 
 $costings = $db->query($sql)->fetchAll();

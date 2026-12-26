@@ -393,7 +393,7 @@ $sqlStock = "SELECT fg.*, p.name AS product_name, d.design_number, c.name AS col
              JOIN sizes s ON fg.size_id = s.id 
              JOIN lots l ON fg.lot_id = l.id 
              LEFT JOIN warehouses wh ON fg.warehouse_id = wh.id 
-             WHERE fg.current_stock > 0";
+             WHERE fg.current_stock > 0 AND COALESCE(l.is_deleted, 0) = 0";
 if ($preselectedLotId > 0) {
     $sqlStock .= " ORDER BY (fg.lot_id = $preselectedLotId) DESC, l.id DESC, p.name ASC";
 } else {

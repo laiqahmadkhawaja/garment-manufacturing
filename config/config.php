@@ -48,6 +48,7 @@ function get_db(): PDO {
             try {
                 $instance->exec("SET SESSION sql_mode = (SELECT REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', ''))");
             } catch (Throwable $ignore) {}
+            ensure_lot_soft_delete_columns($instance);
         } catch (PDOException $e) {
             // Smart local fallback: if running on local environment and DB_PASS failed, try empty password
             if (!empty(DB_PASS) && (DB_HOST === '127.0.0.1' || DB_HOST === 'localhost')) {
@@ -56,6 +57,7 @@ function get_db(): PDO {
                     try {
                         $instance->exec("SET SESSION sql_mode = (SELECT REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', ''))");
                     } catch (Throwable $ignore) {}
+                    ensure_lot_soft_delete_columns($instance);
                     return $instance;
                 } catch (PDOException $e2) {
                     // Fall through to original exception reporting
@@ -1937,97 +1939,108 @@ function sync_lot_packing_inventory(PDO $db, int $lotId, ?int $preferredWhId = n
 }
 
 /**
- * Safely delete a production lot when no dispatch, production, packing, or expense
- * transactions block deletion; reverses any auto-issued raw material stock cleanly.
+ * Ensure soft-delete columns exist on `lots` (`is_deleted`, `deleted_at`, `deleted_by`, `delete_reason`)
+ * so linked finished goods, dispatches, and worker wages remain intact while deleted lots stay hidden.
  */
-function delete_lot_safely(PDO $db, int $lotId): array {
-    $lStmt = $db->prepare("SELECT * FROM lots WHERE id = ?");
+function ensure_lot_soft_delete_columns(PDO $db): void {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    try {
+        if (!$db->query("SHOW TABLES LIKE 'lots'")->fetchColumn()) {
+            return;
+        }
+        $cols = $db->query("SHOW COLUMNS FROM `lots`")->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('is_deleted', $cols, true)) {
+            $db->exec("ALTER TABLE `lots` ADD COLUMN `is_deleted` TINYINT(1) NOT NULL DEFAULT 0 AFTER `status`");
+        }
+        if (!in_array('deleted_at', $cols, true)) {
+            $db->exec("ALTER TABLE `lots` ADD COLUMN `deleted_at` DATETIME NULL DEFAULT NULL AFTER `is_deleted`");
+        }
+        if (!in_array('deleted_by', $cols, true)) {
+            $db->exec("ALTER TABLE `lots` ADD COLUMN `deleted_by` INT NULL DEFAULT NULL AFTER `deleted_at`");
+        }
+        if (!in_array('delete_reason', $cols, true)) {
+            $db->exec("ALTER TABLE `lots` ADD COLUMN `delete_reason` VARCHAR(255) NULL DEFAULT NULL AFTER `deleted_by`");
+        }
+    } catch (Throwable $e) {
+        // Non-fatal on pre-install/bootstrap
+    }
+}
+
+/**
+ * Soft-delete one or more production lots safely while preserving all linked
+ * finished goods, dispatches, worker wages, and financial ledgers.
+ */
+function delete_lot_safely(PDO $db, int $lotId, string $reason = ''): array {
+    ensure_lot_soft_delete_columns($db);
+    $lStmt = $db->prepare("SELECT * FROM lots WHERE id = ? AND COALESCE(is_deleted, 0) = 0");
     $lStmt->execute([$lotId]);
     $lot = $lStmt->fetch(PDO::FETCH_ASSOC);
     if (!$lot) {
-        return ['ok' => false, 'message' => 'Lot not found.'];
+        return ['ok' => false, 'message' => 'Lot not found or already deleted.'];
     }
 
     $lotNum = $lot['lot_number'];
-    $chkDispatched = (int)$db->query("SELECT COUNT(*) FROM dispatch_items WHERE lot_id = " . (int)$lotId)->fetchColumn()
-        + (int)$db->query("SELECT COUNT(*) FROM dispatch_return_items WHERE lot_id = " . (int)$lotId)->fetchColumn();
-    if ($chkDispatched > 0) {
-        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because customer dispatch/challan records exist."];
-    }
+    $userId = $_SESSION['user_id'] ?? null;
+    $reasonClean = trim($reason);
 
-    $chkProd = (int)$db->query("SELECT COUNT(*) FROM production_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
-    $chkPack = (int)$db->query("SELECT COUNT(*) FROM packing_entries WHERE lot_id = " . (int)$lotId)->fetchColumn();
-    if ($chkProd > 0 || $chkPack > 0) {
-        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because production ($chkProd) or packing ($chkPack) entries exist. Delete/reverse those entries first."];
+    $startedTx = !$db->inTransaction();
+    if ($startedTx) {
+        $db->beginTransaction();
     }
-
-    $chkStock = (int)$db->query("SELECT COUNT(*) FROM finished_goods_stock WHERE lot_id = " . (int)$lotId . " AND (current_stock > 0 OR dispatched_stock > 0)")->fetchColumn();
-    $chkExp = (int)$db->query("SELECT COUNT(*) FROM expenses WHERE lot_id = " . (int)$lotId)->fetchColumn();
-    if ($chkStock > 0 || $chkExp > 0) {
-        return ['ok' => false, 'message' => "Cannot delete Lot #$lotNum because finished goods stock or lot expenses exist."];
-    }
-
-    $db->beginTransaction();
     try {
-        // Restore net raw material stock issued to this lot
-        $issStmt = $db->prepare("SELECT mii.material_id, SUM(mii.quantity) AS issued_qty
-                                 FROM material_issue_items mii
-                                 JOIN material_issues mi ON mii.issue_id = mi.id
-                                 WHERE mi.lot_id = ?
-                                 GROUP BY mii.material_id");
-        $issStmt->execute([$lotId]);
-        $retStmt = $db->prepare("SELECT mri.material_id, SUM(mri.quantity) AS returned_qty
-                                 FROM material_return_items mri
-                                 JOIN material_returns mr ON mri.return_id = mr.id
-                                 WHERE mr.lot_id = ?
-                                 GROUP BY mri.material_id");
-        $retStmt->execute([$lotId]);
-        $retMap = [];
-        foreach ($retStmt->fetchAll(PDO::FETCH_ASSOC) as $rr) {
-            $retMap[(int)$rr['material_id']] = (float)$rr['returned_qty'];
+        $db->prepare("UPDATE lots SET is_deleted = 1, deleted_at = NOW(), deleted_by = ?, delete_reason = ? WHERE id = ?")
+           ->execute([$userId, ($reasonClean !== '' ? $reasonClean : 'Deleted via double confirmation'), $lotId]);
+
+        $histMsg = 'Lot soft-deleted' . ($reasonClean !== '' ? ": $reasonClean" : ' (linked wages, stock & dispatch records preserved)');
+        $db->prepare("INSERT INTO lot_status_history (lot_id, old_status, new_status, remarks, changed_by) VALUES (?, ?, ?, ?, ?)")
+           ->execute([$lotId, $lot['status'], $lot['status'], $histMsg, $userId]);
+
+        log_audit('SOFT_DELETE_LOT', 'lots', $lotId, $lot, [
+            'is_deleted' => 1,
+            'reason' => $reasonClean,
+        ]);
+
+        if ($startedTx && $db->inTransaction()) {
+            $db->commit();
         }
-        $restMatStmt = $db->prepare("UPDATE materials SET current_stock = current_stock + ? WHERE id = ?");
-        foreach ($issStmt->fetchAll(PDO::FETCH_ASSOC) as $ir) {
-            $matId = (int)$ir['material_id'];
-            $netOut = round((float)$ir['issued_qty'] - ($retMap[$matId] ?? 0.0), 4);
-            if ($netOut > 0) {
-                $restMatStmt->execute([$netOut, $matId]);
-            }
-        }
-
-        // Remove dependent rows safely
-        $db->prepare("DELETE mri FROM material_return_items mri JOIN material_returns mr ON mri.return_id = mr.id WHERE mr.lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM material_returns WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE mii FROM material_issue_items mii JOIN material_issues mi ON mii.issue_id = mi.id WHERE mi.lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM material_issues WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM inventory_transactions WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM stock_adjustments WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM finished_goods_stock WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM production_rejections WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM production_rework WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM worker_ledger WHERE lot_id = ?")->execute([$lotId]);
-        if ($db->query("SHOW TABLES LIKE 'production_adjustments'")->fetchColumn()) {
-            $db->prepare("DELETE FROM production_adjustments WHERE lot_id = ?")->execute([$lotId]);
-        }
-        $db->prepare("DELETE FROM lot_operator_element_entries WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM lot_workflow_steps WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM lot_status_history WHERE lot_id = ?")->execute([$lotId]);
-        $db->prepare("DELETE FROM lot_variants WHERE lot_id = ?")->execute([$lotId]);
-
-        $db->prepare("DELETE FROM lots WHERE id = ?")->execute([$lotId]);
-        log_audit('DELETE_LOT', 'lots', $lotId, $lot, null);
-
-        $db->commit();
-
-        if (!empty($lot['sketch_image']) && file_exists(__DIR__ . '/../' . $lot['sketch_image'])) {
-            @unlink(__DIR__ . '/../' . $lot['sketch_image']);
-        }
-
-        return ['ok' => true, 'message' => "Lot #$lotNum deleted successfully (and any allocated materials restored to stock)."];
+        return ['ok' => true, 'message' => "Lot #$lotNum deleted successfully (soft-deleted; linked finished goods, dispatches & wages safely preserved)."];
     } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
+        if ($startedTx && $db->inTransaction()) $db->rollBack();
         return ['ok' => false, 'message' => "Failed to delete Lot #$lotNum: " . $e->getMessage()];
     }
+}
+
+/**
+ * Bulk soft-delete multiple lots after double confirmation.
+ *
+ * @return array{ok:bool, deleted:int, message:string}
+ */
+function bulk_soft_delete_lots(PDO $db, array $lotIds, string $reason = ''): array {
+    $ids = array_values(array_unique(array_filter(array_map('intval', $lotIds), static fn($v) => $v > 0)));
+    if (empty($ids)) {
+        return ['ok' => false, 'deleted' => 0, 'message' => 'No valid lots selected for deletion.'];
+    }
+    $deletedNums = [];
+    $errors = [];
+    foreach ($ids as $lid) {
+        $res = delete_lot_safely($db, $lid, $reason);
+        if (!empty($res['ok'])) {
+            $deletedNums[] = $lid;
+        } else {
+            $errors[] = $res['message'];
+        }
+    }
+    $cnt = count($deletedNums);
+    if ($cnt === 0) {
+        return ['ok' => false, 'deleted' => 0, 'message' => implode(' | ', $errors) ?: 'Failed to delete selected lots.'];
+    }
+    return [
+        'ok' => true,
+        'deleted' => $cnt,
+        'message' => "$cnt lot(s) deleted successfully (soft-deleted; linked wages, finished goods & dispatch records safely preserved).",
+    ];
 }
 
 /**
@@ -2275,6 +2288,152 @@ function split_remaining_anatomy_stock(int $avail, int $withSleeves, int $sleeve
         return ['with_sleeves' => $slv, 'sleeveless' => $sando];
     }
     return ['with_sleeves' => 0, 'sleeveless' => 0];
+}
+
+/**
+ * Duplicate an existing product along with all its structural pattern elements
+ * and (optionally) its active raw material BOM recipe.
+ *
+ * @return array{id:int, name:string, code:string, elements_count:int, bom_items_count:int}
+ */
+function duplicate_product_with_details(PDO $db, int $sourceProductId, string $newName = '', string $newCode = '', bool $copyRecipe = true): array {
+    $srcStmt = $db->prepare("SELECT * FROM products WHERE id = ?");
+    $srcStmt->execute([$sourceProductId]);
+    $src = $srcStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$src) {
+        throw new RuntimeException('Source product not found.');
+    }
+
+    $name = trim($newName);
+    if ($name === '') {
+        $name = trim((string)$src['name']) . ' (Copy)';
+    }
+
+    // Generate unique product code (max 50 chars)
+    $rawCode = strtoupper(trim($newCode));
+    if ($rawCode === '') {
+        $rawCode = strtoupper(trim((string)$src['code'])) . '-COPY';
+    }
+    $baseCode = substr(preg_replace('/\s+/', '-', $rawCode), 0, 42);
+    if ($baseCode === '') {
+        $baseCode = 'PRD-COPY';
+    }
+    $candidateCode = $baseCode;
+    $chkCode = $db->prepare("SELECT COUNT(*) FROM products WHERE UPPER(TRIM(code)) = UPPER(?)");
+    $suffix = 2;
+    while (true) {
+        $chkCode->execute([$candidateCode]);
+        if ((int)$chkCode->fetchColumn() === 0) {
+            break;
+        }
+        $candidateCode = substr($baseCode, 0, 44) . '-' . $suffix++;
+    }
+
+    $startedTx = !$db->inTransaction();
+    if ($startedTx) {
+        $db->beginTransaction();
+    }
+    try {
+        $insProd = $db->prepare("INSERT INTO products
+            (code, name, category_id, product_type, picture, description, attributes_json, default_workflow_template_id, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)");
+        $insProd->execute([
+            $candidateCode,
+            $name,
+            $src['category_id'] ?? null,
+            $src['product_type'] ?? 'Coat',
+            $src['picture'] ?? null,
+            $src['description'] ?? null,
+            $src['attributes_json'] ?? null,
+            $src['default_workflow_template_id'] ?? null,
+        ]);
+        $newId = (int)$db->lastInsertId();
+
+        // Copy all structural pattern elements
+        $elStmt = $db->prepare("SELECT * FROM product_elements WHERE product_id = ? ORDER BY sort_order ASC, id ASC");
+        $elStmt->execute([$sourceProductId]);
+        $srcElements = $elStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $insElem = $db->prepare("INSERT INTO product_elements
+            (product_id, element_name, quantity, multiplier, pieces_per_palla, pallas_per_garment, rate_per_palla, tracks_at_operator, default_sam_minutes, press_divisor, notes, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        $elemCount = 0;
+        foreach ($srcElements as $el) {
+            $insElem->execute([
+                $newId,
+                $el['element_name'],
+                $el['quantity'],
+                $el['multiplier'] ?? $el['quantity'],
+                $el['pieces_per_palla'] ?? 1.00,
+                $el['pallas_per_garment'] ?? 1.0000,
+                $el['rate_per_palla'] ?? 0.00,
+                isset($el['tracks_at_operator']) ? (int)$el['tracks_at_operator'] : 1,
+                $el['default_sam_minutes'] ?? 0.00,
+                $el['press_divisor'] ?? null,
+                $el['notes'] ?? null,
+                (int)($el['sort_order'] ?? ($elemCount + 1)),
+            ]);
+            $elemCount++;
+        }
+
+        // Copy active BOM recipe if requested
+        $bomItemCount = 0;
+        if ($copyRecipe) {
+            if (function_exists('ensure_bom_variant_columns')) {
+                ensure_bom_variant_columns($db);
+            }
+            $bhStmt = $db->prepare("SELECT * FROM bom_headers WHERE product_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1");
+            $bhStmt->execute([$sourceProductId]);
+            $srcBom = $bhStmt->fetch(PDO::FETCH_ASSOC);
+            if ($srcBom) {
+                $insBh = $db->prepare("INSERT INTO bom_headers (product_id, description, wastage_percent, is_active) VALUES (?, ?, ?, 1)");
+                $insBh->execute([
+                    $newId,
+                    $srcBom['description'] ?? 'Standard Production Recipe',
+                    $srcBom['wastage_percent'] ?? 0.00,
+                ]);
+                $newBomId = (int)$db->lastInsertId();
+
+                $biStmt = $db->prepare("SELECT * FROM bom_items WHERE bom_id = ? ORDER BY id ASC");
+                $biStmt->execute([(int)$srcBom['id']]);
+                $insBi = $db->prepare("INSERT INTO bom_items (bom_id, material_id, quantity_per_piece, qty_with_sleeves, qty_sleeveless, match_lot_colors) VALUES (?, ?, ?, ?, ?, ?)");
+                foreach ($biStmt->fetchAll(PDO::FETCH_ASSOC) as $bi) {
+                    $insBi->execute([
+                        $newBomId,
+                        $bi['material_id'],
+                        $bi['quantity_per_piece'],
+                        $bi['qty_with_sleeves'] ?? null,
+                        $bi['qty_sleeveless'] ?? null,
+                        (int)($bi['match_lot_colors'] ?? 0),
+                    ]);
+                    $bomItemCount++;
+                }
+            }
+        }
+
+        if ($startedTx && $db->inTransaction()) {
+            $db->commit();
+        }
+        log_audit('DUPLICATE', 'products', $newId, ['source_product_id' => $sourceProductId], [
+            'code' => $candidateCode,
+            'name' => $name,
+            'elements_copied' => $elemCount,
+            'bom_items_copied' => $bomItemCount,
+        ]);
+
+        return [
+            'id' => $newId,
+            'name' => $name,
+            'code' => $candidateCode,
+            'elements_count' => $elemCount,
+            'bom_items_count' => $bomItemCount,
+        ];
+    } catch (Throwable $e) {
+        if ($startedTx && $db->inTransaction()) {
+            $db->rollBack();
+        }
+        throw $e;
+    }
 }
 
 

@@ -17,12 +17,12 @@ if ($lotId <= 0) {
 $stmt = $db->prepare("SELECT l.*, p.name AS product_name, p.code AS product_code, p.product_type 
                       FROM lots l
                       JOIN products p ON l.product_id = p.id
-                      WHERE l.id = ?");
+                      WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
 $stmt->execute([$lotId]);
 $lot = $stmt->fetch();
 
 if (!$lot) {
-    redirect('modules/lots/index.php', 'Lot not found.', 'danger');
+    redirect('modules/lots/index.php', 'Lot not found or has been deleted.', 'danger');
 }
 
 $pageTitle = "Edit Lot #" . $lot['lot_number'];

@@ -262,6 +262,10 @@ foreach ($dispColumns as $col => [$def, $after]) {
 }
 add_column_safe($db, 'dispatch_items', 'variant_label', 'VARCHAR(60) NULL DEFAULT NULL', 'size_id');
 add_column_safe($db, 'dispatch_return_items', 'variant_label', 'VARCHAR(60) NULL DEFAULT NULL', 'size_id');
+add_column_safe($db, 'lots', 'is_deleted', 'TINYINT(1) NOT NULL DEFAULT 0', 'status');
+add_column_safe($db, 'lots', 'deleted_at', 'DATETIME NULL DEFAULT NULL', 'is_deleted');
+add_column_safe($db, 'lots', 'deleted_by', 'INT NULL DEFAULT NULL', 'deleted_at');
+add_column_safe($db, 'lots', 'delete_reason', 'VARCHAR(255) NULL DEFAULT NULL', 'deleted_by');
 
 try {
     $db->exec("CREATE TABLE IF NOT EXISTS garment_types (

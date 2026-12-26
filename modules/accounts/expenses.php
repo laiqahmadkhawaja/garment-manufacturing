@@ -196,7 +196,7 @@ $accounts = $db->query("SELECT * FROM cash_bank_accounts WHERE is_active = 1 ORD
 $activeLots = $db->query("SELECT l.id, l.lot_number, p.name AS product_name 
                           FROM lots l 
                           LEFT JOIN products p ON l.product_id = p.id 
-                          WHERE l.status != 'Closed' 
+                          WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed' 
                           ORDER BY l.id DESC LIMIT 50")->fetchAll();
 
 // Fetch Filtered Expenses List

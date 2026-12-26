@@ -31,6 +31,20 @@ if (!$product) {
     redirect('modules/settings/products.php', 'Product record not found.', 'danger');
 }
 
+// Handle Duplicate Product Submission from Edit Page
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'duplicate_product') {
+    check_csrf();
+    $newName = trim((string)($_POST['name'] ?? ''));
+    $newCode = trim((string)($_POST['code'] ?? ''));
+    $copyRecipe = !empty($_POST['copy_recipe']);
+    try {
+        $dup = duplicate_product_with_details($db, $productId, $newName, $newCode, $copyRecipe);
+        redirect("modules/settings/product_edit.php?id={$dup['id']}", "Duplicated as '{$dup['name']}' ({$dup['code']}) with {$dup['elements_count']} elements. Ab ismein changes kar ke Save kar dein!");
+    } catch (Throwable $e) {
+        $error = 'Failed to duplicate product: ' . $e->getMessage();
+    }
+}
+
 // Handle Form Submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'update_product') {
     check_csrf();
@@ -177,7 +191,11 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 </h4>
                 <p class="text-muted small mb-0">Update product specifications and customize structural pattern components (Front, Back, Sleeves, Pockets, Collar, etc.)</p>
             </div>
-            <div>
+            <div class="d-flex align-items-center gap-2">
+                <button type="button" class="btn btn-outline-info btn-sm fw-semibold d-flex align-items-center gap-1" data-bs-toggle="modal" data-bs-target="#duplicateProductModalEdit">
+                    <i class="bi bi-copy"></i>
+                    <span>Duplicate Product</span>
+                </button>
                 <a href="<?= BASE_URL ?>modules/settings/products.php" class="btn btn-outline-secondary btn-sm d-flex align-items-center gap-1">
                     <i class="bi bi-arrow-left"></i>
                     <span>Back to Products</span>
@@ -513,6 +531,49 @@ require_once __DIR__ . '/../../includes/sidebar.php';
     </div>
 
 <?php require_once __DIR__ . '/../../includes/element_catalog_modal.php'; ?>
+
+<!-- Duplicate This Product Modal -->
+<div class="modal fade" id="duplicateProductModalEdit" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <form method="POST" action="">
+                <input type="hidden" name="action" value="duplicate_product">
+                <input type="hidden" name="product_id" value="<?= $product['id'] ?>">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold text-dark"><i class="bi bi-copy text-info me-2"></i>Duplicate Product</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-info py-2 px-3 small mb-3">
+                        <i class="bi bi-info-circle-fill me-1"></i>
+                        <strong><?= clean($product['name']) ?></strong> ki copy banegi saare elements aur BOM recipe ke sath. Uske baad aap naye product mein <strong>Upper Bazo</strong> ya koi bhi part add/change kar sakte hain.
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">New Product Name *</label>
+                        <input type="text" name="name" class="form-control fw-bold" value="<?= clean($product['name'] . ' (Copy)') ?>" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">New Product Code *</label>
+                        <input type="text" name="code" class="form-control text-uppercase fw-bold" value="<?= clean($product['code'] . '-COPY') ?>" required>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="copy_recipe" id="dup_edit_copy_recipe" value="1" checked>
+                        <label class="form-check-label small fw-semibold" for="dup_edit_copy_recipe">
+                            Also copy Raw Material Recipe (BOM) if configured
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-info text-dark fw-bold">
+                        <i class="bi bi-copy me-1"></i>Create Duplicate &amp; Edit
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {

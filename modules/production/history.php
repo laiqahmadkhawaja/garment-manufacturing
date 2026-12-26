@@ -27,7 +27,7 @@ $sql = "SELECT pe.*, l.lot_number, l.status AS lot_status, p.name AS product_nam
         LEFT JOIN colors c ON pe.color_id = c.id 
         LEFT JOIN sizes s ON pe.size_id = s.id 
         LEFT JOIN users u ON pe.created_by = u.id 
-        WHERE 1=1";
+        WHERE COALESCE(l.is_deleted, 0) = 0";
 
 $params = [];
 if ($lotId > 0) {
@@ -52,7 +52,7 @@ $stmt = $db->prepare($sql);
 $stmt->execute($params);
 $entries = $stmt->fetchAll();
 
-$lots = $db->query("SELECT id, lot_number FROM lots ORDER BY id DESC")->fetchAll();
+$lots = $db->query("SELECT id, lot_number FROM lots WHERE COALESCE(is_deleted, 0) = 0 ORDER BY id DESC")->fetchAll();
 $workers = $db->query("SELECT id, name FROM workers ORDER BY name ASC")->fetchAll();
 
 require_once __DIR__ . '/../../includes/header.php';

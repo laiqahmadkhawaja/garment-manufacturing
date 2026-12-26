@@ -20,7 +20,7 @@ $filterWorker = (int)($_GET['worker_id'] ?? 0);
 $filterLot = (int)($_GET['lot_id'] ?? 0);
 
 $workers = $db->query("SELECT id, name, code FROM workers WHERE is_active = 1 ORDER BY name ASC")->fetchAll();
-$lots = $db->query("SELECT id, lot_number FROM lots ORDER BY id DESC LIMIT 100")->fetchAll();
+$lots = $db->query("SELECT id, lot_number FROM lots WHERE COALESCE(is_deleted, 0) = 0 ORDER BY id DESC LIMIT 100")->fetchAll();
 
 // Financial KPI summaries
 $totalLiquidFunds = (float)$db->query("SELECT COALESCE(SUM(current_balance), 0) FROM cash_bank_accounts WHERE is_active = 1")->fetchColumn();
@@ -29,9 +29,9 @@ $totalPayables = (float)$db->query("SELECT COALESCE(SUM(s.opening_balance), 0) +
 $totalWorkerLiability = (float)$db->query("SELECT COALESCE(SUM(w.opening_balance), 0) + COALESCE((SELECT SUM(credit) - SUM(debit) FROM worker_ledger), 0) FROM workers w")->fetchColumn();
 
 // Operational KPI summaries
-$activeLotsCount = (int)$db->query("SELECT COUNT(*) FROM lots WHERE status NOT IN ('Closed', 'Cancelled')")->fetchColumn();
-$totalPcsInProduction = (int)$db->query("SELECT COALESCE(SUM(total_pieces), 0) FROM lots WHERE status IN ('Draft', 'In Production')")->fetchColumn();
-$finishedGoodsPcs = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock")->fetchColumn();
+$activeLotsCount = (int)$db->query("SELECT COUNT(*) FROM lots WHERE COALESCE(is_deleted, 0) = 0 AND status NOT IN ('Closed', 'Cancelled')")->fetchColumn();
+$totalPcsInProduction = (int)$db->query("SELECT COALESCE(SUM(total_pieces), 0) FROM lots WHERE COALESCE(is_deleted, 0) = 0 AND status IN ('Draft', 'In Production')")->fetchColumn();
+$finishedGoodsPcs = (int)$db->query("SELECT COALESCE(SUM(fg.current_stock), 0) FROM finished_goods_stock fg JOIN lots l ON fg.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0")->fetchColumn();
 $lowStockMaterials = (int)$db->query("SELECT COUNT(*) FROM materials WHERE current_stock <= min_stock AND is_active = 1")->fetchColumn();
 
 // Report definitions
@@ -254,7 +254,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                               FROM lots l
                                               JOIN products p ON l.product_id = p.id
                                               LEFT JOIN designs d ON l.design_id = d.id
-                                              WHERE 1=1 $dateSql
+                                              WHERE COALESCE(l.is_deleted, 0) = 0 $dateSql
                                               ORDER BY l.id DESC");
                         $stmt->execute($params);
                         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -715,6 +715,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             (SELECT COALESCE(SUM(quantity), 0) FROM dispatch_items WHERE lot_id = l.id) AS dispatched
                                             FROM lots l JOIN products p ON l.product_id = p.id 
                                             LEFT JOIN designs d ON l.design_id = d.id 
+                                            WHERE COALESCE(l.is_deleted, 0) = 0
                                             ORDER BY l.id DESC")->fetchAll();
                     ?>
                         <table class="table table-modern align-middle mb-0">
@@ -1120,7 +1121,7 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                             JOIN products p ON l.product_id = p.id 
                                             JOIN lot_workflow_steps lws ON l.id = lws.lot_id 
                                             JOIN operations o ON lws.operation_id = o.id 
-                                            WHERE l.status NOT IN ('Closed', 'Cancelled', 'Ready Stock', 'Dispatched') 
+                                            WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Ready Stock', 'Dispatched') 
                                             ORDER BY l.id DESC, lws.sequence ASC")->fetchAll();
                         $totPendingPcs = 0;
                     ?>

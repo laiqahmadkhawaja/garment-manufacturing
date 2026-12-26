@@ -99,7 +99,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 $lots = $db->query("SELECT l.id, l.lot_number, p.name AS product_name 
                     FROM lots l 
                     JOIN products p ON l.product_id = p.id 
-                    WHERE l.status != 'Closed' 
+                    WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed' 
                     ORDER BY l.id DESC")->fetchAll();
 
 // Returns history list

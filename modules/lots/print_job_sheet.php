@@ -16,7 +16,7 @@ $stmt = $db->prepare("SELECT l.*, p.name AS product_name, p.code AS product_code
                       FROM lots l
                       JOIN products p ON l.product_id = p.id
                       LEFT JOIN designs d ON l.design_id = d.id
-                      WHERE l.id = ?");
+                      WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
 $stmt->execute([$lotId]);
 $lot = $stmt->fetch();
 

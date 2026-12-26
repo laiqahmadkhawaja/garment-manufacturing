@@ -33,6 +33,7 @@ if ($reportType === 'batch_costing') {
                         FROM lots l
                         JOIN products p ON l.product_id = p.id
                         LEFT JOIN designs d ON l.design_id = d.id
+                        WHERE COALESCE(l.is_deleted, 0) = 0
                         ORDER BY l.id DESC")->fetchAll();
     foreach ($rows as $r) {
         $pcs = (int)$r['total_pieces'];
@@ -336,7 +337,7 @@ if ($reportType === 'batch_costing') {
                         JOIN products p ON l.product_id = p.id 
                         JOIN lot_workflow_steps lws ON l.id = lws.lot_id 
                         JOIN operations o ON lws.operation_id = o.id 
-                        WHERE l.status NOT IN ('Closed', 'Cancelled', 'Ready Stock', 'Dispatched') 
+                        WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Ready Stock', 'Dispatched') 
                         ORDER BY l.id DESC, lws.sequence ASC")->fetchAll();
     foreach ($rows as $r) {
         $pending = max(0, (int)$r['total_pieces'] - (int)$r['good_done']);
@@ -359,6 +360,7 @@ if ($reportType === 'batch_costing') {
                         FROM lots l 
                         JOIN products p ON l.product_id = p.id 
                         LEFT JOIN designs d ON l.design_id = d.id 
+                        WHERE COALESCE(l.is_deleted, 0) = 0
                         ORDER BY l.id DESC")->fetchAll();
     foreach ($rows as $r) {
         fputcsv($output, [

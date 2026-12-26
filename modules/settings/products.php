@@ -92,6 +92,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     // =========================================================================
+    // 1B. DUPLICATE / CLONE PRODUCT WITH ELEMENTS & BOM RECIPE
+    // =========================================================================
+    if ($action === 'duplicate_product') {
+        check_csrf();
+        $sourceId = (int)($_POST['source_product_id'] ?? 0);
+        $newName = trim((string)($_POST['name'] ?? ''));
+        $newCode = trim((string)($_POST['code'] ?? ''));
+        $copyRecipe = !empty($_POST['copy_recipe']);
+        if ($sourceId <= 0) {
+            set_flash('danger', 'Invalid source product selected to duplicate.');
+        } else {
+            try {
+                $dup = duplicate_product_with_details($db, $sourceId, $newName, $newCode, $copyRecipe);
+                $msg = "Product duplicated as '{$dup['name']}' ({$dup['code']}) with {$dup['elements_count']} elements";
+                if ($dup['bom_items_count'] > 0) {
+                    $msg .= " & {$dup['bom_items_count']} recipe items";
+                }
+                $msg .= ". Ab aap ismein apni marzi ke parts add/remove kar sakte hain!";
+                redirect("modules/settings/product_edit.php?id={$dup['id']}", $msg);
+            } catch (Throwable $e) {
+                set_flash('danger', 'Error duplicating product: ' . $e->getMessage());
+            }
+        }
+    }
+
+    // =========================================================================
     // 2. SAVE PRODUCT RECIPE / BOM (RAW MATERIAL CONSUMPTION PER PIECE)
     // =========================================================================
     if ($action === 'save_recipe') {
@@ -731,6 +757,15 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                     <a href="<?= BASE_URL ?>modules/settings/product_edit.php?id=<?= $p['id'] ?>" class="btn btn-outline-primary" title="Edit Product & Elements">
                                                         <i class="bi bi-pencil-square me-1"></i>Edit
                                                     </a>
+                                                    <button type="button"
+                                                            class="btn btn-outline-info btn-duplicate-product"
+                                                            data-id="<?= $p['id'] ?>"
+                                                            data-name="<?= clean($p['name']) ?>"
+                                                            data-code="<?= clean($p['code']) ?>"
+                                                            data-has-recipe="<?= $p['recipe_count'] > 0 ? '1' : '0' ?>"
+                                                            title="Duplicate this product (with all elements & recipe) to make a variant">
+                                                        <i class="bi bi-copy me-1"></i>Duplicate
+                                                    </button>
                                                     <button type="button" class="btn btn-outline-warning btn-recipe-trigger" data-product-id="<?= $p['id'] ?>" data-product-name="<?= clean($p['name']) ?>" title="Configure Raw Material Recipe (BOM)">
                                                         <i class="bi bi-receipt me-1"></i>Recipe
                                                     </button>
@@ -1261,6 +1296,50 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         </div>
 
     </div>
+
+<!-- Duplicate Product Modal -->
+<div class="modal fade" id="duplicateProductModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <form method="POST" action="">
+                <input type="hidden" name="action" value="duplicate_product">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="source_product_id" id="dup_source_product_id">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold text-dark"><i class="bi bi-copy text-info me-2"></i>Duplicate Product</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-info py-2 px-3 small mb-3">
+                        <i class="bi bi-info-circle-fill me-1"></i>
+                        Copying <strong id="dup_source_label">Product</strong> with all its elements, rates, SAM &amp; LALA divisors. Duplicate bante hi Edit page khul jayega jahan aap naya part (jaise <strong>Upper Bazo</strong>) add ya change kar sakte hain.
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">New Product Name *</label>
+                        <input type="text" name="name" id="dup_product_name" class="form-control fw-bold" placeholder="e.g. 3pc Cordset (Upper Bazo)" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">New Product Code *</label>
+                        <input type="text" name="code" id="dup_product_code" class="form-control text-uppercase fw-bold" placeholder="e.g. PRD-CORD-3PC-BAZO" required>
+                        <div class="form-text small">Auto-uniquified if this code already exists.</div>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="copy_recipe" id="dup_copy_recipe" value="1" checked>
+                        <label class="form-check-label small fw-semibold" for="dup_copy_recipe">
+                            Also copy Raw Material Recipe (BOM) if configured
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-info text-dark fw-bold">
+                        <i class="bi bi-copy me-1"></i>Create Duplicate &amp; Edit
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
 
 <!-- Quick Add Category Modal -->
 <div class="modal fade" id="addCategoryModal" tabindex="-1">
@@ -2137,6 +2216,32 @@ document.addEventListener('DOMContentLoaded', function() {
             populateSizeEdit(sizeBtn);
             if (editSizeModalEl && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
                 bootstrap.Modal.getOrCreateInstance(editSizeModalEl).show();
+            }
+            return;
+        }
+
+        const dupBtn = e.target.closest('.btn-duplicate-product');
+        if (dupBtn) {
+            const srcId = dupBtn.getAttribute('data-id') || '';
+            const srcName = dupBtn.getAttribute('data-name') || '';
+            const srcCode = dupBtn.getAttribute('data-code') || '';
+            const hasRecipe = dupBtn.getAttribute('data-has-recipe') === '1';
+
+            const idEl = document.getElementById('dup_source_product_id');
+            const lblEl = document.getElementById('dup_source_label');
+            const nameEl = document.getElementById('dup_product_name');
+            const codeEl = document.getElementById('dup_product_code');
+            const recEl = document.getElementById('dup_copy_recipe');
+            if (idEl) idEl.value = srcId;
+            if (lblEl) lblEl.textContent = srcName + ' (' + srcCode + ')';
+            if (nameEl) nameEl.value = srcName + ' (Copy)';
+            if (codeEl) codeEl.value = (srcCode ? srcCode + '-COPY' : 'PRD-COPY');
+            if (recEl) recEl.checked = hasRecipe;
+
+            const dupModalEl = document.getElementById('duplicateProductModal');
+            if (dupModalEl && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+                bootstrap.Modal.getOrCreateInstance(dupModalEl).show();
+                setTimeout(() => { if (nameEl) { nameEl.focus(); nameEl.select(); } }, 200);
             }
             return;
         }

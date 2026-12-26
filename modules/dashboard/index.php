@@ -22,11 +22,11 @@ $stmt = $db->query("SELECT
     COUNT(CASE WHEN status = 'Partially Dispatched' THEN 1 END) AS part_disp_lots,
     COUNT(CASE WHEN status = 'Dispatched' THEN 1 END) AS dispatched_lots,
     COALESCE(SUM(total_pieces), 0) AS total_planned_pieces
-FROM lots");
+FROM lots WHERE COALESCE(is_deleted, 0) = 0");
 $lotKpi = $stmt->fetch();
 
 // Calculate total finished goods stock
-$stmt = $db->query("SELECT COALESCE(SUM(current_stock), 0) AS total_fg_stock FROM finished_goods_stock");
+$stmt = $db->query("SELECT COALESCE(SUM(fg.current_stock), 0) AS total_fg_stock FROM finished_goods_stock fg JOIN lots l ON fg.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0");
 $fgStock = (int)$stmt->fetchColumn();
 
 // Calculate total dispatched pieces
@@ -42,7 +42,7 @@ FROM materials WHERE is_active = 1");
 $matKpi = $stmt->fetch();
 
 // Total packed pieces
-$stmt = $db->query("SELECT COALESCE(SUM(packed_qty), 0) AS total_packed FROM packing_entries");
+$stmt = $db->query("SELECT COALESCE(SUM(pe.packed_qty), 0) AS total_packed FROM packing_entries pe JOIN lots l ON pe.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0");
 $totalPacked = (int)$stmt->fetchColumn();
 
 // WIP calculation: Planned pieces in active lots minus fully packed pieces
@@ -81,6 +81,7 @@ $recentAdjustments = $db->query("SELECT pa.*, l.lot_number, w.name AS worker_nam
                                  JOIN workers w ON pa.worker_id = w.id
                                  JOIN operations o ON pa.target_operation_id = o.id
                                  LEFT JOIN operations so ON pa.source_operation_id = so.id
+                                 WHERE COALESCE(l.is_deleted, 0) = 0
                                  ORDER BY pa.id DESC
                                  LIMIT 8")->fetchAll(PDO::FETCH_ASSOC);
 $stmt = $db->prepare("SELECT COALESCE(SUM(labour_amount), 0) FROM production_entries WHERE entry_date = ?");
@@ -118,7 +119,7 @@ $stmt = $db->query("SELECT l.*, p.name AS product_name, d.design_number,
 FROM lots l
 JOIN products p ON l.product_id = p.id
 LEFT JOIN designs d ON l.design_id = d.id
-WHERE l.status != 'Closed'
+WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed'
 ORDER BY l.id DESC LIMIT 5");
 $recentLots = $stmt->fetchAll();
 

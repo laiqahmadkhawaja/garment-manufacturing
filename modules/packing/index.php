@@ -53,13 +53,13 @@ $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.status, p.name 
                     FROM lots l 
                     JOIN products p ON l.product_id = p.id 
                     LEFT JOIN designs d ON l.design_id = d.id 
-                    WHERE l.status != 'Closed' 
+                    WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed' 
                     ORDER BY l.id DESC")->fetchAll();
 
 // Warehouse Finished Goods Stock Summary
-$totalFinishedStock = (int)$db->query("SELECT COALESCE(SUM(current_stock), 0) FROM finished_goods_stock")->fetchColumn();
-$totalDispatched = (int)$db->query("SELECT COALESCE(SUM(dispatched_stock), 0) FROM finished_goods_stock")->fetchColumn();
-$totalPackedEntries = (int)$db->query("SELECT COUNT(*) FROM packing_entries")->fetchColumn();
+$totalFinishedStock = (int)$db->query("SELECT COALESCE(SUM(fg.current_stock), 0) FROM finished_goods_stock fg JOIN lots l ON fg.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0")->fetchColumn();
+$totalDispatched = (int)$db->query("SELECT COALESCE(SUM(fg.dispatched_stock), 0) FROM finished_goods_stock fg JOIN lots l ON fg.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0")->fetchColumn();
+$totalPackedEntries = (int)$db->query("SELECT COUNT(*) FROM packing_entries pe JOIN lots l ON pe.lot_id = l.id WHERE COALESCE(l.is_deleted, 0) = 0")->fetchColumn();
 
 // Recent Workflow Packing Entries
 $recentPacking = $db->query("SELECT pe.*, l.lot_number, p.name AS product_name, c.name AS color_name, s.name AS size_name, w.name AS worker_name, wh.name AS warehouse_name 
@@ -70,6 +70,7 @@ $recentPacking = $db->query("SELECT pe.*, l.lot_number, p.name AS product_name, 
                              LEFT JOIN sizes s ON pe.size_id = s.id 
                              LEFT JOIN workers w ON pe.packing_worker_id = w.id 
                              LEFT JOIN warehouses wh ON pe.warehouse_id = wh.id 
+                             WHERE COALESCE(l.is_deleted, 0) = 0
                              ORDER BY pe.id DESC LIMIT 15")->fetchAll();
 
 require_once __DIR__ . '/../../includes/header.php';

@@ -47,7 +47,7 @@ $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, l.total_colors, l
                            p.name AS product_name
                     FROM lots l
                     JOIN products p ON l.product_id = p.id
-                    WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
+                    WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
                     ORDER BY l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
 
 $opOperatorId = (int)$db->query("SELECT id FROM operations WHERE code = 'OP-OPERATOR' OR name LIKE '%Operator%' OR name LIKE '%Knitt%' ORDER BY sequence ASC, id ASC LIMIT 1")->fetchColumn();

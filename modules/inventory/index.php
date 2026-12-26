@@ -79,7 +79,7 @@ $sql = "SELECT fg.*, p.name AS product_name, p.code AS product_code, p.picture A
         JOIN sizes s ON fg.size_id = s.id 
         JOIN lots l ON fg.lot_id = l.id 
         LEFT JOIN warehouses wh ON fg.warehouse_id = wh.id 
-        WHERE 1=1";
+        WHERE COALESCE(l.is_deleted, 0) = 0";
 
 $params = [];
 if ($prodFilter > 0) {
@@ -161,7 +161,7 @@ try {
 
 $products = $db->query("SELECT id, name FROM products ORDER BY name ASC")->fetchAll();
 $warehouses = $db->query("SELECT id, name FROM warehouses ORDER BY name ASC")->fetchAll();
-$lots = $db->query("SELECT id, lot_number FROM lots ORDER BY id DESC")->fetchAll();
+$lots = $db->query("SELECT id, lot_number FROM lots WHERE COALESCE(is_deleted, 0) = 0 ORDER BY id DESC")->fetchAll();
 
 require_once __DIR__ . '/../../includes/header.php';
 require_once __DIR__ . '/../../includes/sidebar.php';

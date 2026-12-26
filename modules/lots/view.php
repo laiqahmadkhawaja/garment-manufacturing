@@ -24,12 +24,12 @@ $stmt = $db->prepare("SELECT l.*, p.name AS product_name, p.code AS product_code
                       LEFT JOIN workers w_day ON l.operator_id = w_day.id
                       LEFT JOIN workers w_night ON l.night_operator_id = w_night.id
                       LEFT JOIN sizes sz ON l.single_size_id = sz.id
-                      WHERE l.id = ?");
+                      WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
 $stmt->execute([$lotId]);
 $lot = $stmt->fetch();
 
 if (!$lot) {
-    redirect('modules/lots/index.php', 'Lot not found.', 'danger');
+    redirect('modules/lots/index.php', 'Lot not found or has been deleted.', 'danger');
 }
 
 // Product Pattern Elements
@@ -96,7 +96,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['issue_remaining_mater
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_lot') {
     check_csrf();
-    $res = delete_lot_safely($db, $lotId);
+    $confirmChecked = !empty($_POST['confirm_double_check']);
+    $confirmPhrase = strtoupper(trim((string)($_POST['confirm_phrase'] ?? '')));
+    $reason = trim((string)($_POST['delete_reason'] ?? ''));
+
+    if (!$confirmChecked || ($confirmPhrase !== 'DELETE' && $confirmPhrase !== strtoupper(trim((string)$lot['lot_number'])))) {
+        set_flash('danger', 'Double confirmation failed: checkbox tick karein aur DELETE likh kar confirm karein.');
+        redirect("modules/lots/view.php?id=$lotId");
+    }
+
+    $res = delete_lot_safely($db, $lotId, $reason);
     set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
     if ($res['ok']) {
         redirect('modules/lots/index.php');
@@ -546,14 +555,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                             <i class="bi bi-pencil"></i>
                             <span>Edit Lot</span>
                         </a>
-                        <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Lot <?= clean($lot['lot_number']) ?>? Any issued materials will be returned to stock. This cannot be undone.');">
-                            <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
-                            <input type="hidden" name="action" value="delete_lot">
-                            <button type="submit" class="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1" title="Delete Lot">
-                                <i class="bi bi-trash"></i>
-                                <span>Delete</span>
-                            </button>
-                        </form>
+                        <button type="button" class="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1" data-bs-toggle="modal" data-bs-target="#deleteLotViewModal" title="Delete Lot (Soft Delete with Double Confirmation)">
+                            <i class="bi bi-trash"></i>
+                            <span>Delete</span>
+                        </button>
                         <!-- Status Changer Dropdown -->
                         <div class="dropdown">
                             <button class="btn btn-sm btn-outline-dark dropdown-toggle" type="button" data-bs-toggle="dropdown">
@@ -1774,5 +1779,61 @@ require_once __DIR__ . '/../../includes/sidebar.php';
     });
 </script>
 <?php endif; ?>
+
+<!-- Double Confirmation Soft-Delete Lot Modal -->
+<div class="modal fade" id="deleteLotViewModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-danger">
+            <form method="POST" action="">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="action" value="delete_lot">
+                <div class="modal-header bg-danger text-white">
+                    <h5 class="modal-title fw-bold"><i class="bi bi-exclamation-triangle-fill me-2"></i>Double Confirmation — Delete Lot</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-warning py-2 px-3 small mb-3">
+                        <div class="fw-bold mb-1">Lot #<?= clean($lot['lot_number']) ?> (<?= clean($lot['product_name']) ?>)</div>
+                        <div>Yeh lot active production, ready stock aur new dispatch lists se <strong>completely hide (soft-delete)</strong> ho jayegi. Iske sath jude hue worker wages, ledgers aur dispatched history safe rahenge.</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">Reason (Optional)</label>
+                        <input type="text" name="delete_reason" class="form-control form-control-sm" placeholder="e.g. Old test lot / duplicate entry">
+                    </div>
+                    <div class="form-check p-2 border rounded bg-light mb-3">
+                        <input class="form-check-input ms-1 me-2" type="checkbox" name="confirm_double_check" id="delViewConfirmCheck" value="1" required>
+                        <label class="form-check-label small fw-bold text-dark" for="delViewConfirmCheck">
+                            Step 1: Haan, main Lot #<?= clean($lot['lot_number']) ?> delete karne ki tasdeeq karta hoon
+                        </label>
+                    </div>
+                    <div>
+                        <label class="form-label small fw-bold text-danger">Step 2: Confirm karne ke liye neeche <code>DELETE</code> likhein *</label>
+                        <input type="text" name="confirm_phrase" id="delViewConfirmPhrase" class="form-control form-control-sm fw-bold text-uppercase" placeholder="Type DELETE here" autocomplete="off" required>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" id="btnViewConfirmDeleteLot" class="btn btn-danger fw-bold" disabled>
+                        <i class="bi bi-trash-fill me-1"></i> Confirm Delete Lot
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const chk = document.getElementById('delViewConfirmCheck');
+    const ph = document.getElementById('delViewConfirmPhrase');
+    const btn = document.getElementById('btnViewConfirmDeleteLot');
+    const lotNum = <?= json_encode(strtoupper(trim((string)$lot['lot_number']))) ?>;
+    function syncDelViewBtn() {
+        const val = (ph && ph.value ? ph.value : '').trim().toUpperCase();
+        if (btn) btn.disabled = !(chk && chk.checked && (val === 'DELETE' || val === lotNum));
+    }
+    if (chk) chk.addEventListener('change', syncDelViewBtn);
+    if (ph) ph.addEventListener('input', syncDelViewBtn);
+});
+</script>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>

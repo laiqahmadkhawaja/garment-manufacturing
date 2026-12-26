@@ -193,7 +193,7 @@ $rawStocks = $db->query("SELECT fg.*, p.name AS product_name, d.design_number, c
                          JOIN sizes s ON fg.size_id = s.id 
                          JOIN lots l ON fg.lot_id = l.id 
                          JOIN warehouses wh ON fg.warehouse_id = wh.id 
-                         WHERE fg.current_stock > 0 
+                         WHERE fg.current_stock > 0 AND COALESCE(l.is_deleted, 0) = 0 
                          ORDER BY fg.warehouse_id ASC, l.id DESC")->fetchAll();
 
 $preselectedItem = null;

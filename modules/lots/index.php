@@ -9,8 +9,24 @@ require_login();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delete_lot') {
     check_csrf();
-    $delLotId = (int)($_POST['lot_id'] ?? 0);
-    $res = delete_lot_safely($db ?? get_db(), $delLotId);
+    $db = get_db();
+    $confirmChecked = !empty($_POST['confirm_double_check']);
+    $confirmPhrase = strtoupper(trim((string)($_POST['confirm_phrase'] ?? '')));
+    $reason = trim((string)($_POST['delete_reason'] ?? ''));
+
+    if (!$confirmChecked || ($confirmPhrase !== 'DELETE' && $confirmPhrase !== strtoupper(trim((string)($_POST['expected_lot_number'] ?? ''))))) {
+        set_flash('danger', 'Double confirmation failed: checkbox tick karein aur DELETE likh kar confirm karein.');
+        redirect('modules/lots/index.php');
+    }
+
+    $bulkIdsRaw = trim((string)($_POST['bulk_lot_ids'] ?? ''));
+    if ($bulkIdsRaw !== '') {
+        $ids = array_filter(array_map('intval', explode(',', $bulkIdsRaw)), static fn($v) => $v > 0);
+        $res = bulk_soft_delete_lots($db, $ids, $reason);
+    } else {
+        $delLotId = (int)($_POST['lot_id'] ?? 0);
+        $res = delete_lot_safely($db, $delLotId, $reason);
+    }
     set_flash($res['ok'] ? 'success' : 'danger', $res['message']);
     redirect('modules/lots/index.php');
 }
@@ -37,7 +53,7 @@ $sql = "SELECT l.*, p.name AS product_name, p.code AS product_code,
         LEFT JOIN designs d ON l.design_id = d.id
         LEFT JOIN workers w_day ON l.operator_id = w_day.id
         LEFT JOIN workers w_night ON l.night_operator_id = w_night.id
-        WHERE 1=1";
+        WHERE COALESCE(l.is_deleted, 0) = 0";
 
 $params = [];
 if (!empty($statusFilter)) {
@@ -77,6 +93,10 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                 <p class="text-muted small mb-0">Manage all manufacturing batches and stage progress</p>
             </div>
             <div class="d-flex align-items-center gap-2">
+                <button type="button" id="btnBulkDeleteLots" class="btn btn-outline-danger btn-sm d-none align-items-center gap-1">
+                    <i class="bi bi-trash"></i>
+                    <span>Delete Selected (<span id="lblBulkSelCount">0</span>)</span>
+                </button>
                 <a href="<?= BASE_URL ?>modules/lots/create.php" class="btn btn-primary btn-sm d-flex align-items-center gap-1 shadow-sm">
                     <i class="bi bi-plus-lg"></i>
                     <span>Create New Lot</span>
@@ -132,6 +152,9 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                     <table class="table table-modern align-middle mb-0">
                         <thead>
                             <tr>
+                                <th style="width: 36px;" class="text-center">
+                                    <input type="checkbox" class="form-check-input" id="chkSelectAllLots" title="Select all lots for bulk delete">
+                                </th>
                                 <th>Lot Number</th>
                                 <th>Product & Design</th>
                                 <th>Shift & Operator</th>
@@ -145,13 +168,16 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                         <tbody>
                             <?php if (empty($lots)): ?>
                                 <tr>
-                                    <td colspan="8" class="text-center py-4 text-muted">
+                                    <td colspan="9" class="text-center py-4 text-muted">
                                         No production lots found matching criteria.
                                     </td>
                                 </tr>
                             <?php else: ?>
                                 <?php foreach ($lots as $l): ?>
                                     <tr>
+                                        <td class="text-center">
+                                            <input type="checkbox" class="form-check-input chk-lot-select" value="<?= $l['id'] ?>" data-lot="<?= clean($l['lot_number']) ?>">
+                                        </td>
                                         <td>
                                             <a href="<?= BASE_URL ?>modules/lots/view.php?id=<?= $l['id'] ?>" class="fw-bold text-primary text-decoration-none">
                                                 <?= clean($l['lot_number']) ?>
@@ -226,14 +252,17 @@ require_once __DIR__ . '/../../includes/sidebar.php';
                                                         <i class="bi bi-pencil"></i> Edit
                                                     </a>
                                                 </div>
-                                                <form method="POST" action="" class="d-inline" onsubmit="return confirm('Delete Lot <?= clean($l['lot_number']) ?>? Any issued materials will be returned to stock. This cannot be undone.');">
-                                                    <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
-                                                    <input type="hidden" name="action" value="delete_lot">
-                                                    <input type="hidden" name="lot_id" value="<?= $l['id'] ?>">
-                                                    <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2" title="Delete Lot">
-                                                        <i class="bi bi-trash"></i>
-                                                    </button>
-                                                </form>
+                                                <button type="button"
+                                                        class="btn btn-sm btn-outline-danger py-1 px-2 btn-delete-lot-trigger"
+                                                        data-lot-id="<?= $l['id'] ?>"
+                                                        data-lot-number="<?= clean($l['lot_number']) ?>"
+                                                        data-product-name="<?= clean($l['product_name']) ?>"
+                                                        data-packed="<?= (int)$l['total_packed'] ?>"
+                                                        data-dispatched="<?= (int)$l['total_dispatched'] ?>"
+                                                        data-prod="<?= (int)$l['completed_good'] ?>"
+                                                        title="Delete Lot (Soft Delete with Double Confirmation)">
+                                                    <i class="bi bi-trash"></i>
+                                                </button>
                                             </div>
                                         </td>
                                     </tr>
@@ -246,5 +275,153 @@ require_once __DIR__ . '/../../includes/sidebar.php';
         </div>
 
     </div>
+
+<!-- Double Confirmation Soft-Delete Lot Modal -->
+<div class="modal fade" id="deleteLotConfirmModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content border-danger">
+            <form method="POST" action="" id="deleteLotConfirmForm">
+                <input type="hidden" name="csrf_token" value="<?= csrf_token() ?>">
+                <input type="hidden" name="action" value="delete_lot">
+                <input type="hidden" name="lot_id" id="del_lot_id" value="">
+                <input type="hidden" name="bulk_lot_ids" id="del_bulk_lot_ids" value="">
+                <input type="hidden" name="expected_lot_number" id="del_expected_lot_number" value="">
+                <div class="modal-header bg-danger text-white">
+                    <h5 class="modal-title fw-bold"><i class="bi bi-exclamation-triangle-fill me-2"></i>Double Confirmation — Delete Lot</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-warning py-2 px-3 small mb-3">
+                        <div class="fw-bold mb-1" id="del_lot_summary">Lot #</div>
+                        <div>Yeh lot active lists, production entry, ready stock aur new dispatch se <strong>completely hide (soft-delete)</strong> ho jayegi. Iske sath jude hue worker wages, financial ledgers aur purani dispatch history safe rahenge.</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">Reason (Optional)</label>
+                        <input type="text" name="delete_reason" id="del_lot_reason" class="form-control form-control-sm" placeholder="e.g. Old test lot / duplicate entry">
+                    </div>
+                    <div class="form-check p-2 border rounded bg-light mb-3">
+                        <input class="form-check-input ms-1 me-2" type="checkbox" name="confirm_double_check" id="del_confirm_check" value="1" required>
+                        <label class="form-check-label small fw-bold text-dark" for="del_confirm_check">
+                            Step 1: Haan, main yeh lot(s) delete karne ki tasdeeq karta hoon
+                        </label>
+                    </div>
+                    <div>
+                        <label class="form-label small fw-bold text-danger">Step 2: Confirm karne ke liye neeche <code>DELETE</code> likhein *</label>
+                        <input type="text" name="confirm_phrase" id="del_confirm_phrase" class="form-control form-control-sm fw-bold text-uppercase" placeholder="Type DELETE here" autocomplete="off" required>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" id="btnConfirmSoftDeleteLot" class="btn btn-danger fw-bold" disabled>
+                        <i class="bi bi-trash-fill me-1"></i> Confirm Delete Lot
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const modalEl = document.getElementById('deleteLotConfirmModal');
+    const delLotId = document.getElementById('del_lot_id');
+    const delBulkIds = document.getElementById('del_bulk_lot_ids');
+    const delExpLot = document.getElementById('del_expected_lot_number');
+    const delSummary = document.getElementById('del_lot_summary');
+    const chkConfirm = document.getElementById('del_confirm_check');
+    const inpPhrase = document.getElementById('del_confirm_phrase');
+    const btnSubmit = document.getElementById('btnConfirmSoftDeleteLot');
+
+    const chkAll = document.getElementById('chkSelectAllLots');
+    const btnBulk = document.getElementById('btnBulkDeleteLots');
+    const lblBulkCount = document.getElementById('lblBulkSelCount');
+
+    function syncSubmitLock() {
+        const phraseOk = (inpPhrase.value || '').trim().toUpperCase() === 'DELETE'
+            || (delExpLot.value && (inpPhrase.value || '').trim().toUpperCase() === delExpLot.value.toUpperCase());
+        btnSubmit.disabled = !(chkConfirm.checked && phraseOk);
+    }
+
+    function openDeleteModal({ lotId = '', bulkIds = '', title = '', expectedLot = '' }) {
+        delLotId.value = lotId;
+        delBulkIds.value = bulkIds;
+        delExpLot.value = expectedLot;
+        delSummary.innerHTML = title;
+        chkConfirm.checked = false;
+        inpPhrase.value = '';
+        document.getElementById('del_lot_reason').value = '';
+        syncSubmitLock();
+        if (modalEl && typeof bootstrap !== 'undefined' && bootstrap.Modal) {
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        }
+    }
+
+    if (chkConfirm) chkConfirm.addEventListener('change', syncSubmitLock);
+    if (inpPhrase) inpPhrase.addEventListener('input', syncSubmitLock);
+
+    document.addEventListener('click', function(e) {
+        const btn = e.target.closest('.btn-delete-lot-trigger');
+        if (!btn) return;
+        const lotId = btn.getAttribute('data-lot-id') || '';
+        const lotNum = btn.getAttribute('data-lot-number') || '';
+        const prodName = btn.getAttribute('data-product-name') || '';
+        const prod = parseInt(btn.getAttribute('data-prod') || '0', 10);
+        const packed = parseInt(btn.getAttribute('data-packed') || '0', 10);
+        const disp = parseInt(btn.getAttribute('data-dispatched') || '0', 10);
+        const linkedBits = [];
+        if (prod > 0) linkedBits.push(`Production: ${prod} pcs`);
+        if (packed > 0) linkedBits.push(`Packed: ${packed} pcs`);
+        if (disp > 0) linkedBits.push(`Dispatched: ${disp} pcs`);
+        const info = linkedBits.length ? ` <span class="badge bg-dark text-white ms-1">${linkedBits.join(' | ')}</span>` : '';
+        openDeleteModal({
+            lotId,
+            bulkIds: '',
+            expectedLot: lotNum,
+            title: `Lot #${lotNum} (${prodName})${info}`
+        });
+    });
+
+    function updateBulkBar() {
+        const checked = Array.from(document.querySelectorAll('.chk-lot-select:checked'));
+        if (lblBulkCount) lblBulkCount.textContent = checked.length;
+        if (btnBulk) {
+            if (checked.length > 0) {
+                btnBulk.classList.remove('d-none');
+                btnBulk.classList.add('d-inline-flex');
+            } else {
+                btnBulk.classList.add('d-none');
+                btnBulk.classList.remove('d-inline-flex');
+            }
+        }
+    }
+
+    if (chkAll) {
+        chkAll.addEventListener('change', function() {
+            document.querySelectorAll('.chk-lot-select').forEach(cb => { cb.checked = chkAll.checked; });
+            updateBulkBar();
+        });
+    }
+    document.addEventListener('change', function(e) {
+        if (e.target.classList && e.target.classList.contains('chk-lot-select')) {
+            updateBulkBar();
+        }
+    });
+    if (btnBulk) {
+        btnBulk.addEventListener('click', function() {
+            const checked = Array.from(document.querySelectorAll('.chk-lot-select:checked'));
+            if (!checked.length) return;
+            const ids = checked.map(cb => cb.value).join(',');
+            const names = checked.map(cb => cb.getAttribute('data-lot')).slice(0, 6).join(', ')
+                + (checked.length > 6 ? ` (+${checked.length - 6} more)` : '');
+            openDeleteModal({
+                lotId: '',
+                bulkIds: ids,
+                expectedLot: '',
+                title: `${checked.length} Selected Lots: ${names}`
+            });
+        });
+    }
+});
+</script>
 
 <?php require_once __DIR__ . '/../../includes/footer.php'; ?>

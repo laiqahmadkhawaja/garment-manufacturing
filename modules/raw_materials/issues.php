@@ -85,7 +85,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 // Fetch active lots
 $lots = $db->query("SELECT l.id, l.lot_number, l.total_pieces, p.name AS product_name 
                     FROM lots l JOIN products p ON l.product_id = p.id 
-                    WHERE l.status != 'Closed' ORDER BY l.id DESC")->fetchAll();
+                    WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed' ORDER BY l.id DESC")->fetchAll();
 
 // Fetch materials with current stock
 $materials = $db->query("SELECT m.id, m.name, m.code, m.current_stock, m.cost_price, u.code AS unit_code 

@@ -14,7 +14,7 @@ $db = get_db();
 // Filter
 $lotFilter = (int)($_GET['lot_id'] ?? 0);
 
-$lots = $db->query("SELECT id, lot_number, total_pieces FROM lots WHERE status != 'Closed' ORDER BY id DESC")->fetchAll();
+$lots = $db->query("SELECT id, lot_number, total_pieces FROM lots WHERE COALESCE(is_deleted, 0) = 0 AND status != 'Closed' ORDER BY id DESC")->fetchAll();
 
 // Fetch all active lots with their workflow stages
 $sql = "SELECT l.id AS lot_id, l.lot_number, l.lot_date, l.total_pieces, l.status AS lot_status,
@@ -34,7 +34,7 @@ $sql = "SELECT l.id AS lot_id, l.lot_number, l.lot_date, l.total_pieces, l.statu
         JOIN lot_workflow_steps lws ON l.id = lws.lot_id
         JOIN operations o ON lws.operation_id = o.id
         LEFT JOIN departments dep ON o.department_id = dep.id
-        WHERE l.status != 'Closed'";
+        WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status != 'Closed'";
 
 if ($lotFilter > 0) {
     $sql .= " AND l.id = " . $lotFilter;

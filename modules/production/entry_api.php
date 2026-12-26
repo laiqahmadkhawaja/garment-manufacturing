@@ -295,7 +295,7 @@ if ($action === 'get_knitting_sheet') {
                JOIN products p ON l.product_id = p.id
                LEFT JOIN designs d ON l.design_id = d.id
                LEFT JOIN sizes sz ON l.single_size_id = sz.id
-               WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')";
+               WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Delivered')";
     $lotParams = [];
     if ($lotFilter > 0) {
         $lotSql .= " AND l.id = ?";
@@ -335,7 +335,7 @@ if ($action === 'get_knitting_sheet') {
                 JOIN lots l ON pe.lot_id = l.id
                 JOIN workers w ON pe.worker_id = w.id
                 LEFT JOIN product_elements pel ON pe.element_id = pel.id
-                WHERE pe.operation_id = ?";
+                WHERE pe.operation_id = ? AND COALESCE(l.is_deleted, 0) = 0";
     $histParams = [$opId];
     if ($lotFilter > 0) {
         $histSql .= " AND pe.lot_id = ?";
@@ -369,7 +369,7 @@ if ($action === 'get_lot_knitting') {
                              LEFT JOIN sizes sz ON l.single_size_id = sz.id
                              LEFT JOIN workers w1 ON l.operator_id = w1.id
                              LEFT JOIN workers w2 ON l.night_operator_id = w2.id
-                             WHERE l.id = ?");
+                             WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
     $lotStmt->execute([$lotId]);
     $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
     if (!$lot) {
@@ -418,7 +418,7 @@ if ($action === 'add_lot_element') {
         json_response(['status' => 'error', 'message' => 'Lot and part name are required.'], 400);
     }
 
-    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
+    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
     $lotStmt->execute([$lotId]);
     $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
     if (!$lot) {
@@ -841,7 +841,7 @@ if ($action === 'get_general_work_init') {
                         JOIN products p ON l.product_id = p.id
                         LEFT JOIN workflow_templates wt ON p.default_workflow_template_id = wt.id
                         LEFT JOIN sizes sz ON l.single_size_id = sz.id
-                        WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
+                        WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
                         ORDER BY l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
 
     $workers = $db->query("SELECT w.id, w.code, w.name, w.worker_type, w.default_rate, w.department_id, d.name AS department_name
@@ -1305,7 +1305,7 @@ if ($action === 'get_panel_press_init') {
                                p.name AS product_name
                         FROM lots l
                         JOIN products p ON l.product_id = p.id
-                        WHERE l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
+                        WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status NOT IN ('Closed', 'Cancelled', 'Delivered')
                         ORDER BY l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
 
     $workers = $db->query("SELECT w.id, w.code, w.name, d.name AS department_name
@@ -1321,7 +1321,7 @@ if ($action === 'get_panel_press_init') {
                               JOIN lots l ON pe.lot_id = l.id
                               JOIN products p ON l.product_id = p.id
                               JOIN workers w ON pe.worker_id = w.id
-                              WHERE pe.press_details_json IS NOT NULL AND pe.press_details_json != ''
+                              WHERE COALESCE(l.is_deleted, 0) = 0 AND pe.press_details_json IS NOT NULL AND pe.press_details_json != ''
                               ORDER BY pe.id DESC LIMIT 30");
     $histStmt->execute();
     $entries = $histStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -1342,7 +1342,7 @@ if ($action === 'get_lot_press_parts') {
         json_response(['status' => 'error', 'message' => 'Invalid lot ID.'], 400);
     }
 
-    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ?");
+    $lotStmt = $db->prepare("SELECT l.*, p.name AS product_name FROM lots l JOIN products p ON l.product_id = p.id WHERE l.id = ? AND COALESCE(l.is_deleted, 0) = 0");
     $lotStmt->execute([$lotId]);
     $lot = $lotStmt->fetch(PDO::FETCH_ASSOC);
     if (!$lot) {
